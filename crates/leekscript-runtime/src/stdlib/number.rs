@@ -407,9 +407,7 @@ pub fn set_bit(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> 
         }
         let bits = java_bit_length(&b.value) as i64;
         if bit as u64 >= MAX_BIG_BITS {
-            return Err(RuntimeError::out_of_memory(Some(
-                "BigInteger too large".into(),
-            )));
+            return Err(bigops::too_big(bits.max(MAX_BIG_BITS as i64 + 1)));
         }
         h.ctx().charge(1 + bits / 128)?;
         let mut n = b.value.clone();

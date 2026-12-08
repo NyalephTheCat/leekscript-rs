@@ -27,9 +27,12 @@ pub enum Mode {
 
 /// The `OUT_OF_MEMORY` raised when a built string exceeds [`MAX_STRING_LENGTH`].
 pub fn string_too_long(len: usize) -> RuntimeError {
-    // Spec §2.6.2: "exceeding it logs a warning line and throws OUT_OF_MEMORY"; the exact
-    // wording of the warning is not specified.
-    RuntimeError::out_of_memory(Some(format!("String too long: {len} characters")))
+    // Spec §2.6.2: "exceeding it logs a warning line and throws OUT_OF_MEMORY" (oracle
+    // wording).
+    let _ = len;
+    RuntimeError::out_of_memory(Some(format!(
+        "Chaîne trop longue : plus de {MAX_STRING_LENGTH} caractères"
+    )))
 }
 
 /// Internal `string(v)` (top-level strings returned raw).

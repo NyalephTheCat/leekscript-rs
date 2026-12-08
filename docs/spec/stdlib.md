@@ -100,10 +100,10 @@ A function owns an ordered list of versions `(return type, parameter types)`.
 | real | *to-real*: same table with: integer → exact conversion; big_integer → nearest double; strings accepted by `Double.parseDouble` (leading/trailing chars ≤ U+0020 ignored, sign, `NaN`, `Infinity`, decimal with optional exponent, hex float with `p` exponent, optional `f/F/d/D` suffix; `NumberSyntax.java`) → parsed value, other strings → length; null → 0.0. (`AI.java:1494-1530`) |
 | string | *to-string* (`AI.string`, §1.10): never fails, `null` becomes `"null"`, numbers are formatted, containers rendered. |
 | big_integer | integer, real (truncated toward zero, exact for large finite reals, saturating for ±∞/NaN), boolean (1/0), string (parsed) → big integer (`BigIntegerValue.java:231-245`). |
-| array (v4+) | must be an array; otherwise logs `WRONG_ARGUMENT_TYPE` (argument index, value, its type, `"array (V4+)"`) and the call **returns the default value** (§1.4) (`AI.java:4289-4295`). |
-| array (v1–3) | must be a legacy array; otherwise logs `WRONG_ARGUMENT_TYPE` and **substitutes a fresh empty legacy array**, then runs the function on it (`AI.java:4336-4342`). |
-| map | must be a map; otherwise logs `WRONG_ARGUMENT_TYPE` and returns the default. |
-| function | must be a function value (user function, lambda, system function, bound method); otherwise logs `WRONG_ARGUMENT_TYPE` and returns the default. |
+| array (v4+) | must be an array; otherwise logs `WRONG_ARGUMENT_TYPE` (argument number, value, its type, `"Array (V4+)"`) and the call **returns the default value** (§1.4) (`AI.java:4289-4295`). Library arguments are numbered **from 1** (`count('x')` → `["1", "x", "string", "Array (V4+)"]`; a method receiver is argument 1), user-function parameters from 0 (oracle). |
+| array (v1–3) | must be a legacy array; otherwise logs `WRONG_ARGUMENT_TYPE` (expected `"Array (V1-3)"`) and **substitutes a fresh empty legacy array**, then runs the function on it (`AI.java:4336-4342`). |
+| map | must be a map; otherwise logs `WRONG_ARGUMENT_TYPE` (expected `"Map"`) and returns the default. |
+| function | must be a function value (user function, lambda, system function, bound method); otherwise logs `WRONG_ARGUMENT_TYPE` (expected `"Function"`) and returns the default. |
 | set, interval, any other class-typed parameter | must be of that kind **or null**; otherwise the call silently returns the default (no log) (`AI.java:2100-2104`). A `null` passes through and the implementation is then invoked on nothing — a host null-dereference that ends the AI turn (**Open:** exact error surfaced; the generator maps such host exceptions via `throwableToError`). |
 | boolean | must be a boolean, else default. **Open:** a `null` reaches an unboxing failure (host exception). Only `setBit`'s third argument uses it. |
 | integer-or-null | integer kept, null kept, real/big truncated, anything else → default (`AI.java:2088-2093`). |
@@ -122,7 +122,8 @@ Examples (`test:TestSystemFunctionArguments.java:37-59`): `setContains('x', 1)` 
 ### 1.5 v5: null to a numeric parameter
 
 In v5 (`NULL_ARGUMENT_NOT_ZERO`), a `null` passed to an integer or real parameter is no longer
-0: it logs `WRONG_ARGUMENT_TYPE` and the call returns its default; in a strict file it is a
+0: it logs `WRONG_ARGUMENT_TYPE` (argument number from 1, `null`, `null`, `integer`/`real`) and
+the call returns its default; in a strict file it is a
 fatal `WRONG_ARGUMENT_TYPE` error (`AI.java:2051-2071`). Example: `'hello'.substring(null, 2)`
 → `""` (`test:TestV5Types.java:230`).
 

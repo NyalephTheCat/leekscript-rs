@@ -104,7 +104,10 @@ influence iteration order.
 1. Arbitrary-precision signed integer, immutable (`BigIntegerValue.java:24`). Literals use the `L`
    suffix. Size is capped at 2^20 bits: any operation whose result (or, for `*`, `**`, `<<`, the
    *predicted* result size) exceeds it throws OUT_OF_MEMORY before computing
-   (`BigIntegerValue.java:41,388-393`).
+   (`BigIntegerValue.java:41,388-393`), after the console warning line
+   `[BigInteger] résultat trop grand : N bits (max 1048576)` (N = the predicted size: `a + b` bits
+   for a product, `exponent × bits` for `**`, `bits + shift` for `<<`, `max(bits, min(n, 2^20) + 1)`
+   for `setBit`, `(length − 2) × 3` for a decimal string, checked before parsing it).
 2. Mixed arithmetic: if either operand of `+ - * %` (and of `\ & | ^ << >> >>>` when the static or
    dynamic type says big) is a big_integer, the other operand is converted (§2.4.3) and the result is
    a big_integer (`AI.java:1768-1770,1801-1819,1839-1843,1647-1683`).
@@ -129,7 +132,8 @@ influence iteration order.
 1. Immutable sequence of UTF-16 code units. Length, indexing, slicing and ordering all work on code
    units (`StringClass.java:12-55`).
 2. Strings produced by concatenation, `join`, `string`, JSON encoding are capped at 2^25 code units;
-   exceeding it logs a warning line and throws OUT_OF_MEMORY (`AI.java:100,688-693`). (Plain `+`
+   exceeding it logs the warning line `Chaîne trop longue : plus de 33554432 caractères` and throws
+   OUT_OF_MEMORY (`AI.java:100,688-693`). (Plain `+`
    does not check the cap itself.)
 
 ### 2.7 array (v4+)
@@ -750,8 +754,10 @@ resolved on the class value.
    null; private/protected violation → logged, null; otherwise store with the field's typed
    conversion; a non-convertible value logs IMPOSSIBLE_CAST and yields null (`AI.java:2461-2508`).
 3. `o.m(args)`: a method with that name and exact argument count is called (visibility checked,
-   PRIVATE_METHOD/PROTECTED_METHOD logged); otherwise, if a field `m` exists, its value is executed;
-   otherwise log UNKNOWN_FIELD(object, m), null. An error raised inside a method body propagates.
+   PRIVATE_METHOD/PROTECTED_METHOD(receiver's class, m) logged); otherwise, if a field `m` exists, its value is executed;
+   otherwise log UNKNOWN_FIELD(object, m), null. On an anonymous object a missing `m` logs
+   UNKNOWN_METHOD(`Object`, `m(x, …)`) (one `x` per argument) instead (oracle). An error raised
+   inside a method body propagates.
 4. Statically typed receivers compile to direct Java field/method access: visibility is checked at
    compile time and a null receiver raises a Java NullPointerException → fatal UNKNOWN_FIELD /
    IMPOSSIBLE_CAST (`AI.java:948-972`).
@@ -759,13 +765,19 @@ resolved on the class value.
 **Anonymous objects** (`ObjectLeekValue.java`): fields are created on first assignment
 (`o.x = 1` on `{}` adds `x`); reading a missing field logs UNKNOWN_FIELD(`Object`, name) and yields
 null; compound assignment or `++` on a missing field **throws** UNKNOWN_FIELD; `o["x"]` reads field
-`string("x")`.
+`string("x")`. On a class instance, `o[k]` reads the field or method named `string(k)`; a name that
+is neither (statics included) logs VALUE_IS_NOT_AN_ARRAY(o) and yields null in v3+ (v2: silent
+null) (oracle).
 
 **Class values**: `C.name`, `C.fields`, `C.staticFields`, `C.methods`, `C.staticMethods` (arrays of
 names), `C.super` (parent class value or null), static fields (visibility-checked like instance
 fields, with PRIVATE_STATIC_FIELD/PROTECTED_STATIC_FIELD), `C.m` = an unbound method value whose
-first argument is the receiver, or a static method value (`ClassLeekValue.java:320-347`). Writing a
-static field ignores visibility in v1–4. Assigning a final static field through the dynamic path
+first argument is the receiver, or a static method value (`ClassLeekValue.java:320-347`). Visibility
+errors name the class **declaring** the field (`B.x` with `x` private in parent `A` logs
+PRIVATE_STATIC_FIELD(`A`, `x`)). Writing a static field — plain, compound (`c.x += 1`) or `++`/`--`
+— ignores visibility in v1–4 (the update reads the field without a check either); in v5 a violation
+is checked once, logged, and the field is left unchanged (null result). An update of an instance
+field (`o.f += 1`, `o.f++`) likewise checks visibility once (one log, field unchanged). Assigning a final static field through the dynamic path
 throws CANNOT_ASSIGN_FINAL_FIELD.
 
 ---

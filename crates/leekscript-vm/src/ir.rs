@@ -496,8 +496,10 @@ pub enum Expr {
     ),
     /// `o.name` / `o?.name`.
     Member(Box<Expr>, String, bool),
-    /// `x as T` (typed conversion).
+    /// Typed conversion of a value (declarations, returns, arguments, literals).
     Cast(Box<Expr>, Conv),
+    /// `x as T`: [`Expr::Cast`] whose container failures are logged as a cast.
+    As(Box<Expr>, Conv),
     /// A value stored into a typed container element (v5 refuses null).
     CheckElem(Box<Expr>, Conv),
     /// `x!`.

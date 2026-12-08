@@ -230,6 +230,12 @@ pub fn to_big_uncharged(v: &Value) -> Result<BigInt, RuntimeError> {
         Value::Str(s) => {
             // Spec §2.4.3 (Open): parsed in base 10; an invalid string is a Java
             // NumberFormatException, i.e. a fatal non-LeekScript error (UNKNOWN_ERROR here).
+            // Oracle: the digits are checked before parsing — `(length − 2) × 3` bits (a
+            // possible sign; ⌊log2 10⌋ bits per digit) over the limit is refused.
+            let predicted = (s.len() as i64 - 2) * 3;
+            if predicted > crate::bigops::MAX_BIG_BITS as i64 {
+                return Err(crate::bigops::too_big(predicted));
+            }
             let text = s.to_string_lossy();
             match parse_big_decimal_string(&text) {
                 Some(b) => b,

@@ -189,7 +189,29 @@ impl<'a> Lowerer<'a> {
                         && m.final_span.is_some()
                         && let Some(v) = literal_value(init)
                     {
-                        self.constants.insert((id, name.name.clone()), v);
+                        // The literal takes the declared type: `static final real R = 5` is
+                        // `5.0` (oracle); other mismatches are left to the run-time conversion.
+                        let declared = self.an.classes[id]
+                            .static_fields
+                            .iter()
+                            .find(|f| f.name == name.name)
+                            .and_then(|f| f.declared.clone())
+                            .map(|t| t.without_null());
+                        let v = match (declared, v) {
+                            (None | Some(Type::Any), v) => Some(v),
+                            (Some(Type::Real), Value::Int(i)) => Some(Value::Real(i as f64)),
+                            (Some(Type::Int), Value::Real(r)) => {
+                                Some(Value::Int(leekscript_runtime::convert::trunc(r)))
+                            }
+                            (Some(Type::Real), v @ Value::Real(_))
+                            | (Some(Type::Int), v @ Value::Int(_))
+                            | (Some(Type::Bool), v @ Value::Bool(_))
+                            | (Some(Type::Str), v @ Value::Str(_)) => Some(v),
+                            _ => None,
+                        };
+                        if let Some(v) = v {
+                            self.constants.insert((id, name.name.clone()), v);
+                        }
                     }
                 }
             }
@@ -398,8 +420,9 @@ impl<'a> Lowerer<'a> {
         }
         match &e.kind {
             ExprKind::Member { object, name, .. } => {
+                // Oracle: a constant not visible here is read (and its error logged).
                 if let Some(Binding::Class(c)) = self.an.binding(&**object) {
-                    return self.constants.get(&(*c, name.name.clone())).cloned();
+                    return self.visible_constant(*c, &name.name);
                 }
                 None
             }
@@ -1670,7 +1693,7 @@ impl<'a> Lowerer<'a> {
                 let target = self.an.type_of(e);
                 let _ = ty;
                 let conv = self.store_conv_expr(&target, expr);
-                (Expr::Cast(Box::new(x), conv), c + 1)
+                (Expr::As(Box::new(x), conv), c + 1)
             }
             ExprKind::Call { callee, args } => self.call(e, callee, args),
             ExprKind::Index {

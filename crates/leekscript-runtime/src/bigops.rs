@@ -24,8 +24,12 @@ fn bits(b: &BigInt) -> i64 {
     java_bit_length(b) as i64
 }
 
-fn too_big() -> RuntimeError {
-    RuntimeError::out_of_memory(Some("BigInteger too large".into()))
+/// The `OUT_OF_MEMORY` refusing a big integer predicted to have `bits` bits, preceded by the
+/// reference's warning line (`[BigInteger] résultat trop grand : N bits (max 1048576)`).
+pub fn too_big(bits: i64) -> RuntimeError {
+    RuntimeError::out_of_memory(Some(format!(
+        "[BigInteger] résultat trop grand : {bits} bits (max {MAX_BIG_BITS})"
+    )))
 }
 
 /// Creates a big-integer value: size check (`OUT_OF_MEMORY` over 2^20 bits), creation charge
@@ -33,7 +37,7 @@ fn too_big() -> RuntimeError {
 pub fn make(ctx: &mut Ctx, v: BigInt) -> Result<Value, RuntimeError> {
     let b = java_bit_length(&v);
     if b > MAX_BIG_BITS {
-        return Err(too_big());
+        return Err(too_big(b as i64));
     }
     ctx.charge(4 + b as i64 / 1000)?;
     Value::big(&ctx.ram, v)
@@ -76,7 +80,7 @@ pub fn binop(ctx: &mut Ctx, op: BigOp, a: &BigInt, b: &BigInt) -> Result<Value, 
         }
         BigOp::Mul => {
             if (ba + bb) as u64 > MAX_BIG_BITS {
-                return Err(too_big());
+                return Err(too_big(ba + bb));
             }
             ctx.charge(mul_cost(ba, bb))?;
             a * b
@@ -115,7 +119,7 @@ pub fn pow(ctx: &mut Ctx, base: &BigInt, exp: u32) -> Result<Value, RuntimeError
     }
     let r = exp as i64 * b;
     if r as u64 > MAX_BIG_BITS {
-        return Err(too_big());
+        return Err(too_big(r));
     }
     ctx.charge(mul_cost(r / 2, r / 2))?;
     make(ctx, num_traits::pow::Pow::pow(base, exp))
@@ -125,7 +129,7 @@ pub fn pow(ctx: &mut Ctx, base: &BigInt, exp: u32) -> Result<Value, RuntimeError
 pub fn shift_left(ctx: &mut Ctx, a: &BigInt, count: i64) -> Result<Value, RuntimeError> {
     let b = bits(a);
     if count > 0 && (b + count) as u64 > MAX_BIG_BITS {
-        return Err(too_big());
+        return Err(too_big(b + count));
     }
     let mag = count.unsigned_abs() as i64;
     if mag >= 4000 {
