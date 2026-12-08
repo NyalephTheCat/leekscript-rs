@@ -3352,12 +3352,18 @@ impl<'s> Analyzer<'s> {
                     f
                 };
                 let info = self.out.funcs[f].clone();
+                let ps = self.param_types(f);
                 if n < info.min_args || n > info.max_args {
                     self.err(ErrorCode::InvalidParameterCount, callee.span, vec![]);
-                    self.err(ErrorCode::InvalidParameterCount, e.span, vec![]);
+                    self.diag(
+                        self.strict,
+                        ErrorCode::InvalidParameterCount,
+                        e.span,
+                        vec![],
+                    );
+                    self.arity_incompatible(e.span, &arg_ts, &ps, self.strict);
                 } else {
-                    let ps = self.param_types(f);
-                    self.check_call_args(e.span, &arg_ts, &ps, false);
+                    self.check_call_args(e.span, &arg_ts, &ps, false, args);
                 }
                 // v5 generics: a return type `T` is the type of the argument bound to `T`.
                 if let Some(g) = self.generic_fns.get(&f)
@@ -3463,9 +3469,11 @@ impl<'s> Analyzer<'s> {
                                 e.span,
                                 vec![],
                             );
+                            let ps = f.params.clone();
+                            self.arity_incompatible(e.span, &arg_ts, &ps, self.strict);
                         } else {
                             let ps = f.params.clone();
-                            self.check_call_args(e.span, &arg_ts, &ps, false);
+                            self.check_call_args(e.span, &arg_ts, &ps, false, args);
                         }
                         f.ret.clone()
                     }
@@ -3535,14 +3543,49 @@ impl<'s> Analyzer<'s> {
             .collect()
     }
 
-    /// Generic argument check of a call (spec syntax §9.5 rule 24).
-    fn check_call_args(&mut self, span: Span, args: &[Type], params: &[Type], method: bool) {
+    /// The call-level `INCOMPATIBLE_TYPE` of a call with the wrong number of arguments
+    /// (oracle: reported with `INVALID_PARAMETER_COUNT`, error when `error`).
+    fn arity_incompatible(&mut self, span: Span, args: &[Type], params: &[Type], error: bool) {
+        let at: Vec<String> = args.iter().map(|t| self.ty(t)).collect();
+        let pt: Vec<String> = params.iter().map(|t| self.ty(t)).collect();
+        let ps = vec![
+            format!("({})", at.join(", ")),
+            format!("({})", pt.join(", ")),
+        ];
+        self.diag(error, ErrorCode::IncompatibleType, span, ps);
+    }
+
+    /// Generic argument check of a call (spec syntax §9.5 rule 24): `WRONG_ARGUMENT_TYPE` on
+    /// each incompatible argument (when the argument expressions `exprs` are given), then one
+    /// call-level diagnostic.
+    fn check_call_args(
+        &mut self,
+        span: Span,
+        args: &[Type],
+        params: &[Type],
+        method: bool,
+        exprs: &[Expr],
+    ) {
         let mut worst = Cast::Equals;
-        for (a, p) in args.iter().zip(params) {
+        for (i, (a, p)) in args.iter().zip(params).enumerate() {
             if p.is_any() {
                 continue;
             }
-            worst = worst.max(p.accepts(a, &self.out));
+            let c = p.accepts(a, &self.out);
+            worst = worst.max(c);
+            // Oracle: containers of incompatible elements only fail at the call level.
+            if c == Cast::Incompatible
+                && erase_elements(p).accepts(&erase_elements(a), &self.out) == Cast::Incompatible
+                && let Some(x) = exprs.get(i)
+            {
+                let ps = vec![
+                    (i + 1).to_string(),
+                    self.text(x.span),
+                    self.ty(a),
+                    self.ty(p),
+                ];
+                self.diag(self.strict, ErrorCode::WrongArgumentType, x.span, ps);
+            }
         }
         if worst <= Cast::Upcast || !(worst == Cast::Incompatible || self.strict) {
             return;
@@ -3567,7 +3610,7 @@ impl<'s> Analyzer<'s> {
             let ctors = self.out.classes[k].constructors.clone();
             if let Some(m) = ctors.iter().find(|m| m.min <= n && n <= m.max) {
                 let ps = self.param_types(m.func);
-                self.check_call_args(span, args, &ps, true);
+                self.check_call_args(span, args, &ps, true, &[]);
                 return;
             }
             if !ctors.is_empty() {
@@ -3605,7 +3648,7 @@ impl<'s> Analyzer<'s> {
                     return Type::Any;
                 }
                 let params: Vec<Type> = f.params.iter().map(|p| host_type(&p.ty)).collect();
-                self.check_arg_types(&params, arg_ts, args);
+                self.check_arg_types(e.span, &params, Some(&params), arg_ts, args);
                 return ret;
             }
             FunctionLookup::NotAvailable { since } => {
@@ -3635,10 +3678,21 @@ impl<'s> Analyzer<'s> {
         }
         match stdlib::lookup(name, self.version as u8) {
             Lookup::Found(def) => {
+                // Oracle: a wrong arity is also a call-level INCOMPATIBLE_TYPE, the function's
+                // parameters displayed when it has a single signature.
+                let shown = {
+                    let all = signatures::signatures(name);
+                    if all.len() == 1 {
+                        all[0].params.clone()
+                    } else {
+                        Vec::new()
+                    }
+                };
                 // Legacy spec §1.6: v1–2 only warn and run the call (missing arguments are
                 // null, extra ones ignored).
                 if (n < def.min_args || n > def.max_args) && self.version < 3 {
                     self.warn(ErrorCode::InvalidParameterCount, e.span, vec![]);
+                    self.arity_incompatible(e.span, arg_ts, &shown, false);
                     return signatures::return_type(name, arg_ts);
                 }
                 if n < def.min_args || n > def.max_args {
@@ -3649,6 +3703,7 @@ impl<'s> Analyzer<'s> {
                         e.span,
                         vec![],
                     );
+                    self.arity_incompatible(e.span, arg_ts, &shown, self.strict);
                     return Type::Any;
                 }
                 if name == "fileRead" {
@@ -3661,7 +3716,7 @@ impl<'s> Analyzer<'s> {
                         self.err(ErrorCode::FileNotFound, callee.span, vec![]);
                     }
                 }
-                self.check_system_args(name, arg_ts, args);
+                self.check_system_args(e.span, name, arg_ts, args);
                 signatures::return_type(name, arg_ts)
             }
             Lookup::NotAvailable => {
@@ -3695,8 +3750,10 @@ impl<'s> Analyzer<'s> {
         }
     }
 
-    fn check_system_args(&mut self, name: &str, arg_ts: &[Type], args: &[Expr]) {
-        let sigs: Vec<signatures::Sig> = signatures::signatures(name)
+    fn check_system_args(&mut self, span: Span, name: &str, arg_ts: &[Type], args: &[Expr]) {
+        let all = signatures::signatures(name);
+        let single = (all.len() == 1).then(|| all[0].params.clone());
+        let sigs: Vec<signatures::Sig> = all
             .into_iter()
             .filter(|s| s.params.len() == arg_ts.len())
             .collect();
@@ -3725,14 +3782,29 @@ impl<'s> Analyzer<'s> {
         }
         let Some((bi, _)) = best else { return };
         let s = sigs[bi].clone();
-        self.check_arg_types(&s.params, arg_ts, args);
+        self.check_arg_types(span, &s.params, single.as_deref(), arg_ts, args);
     }
 
-    /// Argument compatibility diagnostics of a system or host call against one signature.
-    fn check_arg_types(&mut self, params: &[Type], arg_ts: &[Type], args: &[Expr]) {
+    /// Argument compatibility diagnostics of a system or host call (spec syntax §9.5 rule 24):
+    /// `WRONG_ARGUMENT_TYPE` on each incompatible argument (against the selected signature
+    /// `params`), then one call-level `INCOMPATIBLE_TYPE` (or, in strict mode, for a downcast,
+    /// `DANGEROUS_CONVERSION`) over the whole call, the function's parameters displayed only
+    /// when it has a single signature (`shown`).
+    fn check_arg_types(
+        &mut self,
+        span: Span,
+        params: &[Type],
+        shown: Option<&[Type]>,
+        arg_ts: &[Type],
+        args: &[Expr],
+    ) {
+        let mut worst = Cast::Equals;
         for (i, (p, a)) in params.iter().zip(arg_ts).enumerate() {
             let c = p.accepts(a, &self.out);
-            if c == Cast::Incompatible {
+            worst = worst.max(c);
+            if c == Cast::Incompatible
+                && erase_elements(p).accepts(&erase_elements(a), &self.out) == Cast::Incompatible
+            {
                 let params = vec![
                     (i + 1).to_string(),
                     self.text(args[i].span),
@@ -3745,13 +3817,21 @@ impl<'s> Analyzer<'s> {
                     args[i].span,
                     params,
                 );
-            } else if self.strict && c >= Cast::SafeDowncast && !a.is_any() {
-                let params = vec![format!("({})", self.ty(a)), format!("({})", self.ty(p))];
-                self.warn(ErrorCode::DangerousConversion, args[i].span, params);
-            } else if self.strict && a.is_any() && c == Cast::UnsafeDowncast && !p.is_any() {
-                let params = vec![format!("({})", self.ty(a)), "()".to_string()];
-                self.warn(ErrorCode::DangerousConversion, args[i].span, params);
             }
+        }
+        if worst <= Cast::Upcast || !(worst == Cast::Incompatible || self.strict) {
+            return;
+        }
+        let at: Vec<String> = arg_ts.iter().map(|t| self.ty(t)).collect();
+        let pt: Vec<String> = shown.unwrap_or(&[]).iter().map(|t| self.ty(t)).collect();
+        let ps = vec![
+            format!("({})", at.join(", ")),
+            format!("({})", pt.join(", ")),
+        ];
+        if worst == Cast::Incompatible {
+            self.diag(self.strict, ErrorCode::IncompatibleType, span, ps);
+        } else {
+            self.warn(ErrorCode::DangerousConversion, span, ps);
         }
     }
 
@@ -3821,7 +3901,7 @@ impl<'s> Analyzer<'s> {
                         self.err(code, name.span, vec![dn, member.to_string()]);
                     }
                     let ps = self.param_types(m.func);
-                    self.check_call_args(e.span, arg_ts, &ps, true);
+                    self.check_call_args(e.span, arg_ts, &ps, true, &[]);
                     return self.out.funcs[m.func].ret.clone();
                 }
                 if !ms.is_empty() {
@@ -3852,7 +3932,7 @@ impl<'s> Analyzer<'s> {
                         self.err(code, name.span, vec![cn, member.to_string()]);
                     }
                     let ps = self.param_types(m.func);
-                    self.check_call_args(e.span, arg_ts, &ps, false);
+                    self.check_call_args(e.span, arg_ts, &ps, false, &[]);
                     return self.out.funcs[m.func].ret.clone();
                 }
                 if !ms.is_empty() {
@@ -3967,6 +4047,17 @@ fn element_types(t: &Type) -> (Type, Type) {
             },
         ),
         _ => (Type::Any, Type::Any),
+    }
+}
+
+/// A type with the element types of its containers forgotten (unions member-wise).
+fn erase_elements(t: &Type) -> Type {
+    match t {
+        Type::Array(_) => Type::any_array(),
+        Type::Set(_) => Type::Set(Box::new(Type::Any)),
+        Type::Map(..) => Type::any_map(),
+        Type::Union(ms) => Type::union(ms.iter().map(erase_elements).collect()),
+        t => t.clone(),
     }
 }
 
