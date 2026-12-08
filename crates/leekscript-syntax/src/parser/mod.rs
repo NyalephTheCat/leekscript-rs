@@ -290,9 +290,45 @@ impl<'s> Parser<'s> {
         self.blocks.len() > 1 || !self.classes.is_empty()
     }
 
-    /// `true` when the "is this a keyword" test of spec §2.4 rule 5 holds for token `t` (v3+:
-    /// not an identifier and its text is a reserved word).
+    /// `true` when the "is this a keyword" test of spec §2.4 rule 5 holds for token `t`: v3+, not
+    /// an identifier and its text is a reserved word; v1–2, its lower-cased text is a reserved
+    /// word, whatever the token kind.
     pub(crate) fn is_reserved_token(&self, t: &Token) -> bool {
-        t.kind != TokenKind::Ident && RESERVED_WORDS.contains(&t.text.as_str())
+        if self.version.at_least(3) {
+            t.kind != TokenKind::Ident && RESERVED_WORDS.contains(&t.text.as_str())
+        } else {
+            RESERVED_WORDS.contains(&t.text.to_lowercase().as_str())
+        }
+    }
+
+    /// `true` when the current token is keyword `kw` spelled exactly `text`: rules that compare
+    /// the token text fail for a v1–2 upper-case keyword (spec §2.4 rule 6).
+    pub(crate) fn at_text_kw(&self, kw: crate::token::Keyword, text: &str) -> bool {
+        self.cur().is_kw(kw) && self.cur().text == text
+    }
+
+    /// Oracle (v1–2): `Function` lexes as the keyword `function` there (legacy §1.4.5); spelled
+    /// exactly `Function` and followed by a name that is not followed by `(`, the token at `i`
+    /// is a type, not a function declaration.
+    pub(crate) fn legacy_function_type(&self, i: usize) -> bool {
+        !self.version.at_least(3)
+            && self.tok(i).kind == TokenKind::Keyword(crate::token::Keyword::Function)
+            && self.tok(i).text == "Function"
+            && self.tok(i + 1).kind == TokenKind::Ident
+            && self.tok(i + 2).kind != TokenKind::LParen
+    }
+
+    /// Name availability of a global in the first pass, keyword part (spec §7.6 rule 2): v3+, the
+    /// keyword test; v1–2, a fixed case-insensitive list (legacy §1.5.3).
+    pub(crate) fn is_unavailable_global_word(&self, t: &Token) -> bool {
+        const LEGACY: &[&str] = &[
+            "in", "global", "var", "for", "else", "if", "break", "return", "do", "while",
+            "function", "true", "false", "null",
+        ];
+        if self.version.at_least(3) {
+            self.is_reserved_token(t)
+        } else {
+            LEGACY.contains(&t.text.to_lowercase().as_str())
+        }
     }
 }

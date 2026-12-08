@@ -86,12 +86,16 @@ fn last_instruction(stmts: &[Stmt]) -> Option<usize> {
 
 /// Finds the last opened conditional of a statement list (spec §4.4 rule 3): returns the number
 /// of brace-less descents and whether the conditional found accepts an `else`.
+///
+/// Oracle: the brace-less body of a plain `else` is not descended into (v1–2 `else IF (c) x
+/// ELSE y` → `NO_IF_BLOCK`; in v4+ such a body cannot be an `if`).
 fn probe_conditional(stmts: &[Stmt]) -> Option<(usize, bool)> {
     let StmtKind::If(first) = &stmts[last_instruction(stmts)?].kind else {
         return None;
     };
     let (body, attachable) = final_body(first);
-    if let Body::Single(inner) = body
+    if attachable
+        && let Body::Single(inner) = body
         && let Some((depth, a)) = probe_conditional(std::slice::from_ref(inner.as_ref()))
     {
         return Some((depth + 1, a));
@@ -346,8 +350,9 @@ impl Parser<'_> {
         {
             return self.parse_var(Vec::new(), Some(ty));
         }
-        // Spec §4.1: rewind; the speculative type's diagnostics are discarded.
-        self.reset(mark);
+        // Spec §4.1: rewind. Oracle: unlike the `null |` attempt above, the diagnostics of the
+        // speculative type are kept (`integer | 5` → TYPE_EXPECTED at `5`).
+        self.pos = mark.pos;
         self.parse_expr_stmt()
     }
 
@@ -542,13 +547,20 @@ impl Parser<'_> {
             let start = self.cur().span;
             let mut reference = None;
             if mode != ParamMode::Function && self.cur().is_op("@") {
-                // Spec §4.10 rule 8 / §6.8: `@` before the type always warns.
+                // Spec §4.10 rule 8 / §6.8: `@` before the type warns (methods: always;
+                // anonymous functions: v2+, legacy §1.4.4).
                 let at = self.bump().span;
-                self.warning(ErrorCode::ReferenceDeprecated, at, Vec::new());
+                self.reference_warning(at, mode == ParamMode::Method);
                 reference = Some(at);
             }
             let mark = self.mark();
-            let mut ty = self.try_type(false);
+            // Spec §6.8 rule 1 / oracle: an anonymous-function parameter not starting with an
+            // `IDENT` is not typed (`function(void x)` → PARAMETER_NAME_EXPECTED at `void`).
+            let mut ty = if mode == ParamMode::Anonymous && self.cur().kind != TokenKind::Ident {
+                None
+            } else {
+                self.try_type(false)
+            };
             if mode == ParamMode::Function {
                 if ty.is_some() && self.cur().kind != TokenKind::Ident && !self.cur().is_op("@") {
                     // Spec §4.9 rule 4: a single plain type token is taken as the name.
@@ -576,7 +588,7 @@ impl Parser<'_> {
                 }
                 if self.cur().is_op("@") {
                     let at = self.bump().span;
-                    self.warning(ErrorCode::ReferenceDeprecated, at, Vec::new());
+                    self.reference_warning(at, false);
                     reference = Some(at);
                 }
                 if self.cur().kind != TokenKind::Ident {
@@ -625,6 +637,13 @@ impl Parser<'_> {
         Ok(params)
     }
 
+    /// `REFERENCE_DEPRECATED` on a declaration `@`: v2+ only (legacy §1.4.4), unless `always`.
+    fn reference_warning(&mut self, at: Span, always: bool) {
+        if always || self.version.at_least(2) {
+            self.warning(ErrorCode::ReferenceDeprecated, at, Vec::new());
+        }
+    }
+
     /// Requires the `)` closing a parameter list (recoverable,
     /// `PARENTHESIS_EXPECTED_AFTER_PARAMETERS` at the token after).
     pub(crate) fn close_params(&mut self) {
@@ -670,9 +689,18 @@ impl Parser<'_> {
         }
         // Spec §7.6 rule 3 (second pass).
         let unavailable = self.globals.contains(&name.text)
-            || self.main_vars.contains(&name.text)
             || (!self.version.at_least(5) && self.declared_functions.contains(&name.text));
         if unavailable {
+            return Err(self.fatal_after(ErrorCode::FunctionNameUnavailable));
+        }
+        if self.legacy_function_type(self.pos - 1) {
+            // Spec §4.9 rule 3 / oracle (v1–2): `Function name` not followed by `(` is read as a
+            // type and a name, and then dropped: nothing is declared and the block does not
+            // receive an instruction (`Function f = 1` → OPERATOR_UNEXPECTED at `=`).
+            self.bump();
+            return Ok(());
+        }
+        if self.main_vars.contains(&name.text) {
             return Err(self.fatal_after(ErrorCode::FunctionNameUnavailable));
         }
         self.bump();
@@ -1299,7 +1327,9 @@ impl Parser<'_> {
             let span = self.cur().span;
             return Err(self.fatal(ErrorCode::NoIfBlock, span));
         };
-        let kind = if self.cur().is_kw(Keyword::If) {
+        // Spec §4.4 rule 4: `else if` is recognised by the text `if` (v1–2 `ELSE IF` is an
+        // `else` whose body is an `if` statement).
+        let kind = if self.at_text_kw(Keyword::If, "if") {
             self.bump();
             let cond = self.paren_condition()?;
             let then_body = self.parse_body(BlockKind::Conditional)?;
@@ -1363,7 +1393,8 @@ impl Parser<'_> {
                 braceless_body(state.stmts, self.prev_span())
             }
         };
-        if !self.cur().is_kw(Keyword::While) {
+        // Spec §4.5 rule 2: the text `while` is required (v1–2 `WHILE` fails).
+        if !self.at_text_kw(Keyword::While, "while") {
             return Err(self.fatal_after(ErrorCode::WhileExpectedAfterDo));
         }
         self.bump();
@@ -1378,7 +1409,8 @@ impl Parser<'_> {
     }
 
     fn for_binding(&mut self) -> PResult<ForBinding> {
-        let decl = if self.cur().is_kw(Keyword::Var) {
+        // Spec §4.5 rule 3.2: `var` is matched by text (v1–2 `VAR` is not recognised).
+        let decl = if self.cur().is_kw(Keyword::Var) && self.cur().text == "var" {
             ForDecl::Var(self.bump().span)
         } else {
             match self.try_type(true) {
@@ -1389,7 +1421,7 @@ impl Parser<'_> {
         let mut reference = None;
         if self.cur().is_op("@") {
             let at = self.bump().span;
-            self.warning(ErrorCode::ReferenceDeprecated, at, Vec::new());
+            self.reference_warning(at, false);
             reference = Some(at);
         }
         let name = self.cur().clone();
@@ -1433,13 +1465,13 @@ impl Parser<'_> {
         if self.cur().is_op(":") {
             self.bump();
             let value = self.for_binding()?;
-            if !self.cur().is_kw(Keyword::In) {
+            if !self.at_text_kw(Keyword::In, "in") {
                 return Err(self.fatal_after(ErrorCode::KeywordInExpected));
             }
             self.bump();
             return self.for_in_rest(start, Some(first), value);
         }
-        if self.cur().is_kw(Keyword::In) {
+        if self.at_text_kw(Keyword::In, "in") {
             self.bump();
             return self.for_in_rest(start, None, first);
         }

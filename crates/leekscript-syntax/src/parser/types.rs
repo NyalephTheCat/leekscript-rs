@@ -37,8 +37,9 @@ impl Parser<'_> {
             "JSON",
             "System",
         ];
-        name == "Class"
-            || V3.contains(&name)
+        // Legacy §5.9.1: none in v1, only `Class` in v2.
+        (name == "Class" && self.version.at_least(2))
+            || (V3.contains(&name) && self.version.at_least(3))
             || (name == "Map" && self.version.at_least(4))
             || (name == "Math" && self.version.at_least(5))
     }
@@ -106,19 +107,22 @@ impl Parser<'_> {
             kind: TypeKind::Named(name.to_string()),
             span: start,
         };
+        // Spec §5 rule 1: type names are matched by token text. `void` is an identifier in v1–2
+        // and a keyword from v3; in v1–2 `Function` is a `function` keyword token spelled
+        // `Function`. Oracle: a v1–2 `Null` keyword token is not the type `null`.
         match tok.kind {
-            TokenKind::Keyword(Keyword::Void) => {
+            TokenKind::Keyword(Keyword::Void) | TokenKind::Ident if tok.text == "void" => {
                 self.bump();
                 Some(named("void"))
             }
-            TokenKind::Keyword(Keyword::Null) if !first => {
+            TokenKind::Keyword(Keyword::Null) if !first && tok.text == "null" => {
                 self.bump();
                 Some(TypeExpr {
                     kind: TypeKind::Null,
                     span: start,
                 })
             }
-            TokenKind::Ident => {
+            TokenKind::Ident | TokenKind::Keyword(Keyword::Function) => {
                 let name = tok.text.as_str();
                 if PRIMITIVE_NAMES.contains(&name) {
                     self.bump();

@@ -106,8 +106,6 @@ fn binary_op(text: &str) -> Option<BinaryOp> {
         "|=" => BitOrAssign,
         "^=" => BitXorAssign,
         "??=" => CoalesceAssign,
-        "<<<" => UnmappedShl3,
-        "<<<=" => UnmappedShl3Assign,
         _ => return None,
     })
 }
@@ -182,6 +180,16 @@ impl Parser<'_> {
                 }
             }
         }
+        if !self.version.at_least(2)
+            && let Some((UnaryOp::Not | UnaryOp::NotKeyword, span)) = tree.lone_prefix()
+        {
+            // Spec §6.1 rule 8 / oracle: in v1 an expression made of a lone `not` / `!` is a
+            // variable of that name (resolved, and usually unknown, at analysis).
+            return Ok(Expr {
+                kind: ExprKind::Ident(self.src[span.range()].to_string()),
+                span,
+            });
+        }
         match tree.finish() {
             Ok(e) => Ok(e),
             Err(why) => {
@@ -235,12 +243,8 @@ impl Parser<'_> {
                     "~" => UnaryOp::BitNot,
                     "@" => UnaryOp::Ref,
                     "<" => return Ok(Operand::Leaf(self.read_set()?)),
-                    ":" => {
-                        // Spec §6.1 rule 4 lists `:` among the VALUE_EXPECTED tokens.
-                        self.bump();
-                        self.error(ErrorCode::ValueExpected, t.span);
-                        return Ok(Operand::Skipped);
-                    }
+                    // Oracle: `:` is an operator token, so it gets OPERATOR_UNEXPECTED like the
+                    // others in every version (spec §6.1 rule 4 lists it under VALUE_EXPECTED).
                     _ => {
                         self.bump();
                         self.error(ErrorCode::OperatorUnexpected, t.span);
@@ -286,7 +290,7 @@ impl Parser<'_> {
             }
             TokenKind::LBracket => Ok(Operand::Leaf(self.read_bracket_literal()?)),
             TokenKind::RBracket => Ok(Operand::Leaf(self.read_open_interval()?)),
-            TokenKind::LBrace => Ok(Operand::Leaf(self.read_object()?)),
+            TokenKind::LBrace if self.version.at_least(2) => Ok(Operand::Leaf(self.read_object()?)),
             TokenKind::LParen => Ok(Operand::Leaf(self.read_paren()?)),
             TokenKind::Ident => {
                 self.bump();
@@ -635,7 +639,14 @@ impl Parser<'_> {
                     tree.add_operator(InsOp::Bin(op), t.span);
                     Ok(Step::Operand)
                 }
-                None => Ok(Step::End),
+                None => {
+                    // Oracle: an operator token whose text maps to no operator (`<<<`, `<<<=`,
+                    // and the v1–2 upper-case `XOR` / `INSTANCEOF`, legacy §1.1.3) is consumed
+                    // without effect and the reader keeps expecting an operator: `1 XOR + 2`
+                    // is `1 + 2`, `return 1 <<< 2` ends the return before `2`.
+                    self.bump();
+                    Ok(Step::Operator)
+                }
             },
         }
     }
@@ -734,13 +745,16 @@ impl Parser<'_> {
             });
             return Ok(());
         }
-        let start = if self.cur().is_op(":") {
+        // Spec §6.3 rule 3: slices are v4+. In v1–3 the index is a plain expression (a leading
+        // `:` is OPERATOR_UNEXPECTED) and a `:` after it fails the `]` check.
+        let slices = self.version.at_least(4);
+        let start = if slices && self.cur().is_op(":") {
             None
         } else {
             Some(self.read_expr(ExprFlags::default())?)
         };
         let mut slice = None;
-        if self.cur().is_op(":") {
+        if slices && self.cur().is_op(":") {
             self.bump();
             let end = if self.cur().is_op(":") || self.cur().kind == TokenKind::RBracket {
                 None
@@ -894,7 +908,12 @@ impl Parser<'_> {
             self.bump();
             let value = self.read_expr(Self::list_flags())?;
             if let Some(k) = literal_key(&key) {
-                if seen.contains(&k) && !reported {
+                if !self.version.at_least(4) {
+                    // Spec §9.5 rule 25 (v1–3): a warning per earlier equal key.
+                    for _ in seen.iter().filter(|s| **s == k) {
+                        self.warning(ErrorCode::MapDuplicatedKey, key.span, Vec::new());
+                    }
+                } else if seen.contains(&k) && !reported {
                     // Spec §9.5 rule 25: v4+ error, first duplicate only.
                     reported = true;
                     self.error(ErrorCode::MapDuplicatedKey, key.span);

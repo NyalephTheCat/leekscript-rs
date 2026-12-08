@@ -115,11 +115,15 @@ impl<'s> Lexer<'s> {
                 self.pos = (end + 1).min(self.src.len());
             } else if self.starts_with("/*") {
                 // Spec §2.2 rule 2: an unterminated block comment silently eats the rest.
-                // (v1's `/*/` quirk, rule 3, is not implemented: v1 is not supported.)
                 let start = self.pos;
-                let end = self.src[start + 2..]
-                    .find("*/")
-                    .map_or(self.src.len(), |i| start + 2 + i + 2);
+                let end = if !self.version.at_least(2) && self.src[start + 2..].starts_with('/') {
+                    // Spec §2.2 rule 3: in v1, `/*/` is a complete comment.
+                    start + 3
+                } else {
+                    self.src[start + 2..]
+                        .find("*/")
+                        .map_or(self.src.len(), |i| start + 2 + i + 2)
+                };
                 self.comments.push(Comment {
                     kind: CommentKind::Block,
                     span: Span::new(start, end),
@@ -179,20 +183,35 @@ impl<'s> Lexer<'s> {
             self.pos += c.len_utf8();
         }
         let word = &self.src[start..self.pos];
-        // v3+: case-sensitive lookup (spec §2.4 rule 1); v1–2 are not implemented.
-        let found = KEYWORDS
-            .iter()
-            .find(|(w, since, _)| *w == word && self.version.at_least(*since));
+        let found = if self.version.at_least(3) {
+            // v3+: case-sensitive lookup (spec §2.4 rule 1).
+            KEYWORDS
+                .iter()
+                .find(|(w, since, _)| *w == word && self.version.at_least(*since))
+        } else {
+            // Legacy §1.1.2: v1–2 look the lower-cased word up and keep the original spelling;
+            // `class` is a keyword only when spelled exactly `class`.
+            let lower = word.to_lowercase();
+            KEYWORDS.iter().find(|(w, since, _)| {
+                *w == lower && self.version.at_least(*since) && (*w != "class" || word == "class")
+            })
+        };
         match found {
             Some((_, _, KeywordLex::Kw(kw))) => {
                 self.push(out, TokenKind::Keyword(*kw), start, self.pos)
             }
-            Some((_, _, KeywordLex::Op(text))) => out.push(Token {
+            // `and` / `or` are re-spelled `&&` / `||` whatever their case. Spec §0.2 rule 2 /
+            // oracle (every version): the reference derives a token's start from its text
+            // length, so a re-spelled `and` covers only its last two characters.
+            Some((_, _, KeywordLex::Op(text @ ("&&" | "||")))) => out.push(Token {
                 kind: TokenKind::Operator,
                 text: (*text).to_string(),
-                span: Span::new(start, self.pos),
+                span: Span::new(self.pos - text.len(), self.pos),
                 synthetic: false,
             }),
+            // `xor` / `instanceof` keep their spelling: in v1–2 an upper-case `XOR` is an
+            // operator token whose text maps to no operator (legacy §1.1.3).
+            Some((_, _, KeywordLex::Op(_))) => self.push(out, TokenKind::Operator, start, self.pos),
             None => self.push(out, TokenKind::Ident, start, self.pos),
         }
     }
@@ -250,6 +269,10 @@ impl<'s> Lexer<'s> {
         let Some(text) = candidates.iter().find(|t| rest.starts_with(**t)) else {
             return false;
         };
+        if *text == "." && !self.version.at_least(2) {
+            // Legacy §1.1.5: no `.` token in v1 (the caller reports INVALID_CHAR).
+            return false;
+        }
         self.pos += text.len();
         let kind = match *text {
             "->" | "=>" => TokenKind::Arrow,
@@ -449,7 +472,8 @@ pub(crate) fn decode_string(raw: &str, version: Version) -> String {
                 it.next();
                 out.push('\t');
             }
-            Some('"') => {
+            // Legacy §1.1.6: v1 decodes only `\n` and `\t`.
+            Some('"') if version.at_least(2) => {
                 it.next();
                 out.push('"');
             }
@@ -457,7 +481,7 @@ pub(crate) fn decode_string(raw: &str, version: Version) -> String {
                 it.next();
                 out.push('$');
             }
-            Some('\\') => {
+            Some('\\') if version.at_least(2) => {
                 it.next();
                 out.push('\\');
             }

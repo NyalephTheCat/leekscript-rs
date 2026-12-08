@@ -2,10 +2,17 @@
 
 /// A LeekScript language version.
 ///
-/// Only versions 4 and 5 are implemented. The parser compares versions through
-/// [`Version::number`], so versions 1–3 can be added as further variants later.
+/// Versions 1–3 are the legacy versions (`docs/spec/legacy.md`), 4 is the default and highest
+/// public version, 5 is unreleased. Variants are declared in increasing order, so the derived
+/// ordering is the numeric one; the parser compares versions through [`Version::at_least`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub enum Version {
+    /// Version 1 (legacy: no classes, `@` references, case-insensitive keywords).
+    V1,
+    /// Version 2 (legacy: classes and objects, case-insensitive keywords).
+    V2,
+    /// Version 3 (legacy: case-sensitive keywords, `switch`, reserved words).
+    V3,
     /// Version 4 (the default and highest public version).
     #[default]
     V4,
@@ -14,9 +21,12 @@ pub enum Version {
 }
 
 impl Version {
-    /// The numeric version (4 or 5).
+    /// The numeric version (1 to 5).
     pub fn number(self) -> u32 {
         match self {
+            Version::V1 => 1,
+            Version::V2 => 2,
+            Version::V3 => 3,
             Version::V4 => 4,
             Version::V5 => 5,
         }
@@ -25,10 +35,27 @@ impl Version {
     /// The version with the given number, if implemented.
     pub fn from_number(n: u32) -> Option<Self> {
         match n {
+            1 => Some(Version::V1),
+            2 => Some(Version::V2),
+            3 => Some(Version::V3),
             4 => Some(Version::V4),
             5 => Some(Version::V5),
             _ => None,
         }
+    }
+
+    /// Every implemented version, in increasing order.
+    pub const ALL: [Version; 5] = [
+        Version::V1,
+        Version::V2,
+        Version::V3,
+        Version::V4,
+        Version::V5,
+    ];
+
+    /// `true` for the legacy versions 1–3 (legacy arrays, loose `==`, …).
+    pub fn is_legacy(self) -> bool {
+        !self.at_least(4)
     }
 
     /// `true` when this version is at least `n`.

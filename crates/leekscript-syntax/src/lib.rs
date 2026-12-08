@@ -1,7 +1,8 @@
-//! LeekScript lexer, parser and syntax tree for language versions 4 and 5.
+//! LeekScript lexer, parser and syntax tree for language versions 1 to 5.
 //!
 //! This crate is a clean-room implementation of the reference LeekScript front end, written from
-//! the project's specification (`docs/spec/syntax.md`). It reproduces the reference grammar
+//! the project's specification (`docs/spec/syntax.md`, and `docs/spec/legacy.md` for the legacy
+//! versions 1–3). It reproduces the reference grammar
 //! *including its quirks* (operator-tree precedence, `>>` assembled from `>` tokens, optional
 //! commas, statements without terminators, version-gated keywords…) and emits the parse-level
 //! diagnostics with the official error codes, in the reference's emission order.
@@ -24,6 +25,14 @@
 //!
 //! Name resolution and type analysis (spec §7, §9) are out of scope: they belong to the analysis
 //! crate, which consumes [`ast::Program`]. [`ErrorCode`] nevertheless lists every official code.
+//!
+//! # Legacy versions
+//!
+//! Versions 1–3 differ in lexing (case-insensitive keywords in v1–2, keyword sets per version,
+//! v1 `/*/` comments, no `.` token and fewer string escapes in v1) and parsing (no slices, elvis or
+//! annotations before v4, no classes or object literals in v1, …). The tree has the same shape
+//! for every version; what a node means (e.g. `[k: v]` builds a legacy array in v1–3, `^=` is a
+//! power-assignment in v1, `@` is a reference in v1) depends on [`Parsed::version`].
 
 pub mod ast;
 pub mod diagnostic;
@@ -68,9 +77,8 @@ impl Parsed {
 
 /// Parses a LeekScript source file.
 ///
-/// Pragmas may override the version and turn strict mode on (spec §1.2). A `// @version` pragma
-/// naming a version this crate does not implement (1–3) is accepted without diagnostic but
-/// ignored: the host version is used.
+/// Pragmas may override the version (1 to 4, or 5 with [`ParseOptions::allow_unreleased`]) and
+/// turn strict mode on (spec §1.2).
 pub fn parse(source: &str, options: &ParseOptions) -> Parsed {
     let max_version = if options.allow_unreleased { 5 } else { 4 };
     let pragmas = pragma::read_pragmas(source, max_version);

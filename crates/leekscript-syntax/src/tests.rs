@@ -563,9 +563,22 @@ fn shifts_are_assembled() {
 
 #[test]
 fn unmapped_operators() {
-    let parsed = p("x = a <<< b", Version::V4);
+    // Oracle: an unmapped operator is consumed without effect and the reader keeps expecting
+    // an operator, so `b` starts a new statement (`return 1 <<< 2` → `return 1`, then `2`).
+    let code = "x = a <<< b";
+    let parsed = p(code, Version::V4);
     assert!(parsed.diagnostics.is_empty());
-    assert_eq!(expr("x = a <<< b"), "(<<< (= x a) b)");
+    let stmts = &parsed.program.statements;
+    assert_eq!(stmts.len(), 2);
+    let StmtKind::Expr(e) = &stmts[0].kind else {
+        panic!("{stmts:?}")
+    };
+    assert_eq!(sx(code, e), "(= x a)");
+    assert_eq!(expr("a <<< + b"), "(+ a b)");
+    assert_eq!(
+        first_error("return 1 <<< 2", Version::V4),
+        Some(ErrorCode::CantAddInstructionAfterBreak)
+    );
 }
 
 #[test]
@@ -590,10 +603,11 @@ fn indexing_and_slices() {
 #[test]
 fn elvis_needs_adjacency() {
     assert_eq!(expr("a ?: b"), "(?: a b)");
-    // `a ? : b` is a ternary missing its middle: `:` in the operand state (spec §6.1 rule 4).
+    // `a ? : b` is a ternary missing its middle: `:` in the operand state is an unexpected
+    // operator (oracle; spec §6.1 rule 4 says VALUE_EXPECTED).
     assert_eq!(
         first_error("a ? : b", Version::V4),
-        Some(ErrorCode::ValueExpected)
+        Some(ErrorCode::OperatorUnexpected)
     );
     assert_eq!(
         first_error("true ? 'a' : 'b' : 'c'", Version::V4),
@@ -1382,4 +1396,321 @@ fn error_codes_have_official_names() {
     for c in ErrorCode::ALL {
         assert_eq!(ErrorCode::from_name(c.name()), Some(*c));
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Legacy versions 1–3 (`docs/spec/legacy.md`)
+// ---------------------------------------------------------------------------------------------
+
+fn warnings(code: &str, v: Version) -> Vec<ErrorCode> {
+    p(code, v)
+        .diagnostics
+        .iter()
+        .filter(|d| !d.is_error())
+        .map(|d| d.code)
+        .collect()
+}
+
+#[test]
+fn legacy_versions() {
+    assert_eq!(Version::ALL.map(Version::number), [1, 2, 3, 4, 5]);
+    for v in Version::ALL {
+        assert_eq!(Version::from_number(v.number()), Some(v));
+    }
+    assert!(Version::V1 < Version::V3 && Version::V3 < Version::V4);
+    assert!(Version::V3.is_legacy() && !Version::V4.is_legacy());
+    assert_eq!(Version::default(), Version::V4);
+    // A `// @version` pragma naming 1–3 now selects that version.
+    let parsed = p("// @version:2\nreturn 1", Version::V4);
+    assert_eq!(parsed.version, Version::V2);
+}
+
+#[test]
+fn legacy_keyword_case() {
+    // v1–2: case-insensitive lookup, original spelling kept; `class` only when exact.
+    let toks = lex("VAR Class class AND Or XOR", Version::V2).tokens;
+    assert_eq!(toks[0].kind, TokenKind::Keyword(crate::token::Keyword::Var));
+    assert_eq!(toks[0].text, "VAR");
+    assert_eq!(toks[1].kind, TokenKind::Ident);
+    assert_eq!(
+        toks[2].kind,
+        TokenKind::Keyword(crate::token::Keyword::Class)
+    );
+    assert!(toks[3].is_op("&&") && toks[4].is_op("||"));
+    assert_eq!(
+        (toks[5].kind, toks[5].text.as_str()),
+        (TokenKind::Operator, "XOR")
+    );
+    // Keywords of later versions are identifiers; v3 is case-sensitive.
+    assert_eq!(lex("new", Version::V1).tokens[0].kind, TokenKind::Ident);
+    assert_eq!(lex("switch", Version::V2).tokens[0].kind, TokenKind::Ident);
+    assert_eq!(lex("VAR", Version::V3).tokens[0].kind, TokenKind::Ident);
+    let code = "VAR x = 1; IF (x == 1) { RETURN 'a' } ELSE { RETURN 'b' }";
+    assert!(p(code, Version::V1).is_ok());
+    assert!(p(code, Version::V2).is_ok());
+    assert!(!p(code, Version::V3).is_ok());
+    for code in [
+        "return TRUE",
+        "return Not true",
+        "return true AND false",
+        "return NULL",
+    ] {
+        assert!(p(code, Version::V1).is_ok(), "{code}");
+    }
+    // `and` covers its last two characters (`&&`), as in the reference.
+    assert_eq!(
+        p("var and = 1", Version::V1).diagnostics[0].span,
+        crate::Span::new(5, 7)
+    );
+}
+
+#[test]
+fn legacy_text_checks() {
+    // Rules comparing the token text fail for an upper-case keyword (spec §2.4 rule 6).
+    assert_eq!(
+        first_error("FOR (VAR i = 0; i < 2; i++) {}", Version::V1),
+        Some(ErrorCode::VariableNameExpected)
+    );
+    assert_eq!(
+        first_error("for (var v IN [1]) {}", Version::V2),
+        Some(ErrorCode::KeywordUnexpected)
+    );
+    assert_eq!(
+        first_error("var i = 0; DO { i++ } WHILE (i < 3)", Version::V2),
+        Some(ErrorCode::WhileExpectedAfterDo)
+    );
+    assert!(p("if (false) {} ELSE IF (true) { return 2 }", Version::V2).is_ok());
+    assert_eq!(
+        first_error(
+            "if (false) return 1 else IF (true) return 2 ELSE return 3",
+            Version::V1
+        ),
+        Some(ErrorCode::NoIfBlock)
+    );
+    assert_eq!(
+        first_error("class A { PUBLIC x } return 1", Version::V2),
+        Some(ErrorCode::VariableNameExpected)
+    );
+    assert!(p("class A { final x = 1 } return 1", Version::V2).is_ok());
+    // `IN`, `AS`, `NEW` work by token kind.
+    for code in [
+        "return 1 IN [1]",
+        "return 1 AS integer",
+        "class A {} return NEW A()",
+    ] {
+        assert!(p(code, Version::V2).is_ok(), "{code}");
+    }
+    // An upper-case `XOR` is an operator mapping to nothing: consumed without effect.
+    let code = "var a = 1 XOR + 2";
+    let parsed = p(code, Version::V2);
+    assert!(parsed.is_ok());
+    let StmtKind::Var(decl) = &parsed.program.statements[0].kind else {
+        panic!()
+    };
+    assert_eq!(sx(code, decl.items[0].init.as_ref().unwrap()), "(+ 1 2)");
+    assert_eq!(
+        first_error("return 1 XOR 1", Version::V1),
+        Some(ErrorCode::CantAddInstructionAfterBreak)
+    );
+}
+
+#[test]
+fn legacy_lexing() {
+    // v1: `/*/` is a complete comment; a lone `.` is an invalid character.
+    assert!(p("/*/ return 1", Version::V1).is_ok());
+    assert!(p("/*/ return 1", Version::V2).program.statements.is_empty());
+    assert_eq!(
+        first_error("/*// basic; */ return 12;", Version::V1),
+        Some(ErrorCode::OperatorUnexpected)
+    );
+    assert_eq!(
+        first_error("var x = .5", Version::V1),
+        Some(ErrorCode::InvalidChar)
+    );
+    assert_eq!(
+        first_error("var x = .5", Version::V2),
+        Some(ErrorCode::ValueExpected)
+    );
+    assert_eq!(
+        first_error("var x = 1; return x.y", Version::V1),
+        Some(ErrorCode::InvalidChar)
+    );
+    assert!(p("return [1..2]", Version::V1).is_ok());
+    // Escapes: v1 decodes only `\n` and `\t`.
+    let value = |code: &str, v: Version| {
+        let parsed = p(code, v);
+        match &parsed.program.statements[0].kind {
+            StmtKind::Return(ReturnStmt {
+                value:
+                    Some(Expr {
+                        kind: ExprKind::String(s),
+                        ..
+                    }),
+                ..
+            }) => s.value.clone(),
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(value(r#"return "a\\b""#, Version::V1), r"a\\b");
+    assert_eq!(value(r#"return "a\\b""#, Version::V2), r"a\b");
+    assert_eq!(value(r#"return "a\"b""#, Version::V1), r#"a\"b"#);
+    assert_eq!(value(r#"return "a\"b""#, Version::V2), r#"a"b"#);
+    assert_eq!(value(r"return 'a\'b'", Version::V2), r"a\'b");
+    assert_eq!(value(r#"return "a\tb\n""#, Version::V1), "a\tb\n");
+}
+
+#[test]
+fn legacy_expressions() {
+    // Slices and elvis are v4+.
+    assert_eq!(
+        first_error("return [1, 2, 3][0:5]", Version::V3),
+        Some(ErrorCode::ClosingSquareBracketExpected)
+    );
+    assert_eq!(
+        first_error("var a = [1]; return a[:2]", Version::V3),
+        Some(ErrorCode::OperatorUnexpected)
+    );
+    assert_eq!(
+        codes("return null ?: 3", Version::V3),
+        [
+            ErrorCode::OperatorUnexpected,
+            ErrorCode::UncompleteExpression
+        ]
+    );
+    // Object literals are v2+.
+    assert_eq!(
+        first_error("return {}", Version::V1),
+        Some(ErrorCode::ValueExpected)
+    );
+    assert_eq!(
+        first_error("var b = 0 { b = 12 } return b", Version::V1),
+        Some(ErrorCode::ValueExpected)
+    );
+    assert!(p("return {a: 1}", Version::V2).is_ok());
+    // v1: a lone `not` / `!` is a variable of that name.
+    assert_eq!(expr_v("return not", Version::V1), "not");
+    assert_eq!(expr_v("return !", Version::V1), "!");
+    assert_eq!(
+        first_error("return not", Version::V2),
+        Some(ErrorCode::UncompleteExpression)
+    );
+    assert_eq!(
+        first_error("return 1 + not", Version::V1),
+        Some(ErrorCode::UncompleteExpression)
+    );
+    // `@` is the reference operator before declarations in v1–3 (annotations are v4+).
+    assert_eq!(
+        stmt_kinds("@unused var x = 1", Version::V3),
+        ["expr", "var"]
+    );
+    assert_eq!(expr_v("@a", Version::V1), "(@ a)");
+    // Duplicated literal keys: one warning per earlier equal key in v1–3.
+    assert_eq!(
+        warnings("return [1: 2, 1: 3, 1: 4]", Version::V2),
+        [ErrorCode::MapDuplicatedKey; 3]
+    );
+    assert!(p("return [1: 2, 1: 3]", Version::V3).is_ok());
+    assert!(!p("return [1: 2, 1: 3]", Version::V4).is_ok());
+}
+
+#[test]
+fn legacy_declarations() {
+    // `@` on declarations warns from v2 only.
+    for code in [
+        "function f(@a) { return a }",
+        "var g = function(@a) { return a }",
+        "for (var @v in [1]) {}",
+    ] {
+        assert!(warnings(code, Version::V1).is_empty(), "{code}");
+        assert_eq!(
+            warnings(code, Version::V2),
+            [ErrorCode::ReferenceDeprecated],
+            "{code}"
+        );
+    }
+    // Words of later versions are free names.
+    for code in [
+        "var new = 12 var b = @new",
+        "global final = 2",
+        "var switch = 3; return switch",
+        "var class = 1",
+    ] {
+        assert!(p(code, Version::V1).is_ok(), "{code}");
+    }
+    assert_eq!(
+        first_error("var switch = 3", Version::V3),
+        Some(ErrorCode::VariableNameUnavailable)
+    );
+    assert_eq!(
+        first_error("var new = 3", Version::V2),
+        Some(ErrorCode::VariableNameUnavailable)
+    );
+    // v1–2 globals: a fixed case-insensitive list.
+    assert_eq!(
+        first_error("global WHILE = 2", Version::V2),
+        Some(ErrorCode::VariableNameUnavailable)
+    );
+    assert!(p("global FINAL = 1", Version::V2).is_ok());
+    // Classes are v2+; built-in class names by version.
+    let parsed = p("class A {}", Version::V1);
+    assert_eq!(kinds(&parsed.program.statements)[..2], ["expr", "expr"]);
+    assert_eq!(
+        parsed.first_error().map(|d| d.code),
+        Some(ErrorCode::ValueExpected)
+    );
+    assert!(p("class Array {} return Array", Version::V2).is_ok());
+    assert_eq!(
+        first_error("class Array {}", Version::V3),
+        Some(ErrorCode::VariableNameUnavailable)
+    );
+    assert_eq!(
+        first_error("class Class {}", Version::V2),
+        Some(ErrorCode::VariableNameUnavailable)
+    );
+    assert_eq!(
+        first_error("class Final {}", Version::V2),
+        Some(ErrorCode::VariableNameUnavailable)
+    );
+    // `void` is an identifier in v1–2 but still a type name.
+    assert!(p("function f() => void { return; }", Version::V1).is_ok());
+    assert_eq!(
+        first_error("function f(Null x) { return x }", Version::V2),
+        Some(ErrorCode::ParameterNameExpected)
+    );
+}
+
+#[test]
+fn legacy_function_keyword_quirk() {
+    // v1–2: `Function` is the keyword `function`, still accepted as a type.
+    for code in [
+        "Function< => integer> f = function() { return 1 }",
+        "function f(Function g) { return g() }",
+        "function f() => Function< => void> { return null }",
+        "Array<Function> a = []",
+        "var x = Function() { return 2 }",
+        "Function f() { return 3 } return f()",
+        "Function f; return 1",
+    ] {
+        assert!(p(code, Version::V1).is_ok(), "{code}");
+    }
+    // `Function f` without `(` declares nothing; `= …` then starts a new statement.
+    let parsed = p("Function f; return 1", Version::V2);
+    assert_eq!(kinds(&parsed.program.statements), ["empty", "return"]);
+    assert!(parsed.program.hoisted.functions.is_empty());
+    assert_eq!(
+        first_error("Function f = function() {}", Version::V2),
+        Some(ErrorCode::OperatorUnexpected)
+    );
+    assert_eq!(
+        first_error("var g = function(Function h) { return 1 }", Version::V2),
+        Some(ErrorCode::ParameterNameExpected)
+    );
+    assert_eq!(
+        first_error("FUNCTION f; return 1", Version::V1),
+        Some(ErrorCode::OpeningParenthesisExpected)
+    );
+    assert_eq!(
+        first_error("var Function = 1", Version::V1),
+        Some(ErrorCode::VariableNameUnavailable)
+    );
 }

@@ -245,7 +245,8 @@ pub enum TokenKind {
     Str,
     /// Number literal text.
     Number,
-    /// Operator text (also `xor`, `instanceof`, and `&&`/`||` produced by `and`/`or`).
+    /// Operator text (also `xor`, `instanceof`, and `&&`/`||` produced by `and`/`or`; in v1–2
+    /// an upper-case `XOR` / `INSTANCEOF` keeps its spelling and maps to no operator).
     Operator,
     /// `->` or `=>`.
     Arrow,

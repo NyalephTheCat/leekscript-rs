@@ -77,7 +77,7 @@ impl Parser<'_> {
             if name.kind == TokenKind::Eof {
                 return Ok(());
             }
-            let unavailable = self.is_reserved_token(&name)
+            let unavailable = self.is_unavailable_global_word(&name)
                 || self.fp_functions.contains(&name.text)
                 || self.globals.contains(&name.text);
             if unavailable {
@@ -115,8 +115,17 @@ impl Parser<'_> {
         if name.kind == TokenKind::LParen || name.is_op("<") {
             return Ok(());
         }
-        // Spec §7.6 rule 3 (first pass). v5 FUNCTION_OVERLOADING allows a same-named function.
-        let unavailable = self.is_reserved_token(&name)
+        let kw = self.tok(self.pos - 1);
+        if self.legacy_function_type(self.pos - 1)
+            || (kw.text == "Function" && !self.version.at_least(3) && name.kind != TokenKind::Ident)
+        {
+            // Oracle (v1–2): the type `Function` (`Array<Function>`, `=> Function {`, `Function f`
+            // without `(`) is not a declaration.
+            return Ok(());
+        }
+        // Spec §7.6 rule 3 (first pass): the keyword test only applies from v3. v5
+        // FUNCTION_OVERLOADING allows a same-named function.
+        let unavailable = (self.version.at_least(3) && self.is_reserved_token(&name))
             || self.globals.contains(&name.text)
             || (!self.version.at_least(5) && self.fp_functions.contains(&name.text));
         if unavailable {
@@ -133,7 +142,8 @@ impl Parser<'_> {
         }
         let mut param_count = 0;
         if self.cur().kind != TokenKind::LParen {
-            let span = self.cur().span;
+            // Oracle: reported at the token after (`x = function { }` → at the end of file).
+            let span = self.peek(1).span;
             self.error(ErrorCode::OpeningParenthesisExpected, span);
         } else {
             self.bump();
@@ -143,10 +153,8 @@ impl Parser<'_> {
             loop {
                 let t = self.cur().clone();
                 match t.kind {
-                    TokenKind::Eof => {
-                        self.error(ErrorCode::ParenthesisExpectedAfterParameters, t.span);
-                        break;
-                    }
+                    // Oracle: an unclosed list is reported by the second pass only.
+                    TokenKind::Eof => break,
                     TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
                     TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace if depth > 0 => {
                         depth -= 1

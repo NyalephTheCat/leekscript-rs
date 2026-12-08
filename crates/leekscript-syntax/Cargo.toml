@@ -1,6 +1,6 @@
 [package]
 name = "leekscript-syntax"
-description = "LeekScript lexer, parser and syntax tree (v4 and v5), with the official parse diagnostics (unofficial)"
+description = "LeekScript lexer, parser and syntax tree (versions 1 to 5), with the official parse diagnostics (unofficial)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

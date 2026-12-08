@@ -291,7 +291,7 @@ pub enum ForDecl {
 pub struct ForBinding {
     /// Declaration.
     pub decl: ForDecl,
-    /// Span of a deprecated `@` reference marker.
+    /// Span of an `@` reference marker (v1: by-reference binding; v2+: deprecated no-op).
     pub reference: Option<Span>,
     /// Variable name.
     pub name: Ident,
@@ -370,7 +370,7 @@ pub enum SwitchLabel {
 pub struct Param {
     /// Declared type.
     pub ty: Option<TypeExpr>,
-    /// Span of a deprecated `@` reference marker.
+    /// Span of an `@` reference marker (v1: by-reference binding; v2+: deprecated no-op).
     pub reference: Option<Span>,
     /// Parameter name (for an invalid name, the offending token's text).
     pub name: Ident,
@@ -580,9 +580,9 @@ pub enum ExprKind {
     Class,
     /// `super`.
     Super,
-    /// `[a, b]` (v4+: Array).
+    /// `[a, b]` (v4+: Array; v1–3: legacy array).
     Array(Vec<Expr>),
-    /// `[k: v]` (v4+: Map).
+    /// `[k: v]` and `[:]` (v4+: Map; v1–3: legacy array).
     Map(Vec<MapEntry>),
     /// `<a, b, 1..3>`.
     Set(Vec<SetItem>),
@@ -840,7 +840,7 @@ pub enum UnaryOp {
     PreInc,
     /// `--` (prefix)
     PreDec,
-    /// `@` (reference, deprecated in v2+)
+    /// `@` (v1: reference / no-copy marker; v2+: no-op, deprecated)
     Ref,
     /// `new`
     New,
@@ -917,13 +917,13 @@ pub enum BinaryOp {
     UShrAssign,
     BitAndAssign,
     BitOrAssign,
-    /// `^=` (xor-assignment in v2+)
+    /// `^=` (xor-assignment in v2+, power-assignment in v1)
     BitXorAssign,
     CoalesceAssign,
-    /// `<<<`: lexed but mapped to no operator; the reference keeps only the left operand
-    /// (spec §6.5 rule 7).
+    /// `<<<`: lexed but mapped to no operator. No longer produced: the parser drops such
+    /// operator tokens (`a <<< + b` is `a + b`, oracle); kept for API compatibility.
     UnmappedShl3,
-    /// `<<<=`: like [`BinaryOp::UnmappedShl3`].
+    /// `<<<=`: like [`BinaryOp::UnmappedShl3`] (no longer produced).
     UnmappedShl3Assign,
 }
 

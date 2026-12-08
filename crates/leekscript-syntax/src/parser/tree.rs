@@ -139,6 +139,25 @@ impl Tree {
         )
     }
 
+    /// The prefix operator when the tree holds only a prefix operator without operand.
+    pub(crate) fn lone_prefix(&self) -> Option<(UnaryOp, Span)> {
+        match &self.root {
+            Node::Bin {
+                op: None,
+                left: Some(l),
+                ..
+            } => match l.as_ref() {
+                Node::Prefix {
+                    op,
+                    span,
+                    operand: None,
+                } => Some((*op, *span)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Inserts an operand (or a prefix node waiting for its operand) in the open slot.
     pub(crate) fn add_operand(&mut self, item: Node) {
         if let Err(item) = add_operand(&mut self.root, item) {
