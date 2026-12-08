@@ -1010,9 +1010,10 @@ parameters.
    `Math.floor/ceil`; on integers they are identities (`NumberClass.java`).
 7. `**` on integers = trunc of `Math.pow` (saturating, inexact above 2^53).
 8. `Math.sin/cos/tan/asin/acos/atan/atan2/exp/log/log10/cbrt/pow/hypot/sqrt` and `log2(x) =
-   log(x)/log(2)`. **Open:** Java `Math` allows HotSpot intrinsics that may differ from `StrictMath`
-   (fdlibm) in the last ulp for some functions; the reference results come from the running JVM.
-   `sqrt` is correctly rounded.
+   log(x)/log(2)`: the reference's results come from the running JVM; HotSpot x86_64 serves
+   `sin cos tan exp log log10 pow cbrt` from CPU-specific stubs (≤ 1 ulp from fdlibm, a known gap)
+   and the others from fdlibm (bit-exact here) (stdlib §3 "Precision"). `sqrt` is correctly
+   rounded.
 9. Number printing = `Long.toString` and `Double.toString` (§5.2).
 10. Strings are UTF-16; `charAt`/length/indexing/ordering are per code unit.
 

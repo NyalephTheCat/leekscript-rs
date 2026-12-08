@@ -389,5 +389,5 @@ pub fn sort_cost(n: usize) -> i64 {
         return 1;
     }
     let nf = n as f64;
-    1 + (5.0 * nf * libm::log(nf)) as i64
+    1 + (5.0 * nf * crate::jmath::log(nf)) as i64
 }

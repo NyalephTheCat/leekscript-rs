@@ -110,11 +110,11 @@ pub fn java_bit_length(b: &BigInt) -> u64 {
 pub fn big_to_string(h: &mut dyn Host, b: &BigInt) -> String {
     h.ctx().charge_unchecked(10);
     let bits = java_bit_length(b);
-    if (bits as f64) <= 20.0 / 2f64.log10() {
+    if (bits as f64) <= 20.0 / crate::jmath::log10(2.0) {
         return b.to_string();
     }
     h.ctx().charge_unchecked(100 + (bits / 128) as i64);
-    let digits = (bits as f64 * 2f64.log10()).floor() as i64;
+    let digits = (bits as f64 * crate::jmath::log10(2.0)).floor() as i64;
     let scale = BigInt::from(10u32).pow((digits - 10).max(0) as u32);
     let head_full = (b / &scale).to_string();
     let head_len = if b.is_negative() { 11 } else { 10 };

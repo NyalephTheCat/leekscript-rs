@@ -335,13 +335,28 @@ Versions: everything below exists in v1–v4 except the functions marked **v4+**
 (`setMinVersion(4)`). In v5 the pre-v4 functions (math, `rand*`, `toFixed`) are only
 available as `Math.f(…)`/`Number.f(…)`/`x.f()`; the v4+ bit utilities stay free.
 
-**Precision.** Real functions delegate to `java.lang.Math`. `sqrt` is correctly rounded
-(IEEE). `sin cos tan exp log log10 pow` (and possibly `cbrt`) may be served by HotSpot
-intrinsics, which `java.lang.Math` allows to differ from `StrictMath` (fdlibm) by ≤ 1 ulp;
-`asin acos atan atan2 hypot` delegate to `StrictMath` (fdlibm algorithms). **Open:** exact
-bit-for-bit parity of the transcendental functions with the production JVM; recommended
-approach is an fdlibm port plus oracle checks, accepting ≤ 1 ulp differences where the
-intrinsics disagree.
+**Precision.** Real functions delegate to `java.lang.Math`, which may differ from `StrictMath`
+(fdlibm) by one ulp; the results are those of the JVM that runs the reference. Measured on
+HotSpot x86_64 (OpenJDK 27.0.1, AMD Zen 5) with millions of random arguments per function over
+several ranges (tiny, `[-1, 1]`, `[-10³, 10³]`, near multiples of π/2, near 1, overflow and
+underflow thresholds, huge, subnormal, specials):
+
+* `asin acos atan atan2 hypot sqrt`: `Math` = `StrictMath` on every argument (fdlibm 5.3;
+  `sqrt` correctly rounded). The implementation (`leekscript_runtime::jmath`) is bit-exact:
+  fdlibm algorithms, `atan2` ported from fdlibm 5.3 (the `libm` crate's `atan2` differs from it
+  when `|y/x|` > 2^60 and `x` < 0).
+* `sin cos tan exp log log10 pow cbrt`: HotSpot replaces them, in the interpreter and in C1/C2
+  code alike (identical results under `-Xint`, before and after warm-up), by hand-written
+  x86_64 stubs derived from Intel's LIBM; `-XX:-UseLibmIntrinsic` gives yet other results. These
+  are table-driven algorithms specific to the JVM build and the CPU (`log`, `log10` and `pow`
+  round the result of the approximate-reciprocal instruction `rcpps`, whose exact value differs
+  between CPU models), and aarch64 JVMs use fdlibm instead. **Known gap:** the implementation
+  uses the `libm` crate (musl/fdlibm, identical on every target), which differs from the
+  x86_64 stubs in the last bit on about `sin` 2.5 %, `cos` 2.6 %, `tan` 2.5 %, `exp` 4.5 %,
+  `log` 2.5 %, `log10` 0.5 %, `cbrt` 0.2 %, `pow` 7.9 % of arguments (always ≤ 1 ulp). A
+  bit-exact port of the stubs is possible (verified: 0 mismatches on this CPU) but the stubs'
+  code and tables are GPLv2-licensed OpenJDK sources, so it is not part of this toolchain.
+* `log2(x)` = `Math.log(x) / Math.log(2)`, and the sort cost `5 · n · ln n` uses the same `log`.
 
 ### 3.1 `abs(x)`
 Versions: `(real) → real`, `(integer) → integer`, `(big_integer) → big_integer`

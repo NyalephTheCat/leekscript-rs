@@ -41,18 +41,9 @@ fn is_real(v: &Value) -> bool {
 }
 
 /// Java `Math.pow` (special cases differ from C `pow`: a NaN exponent gives NaN, `±1 ** ±∞`
-/// gives NaN).
+/// gives NaN), see [`crate::jmath::pow`].
 pub fn java_pow(x: f64, y: f64) -> f64 {
-    if y == 0.0 {
-        return 1.0;
-    }
-    if y.is_nan() || x.is_nan() {
-        return f64::NAN;
-    }
-    if x.abs() == 1.0 && y.is_infinite() {
-        return f64::NAN;
-    }
-    libm::pow(x, y)
+    crate::jmath::pow(x, y)
 }
 
 // ---------------------------------------------------------------------------------------------
