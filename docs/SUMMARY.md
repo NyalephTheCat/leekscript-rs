@@ -8,6 +8,7 @@
 - [Values and semantics](spec/semantics.md)
 - [Operation counting and RAM](spec/operations.md)
 - [Standard library](spec/stdlib.md)
+- [Versions 1 to 3](spec/legacy.md)
 
 # Project
 
