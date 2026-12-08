@@ -163,12 +163,29 @@ fn outcome_of(out: &RunOutcome) -> String {
     format!("R:{}", out.result.as_deref().unwrap_or("?"))
 }
 
+/// Whether the oracle failed while compiling its generated Java (`COMPILE_JAVA`): a
+/// compilation error for us.
+fn java_compile_error(o: &Value) -> bool {
+    o["exception"].as_str() == Some("COMPILE_JAVA") && o["ops"].is_null()
+}
+
+/// The reference names snippets `<snippet N>` with a process-wide counter: not comparable.
+fn normalize_snippet(r: &str) -> String {
+    match (r.find("<snippet "), r.find('>')) {
+        (Some(a), Some(b)) if b > a => format!("{}<snippet>{}", &r[..a], &r[b + 1..]),
+        _ => r.to_string(),
+    }
+}
+
 fn oracle_outcome(o: &Value) -> String {
+    if java_compile_error(o) {
+        return "C:COMPILE_JAVA".into();
+    }
     if let Some(e) = o["exception"].as_str() {
         return format!("E:{e}");
     }
     if let Some(r) = o["result"].as_str() {
-        return format!("R:{r}");
+        return format!("R:{}", normalize_snippet(r));
     }
     match o["errors"][0]["code"].as_str() {
         Some(c) => format!("C:{c}"),
@@ -226,6 +243,9 @@ fn my_diagnostics(code: &str, out: &RunOutcome) -> Vec<Diag> {
 
 fn oracle_diagnostics(o: &Value) -> Vec<Diag> {
     let mut v = Vec::new();
+    if java_compile_error(o) {
+        v.push(("E".into(), "COMPILE_JAVA".into(), None, Vec::new()));
+    }
     for (key, sev) in [("errors", "E"), ("warnings", "W")] {
         for d in o[key].as_array().into_iter().flatten() {
             let pos = d["line"].as_u64().map(|line| {

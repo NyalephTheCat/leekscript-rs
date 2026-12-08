@@ -200,8 +200,9 @@ pub(crate) struct Vm<'p, 'h> {
 /// Conversion site of `as` ([`Vm::convert_at`]).
 const CAST_SITE: i64 = -1;
 
+/// A failed typed conversion: a Java `ClassCastException` in the reference.
 fn fatal_cast(from: &Value, to: &str) -> RuntimeError {
-    RuntimeError::with_params(
+    RuntimeError::host(
         ErrorCode::ImpossibleCast,
         vec![from.type_name(), to.to_string()],
     )
@@ -509,7 +510,8 @@ impl<'p, 'h> Vm<'p, 'h> {
     #[inline(never)]
     fn container_cast_failed(&mut self, v: &Value, conv: &Conv, site: i64) -> RuntimeError {
         let name = conv_name(conv, &self.prog.classes).unwrap_or_default();
-        let fatal = fatal_cast(v, &name);
+        // Oracle: a cast exception without message, reported with unknown types.
+        let fatal = RuntimeError::host(ErrorCode::ImpossibleCast, vec!["?".into(), "?".into()]);
         let ty = Value::from(v.type_name().as_str());
         let logged = if site == CAST_SITE {
             log_error(
@@ -2828,14 +2830,14 @@ impl<'p, 'h> Vm<'p, 'h> {
                 self.s.arg_refs.clear();
                 r
             }
-            Callee::Method(o, name, resolved, optional) => {
+            Callee::Method(o, name, resolved, optional, dynamic) => {
                 let o = self.eval(o, f)?;
                 if *optional && o.is_null() {
                     return Ok(Value::Null);
                 }
                 let args = self.eval_args(args, f)?;
                 self.s.static_method = *resolved;
-                self.call_method(&o, name, args, f.class)
+                self.call_method(&o, name, args, f.class, *dynamic)
             }
             Callee::ThisMethod(c, name) => {
                 let args = self.eval_args(args, f)?;
@@ -2877,7 +2879,7 @@ impl<'p, 'h> Vm<'p, 'h> {
                     }
                     None if (name == "keys" || name == "values") && args.is_empty() => {
                         let this = f.this.clone();
-                        self.call_method(&this, name, args, f.class)
+                        self.call_method(&this, name, args, f.class, false)
                     }
                     None => {
                         let pname = Value::from(self.prog.classes[p].name.as_str());
@@ -3060,12 +3062,16 @@ impl<'p, 'h> Vm<'p, 'h> {
         Ok(Value::Null)
     }
 
+    /// `o.name(args)`; `dynamic` when the receiver is not statically an instance of a user
+    /// class: a host exception raised by the method is then logged and the call yields null
+    /// (semantics §6.5).
     fn call_method(
         &mut self,
         o: &Value,
         name: &str,
         args: Vec<Value>,
         from: Option<ClassIdx>,
+        dynamic: bool,
     ) -> R<Value> {
         let n = args.len();
         match o {
@@ -3085,14 +3091,17 @@ impl<'p, 'h> Vm<'p, 'h> {
                         log_error(self, code, &[cname, Value::from(name)])?;
                         return Ok(Value::Null);
                     }
-                    return self.invoke(
-                        m.func,
-                        args,
-                        o.clone(),
-                        Some(dc),
-                        Rc::new(Vec::new()),
-                        true,
-                    );
+                    let r =
+                        self.invoke(m.func, args, o.clone(), Some(dc), Rc::new(Vec::new()), true);
+                    return match r {
+                        Err(e) if dynamic && e.host_exception => {
+                            let params: Vec<Value> =
+                                e.params.iter().map(|p| Value::from(p.as_str())).collect();
+                            log_error(self, e.code, &params)?;
+                            Ok(Value::Null)
+                        }
+                        r => r,
+                    };
                 }
                 if let Some(k) = self.field_index(inst, name) {
                     let v = inst.get(k).unwrap_or_default();

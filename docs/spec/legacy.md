@@ -706,7 +706,7 @@ v2–3 15; `var a = [1, 2, 3]; var b = a; return 0` → v1 41 (17 + 1 + 7 + 1 + 
 | `bitCount trailingZeros bitLength setBit testBit leadingZeros bitReverse byteReverse rotateLeft rotateRight realBits bitsToReal isFinite isInfinite isNaN isPermutation` | `FUNCTION_NOT_AVAILABLE [4, v]` | yes | `LeekFunctions.java:96-140` |
 | `arrayRemoveAll arraySlice arrayFind arraySome arrayEvery arrayGet arrayRandom arrayFrequencies arrayChunk arrayUnique arrayRotate arrayClear` | `FUNCTION_NOT_AVAILABLE` | yes | `LeekFunctions.java:178-255` |
 | all `map*` functions (`mapSize` … `mapPutAll`) | `FUNCTION_NOT_AVAILABLE` | yes | `LeekFunctions.java:261-291` |
-| `arrayToSet(a)` | registered, but compilation fails with an internal `COMPILE_JAVA` exception (no legacy implementation) | yes | oracle |
+| `arrayToSet(a)` | registered, but compilation fails with an internal `COMPILE_JAVA` exception (no legacy implementation), whether it is called or used as a value; we report it as the compilation error `COMPILE_JAVA` (62) at the name | yes | oracle |
 | everything else (math, string, set, interval, JSON, color, system, fight functions) | available | available | |
 
 conf: `arrayGet`, `arrayRotate`, `mapClear`, `mapEvery`, `mapFill`, `mapFilter`, `mapFold`, `mapGet`,

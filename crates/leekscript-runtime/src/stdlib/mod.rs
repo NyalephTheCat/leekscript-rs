@@ -353,7 +353,7 @@ pub fn fn_param(h: &mut dyn Host, args: &[Value], i: usize) -> Result<Option<Val
 fn null_deref(kind: &str) -> RuntimeError {
     // Spec §1.3 (Open): a null set/interval argument reaches the implementation and fails
     // with a host NullPointerException, mapped to IMPOSSIBLE_CAST(null, type).
-    RuntimeError::with_params(ErrorCode::ImpossibleCast, vec!["null".into(), kind.into()])
+    RuntimeError::host(ErrorCode::ImpossibleCast, vec!["null".into(), kind.into()])
 }
 
 /// A `set` parameter: another kind silently gives `None` (default result); null is fatal.

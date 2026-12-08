@@ -182,6 +182,11 @@ Insertion-ordered hash set with the same element identity as map keys. Details i
    (`test:TestObject.java:1080`, `test:TestBigInt.java:146`).
 3. User classes without `extends` have no parent class value. **Open:** `new A() instanceof Object`
    and `… instanceof Value` therefore look false; untested.
+   A user class extending `Array` or `Map` (directly or through user parents) is not
+   instantiable as such: `new A(…)` yields a plain empty array (legacy array in v1–3) or map,
+   charged 1 like any construction; its fields and methods are unreachable (`new A() instanceof
+   A` is false, `a.m()` logs UNKNOWN_FIELD) (oracle). Extending `Set` fails to compile in the
+   reference (Java compilation error).
 4. `typeOf(x)` returns (`ValueClass.java:typeOf`, `LeekValueManager.java:143-157`,
    `LeekConstants.java:28-38`): 0 null, 1 number (integer, real, big), 2 boolean, 3 string,
    4 array, 5 function, 6 class, 7 object (anonymous or instance), 8 map, 9 set, 10 interval.
@@ -757,7 +762,11 @@ resolved on the class value.
    PRIVATE_METHOD/PROTECTED_METHOD(receiver's class, m) logged); otherwise, if a field `m` exists, its value is executed;
    otherwise log UNKNOWN_FIELD(object, m), null. On an anonymous object a missing `m` logs
    UNKNOWN_METHOD(`Object`, `m(x, …)`) (one `x` per argument) instead (oracle). An error raised
-   inside a method body propagates.
+   inside a method body propagates — except, when the receiver's static type is not exactly a
+   user class (`var s`, a nullable or container-element receiver), an error the reference raises
+   as a *Java exception* (a failed typed conversion: IMPOSSIBLE_CAST(from, to), or `?`, `?` after a
+   failed container conversion; a null set/interval argument) is logged with its parameters and
+   the call yields null (`AI.java:4079-4130`, oracle).
 4. Statically typed receivers compile to direct Java field/method access: visibility is checked at
    compile time and a null receiver raises a Java NullPointerException → fatal UNKNOWN_FIELD /
    IMPOSSIBLE_CAST (`AI.java:948-972`).

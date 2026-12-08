@@ -1805,6 +1805,11 @@ impl<'s> Analyzer<'s> {
                 // Used as a value (calls are handled by `call`).
                 self.pre_err(ErrorCode::FilePathExpected, e.span, vec![]);
             }
+            Binding::System(n) if n == "arrayToSet" && self.version < 4 => {
+                // Oracle: v1–3 have no legacy `arrayToSet`; the reference's generated Java
+                // does not compile, whether the function is called or used as a value.
+                self.err(ErrorCode::CompileJava, e.span, vec![]);
+            }
             _ => {}
         }
         let t = self.binding_type(&b);

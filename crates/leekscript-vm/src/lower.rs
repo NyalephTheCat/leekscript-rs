@@ -1302,6 +1302,18 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// The construction of user class `c`: a class extending `Array` or `Map` (directly or
+    /// through its parents) builds a plain empty array or map (oracle: `class A extends Array
+    /// {}`, `new A()` is `[]`, charged 1 like any construction), with its static cost.
+    fn new_callee(&self, c: usize) -> (Callee, i64) {
+        let root = self.an.class_chain(c).last().copied().unwrap_or(c);
+        match self.an.classes[root].builtin_parent.as_deref() {
+            Some("Array") => (Callee::NewBuiltin(BuiltinClass::Array), 1),
+            Some("Map") => (Callee::NewBuiltin(BuiltinClass::Map), 1),
+            _ => (Callee::New(c), 0),
+        }
+    }
+
     /// A `static final` literal field read from the current code, when visible there.
     fn visible_constant(&self, c: usize, name: &str) -> Option<Value> {
         for k in self.an.class_chain(c) {
@@ -1979,7 +1991,10 @@ impl<'a> Lowerer<'a> {
                 let _ = e;
                 match &operand.kind {
                     ExprKind::Ident(_) => match self.an.binding(operand) {
-                        Some(Binding::Class(c)) => (Expr::Call(Callee::New(*c), Vec::new()), 0),
+                        Some(Binding::Class(c)) => {
+                            let (callee, cost) = self.new_callee(*c);
+                            (Expr::Call(callee, Vec::new()), cost)
+                        }
                         Some(Binding::BuiltinClass(b)) => match builtin_class(b) {
                             Some(b) => (Expr::Call(Callee::NewBuiltin(b), Vec::new()), 0),
                             None => (Expr::Const(Value::Null), 0),
@@ -2285,7 +2300,8 @@ impl<'a> Lowerer<'a> {
                 }
                 Some(Binding::Class(c)) => {
                     let (xs, ac) = self.args(args);
-                    return (Expr::Call(Callee::New(c), xs), ac);
+                    let (callee, cost) = self.new_callee(c);
+                    return (Expr::Call(callee, xs), ac + cost);
                 }
                 Some(Binding::BuiltinClass(b)) => {
                     let (xs, ac) = self.args(args);
@@ -2348,6 +2364,7 @@ impl<'a> Lowerer<'a> {
                         ac + 1,
                     );
                 }
+                let dynamic = !matches!(self.an.type_of(&**object), Type::Instance(_));
                 let (o, oc) = self.expr(object);
                 let (mut xs, ac) = self.args(args);
                 let mut cost = oc + ac + 1;
@@ -2389,7 +2406,13 @@ impl<'a> Lowerer<'a> {
                 }
                 return (
                     Expr::Call(
-                        Callee::Method(Box::new(o), name.name.clone(), resolved, *optional),
+                        Callee::Method(
+                            Box::new(o),
+                            name.name.clone(),
+                            resolved,
+                            *optional,
+                            dynamic,
+                        ),
                         xs,
                     ),
                     cost,

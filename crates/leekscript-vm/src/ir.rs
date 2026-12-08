@@ -362,9 +362,10 @@ pub enum Callee {
     Host(FnId),
     /// A value (function, class…).
     Value(Box<Expr>),
-    /// `o.m(…)`: method by name on a receiver; the flag tells that a v5 built-in method was
-    /// resolved statically (its cost is already static).
-    Method(Box<Expr>, String, bool, bool),
+    /// `o.m(…)`: method by name on a receiver; the flags tell that a v5 built-in method was
+    /// resolved statically (its cost is already static), that the call is `?.`, and that the
+    /// receiver is not statically a user-class instance (dynamic dispatch).
+    Method(Box<Expr>, String, bool, bool, bool),
     /// `m(…)` inside a class: method of `this` (or static method of the class).
     ThisMethod(ClassIdx, String),
     /// `super.m(…)`: the parent's implementation (static dispatch).
