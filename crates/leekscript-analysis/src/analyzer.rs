@@ -2955,6 +2955,30 @@ impl<'s> Analyzer<'s> {
         }
     }
 
+    /// The type check the reference still makes on an assignment it refuses (a function
+    /// name, a final field, a non-assignable target): an incompatible `=` also warns
+    /// `ASSIGNMENT_INCOMPATIBLE_TYPE` against the target's type.
+    fn refused_assignment_type(
+        &mut self,
+        e: &Expr,
+        op: BinaryOp,
+        left: &Expr,
+        right: &Expr,
+        lt: &Type,
+        rt: &Type,
+    ) {
+        if op == BinaryOp::Assign && !lt.is_any() && lt.accepts(rt, &self.out) == Cast::Incompatible
+        {
+            let params = vec![
+                self.text(right.span),
+                self.ty(rt),
+                self.text(left.span),
+                self.ty(lt),
+            ];
+            self.warn(ErrorCode::AssignmentIncompatibleType, e.span, params);
+        }
+    }
+
     fn assignment(&mut self, e: &Expr, op: BinaryOp, left: &Expr, right: &Expr) -> Type {
         use BinaryOp::*;
         let lt = self.expr(left);
@@ -2963,6 +2987,7 @@ impl<'s> Analyzer<'s> {
         self.forget_narrowing(target);
         if self.is_function_name(target) {
             self.pre_err(ErrorCode::CannotRedefineFunction, e.span, vec![]);
+            self.refused_assignment_type(e, op, left, right, &lt, &rt);
             return lt;
         }
         // Final members.
@@ -3003,10 +3028,12 @@ impl<'s> Analyzer<'s> {
         };
         if final_err {
             self.err(ErrorCode::CannotAssignFinalField, e.span, vec![]);
+            self.refused_assignment_type(e, op, left, right, &lt, &rt);
             return lt;
         }
         if !self.is_lvalue(target) {
             self.err(ErrorCode::CantAssignValue, e.span, vec![]);
+            self.refused_assignment_type(e, op, left, right, &lt, &rt);
             return lt;
         }
         let value_t = match op {
@@ -3121,7 +3148,8 @@ impl<'s> Analyzer<'s> {
                     name.span,
                     params,
                 );
-                Type::Any
+                // Oracle: a missing member is typed `null` (calling it is NOT_CALLABLE).
+                Type::Null
             }
             Type::ClassValue(Some(ClassRef::User(c))) => {
                 let c = *c;
@@ -3378,6 +3406,17 @@ impl<'s> Analyzer<'s> {
                 self.system_call(e, callee, name, &arg_ts, args)
             }
             (ExprKind::Ident(_), Some(Binding::Class(c))) => {
+                // Oracle: arguments to a class without any constructor (inherited included).
+                let no_ctor = self
+                    .out
+                    .class_chain(c)
+                    .iter()
+                    .all(|k| self.out.classes[*k].constructors.is_empty());
+                if no_ctor && n > 0 && self.out.classes[c].builtin_parent.is_none() {
+                    let cname = self.out.classes[c].name.clone();
+                    self.err(ErrorCode::UnknownConstructor, callee.span, vec![cname]);
+                    self.arity_incompatible(e.span, &arg_ts, &[], false);
+                }
                 self.constructor_checks(c, n, callee.span);
                 self.check_ctor_args(c, e.span, &arg_ts);
                 Type::Instance(c)
@@ -3435,6 +3474,9 @@ impl<'s> Analyzer<'s> {
                 }
             }
             (ExprKind::Member { object, name, .. }, _) => {
+                if self.out.types.get(&NodeId::of(callee)) == Some(&Type::Null) {
+                    self.not_callable(e, callee, &Type::Null, &arg_ts);
+                }
                 self.method_call(e, object, name, n, &arg_ts)
             }
             _ => {
@@ -3454,8 +3496,7 @@ impl<'s> Analyzer<'s> {
                     let params = vec![self.text(callee.span), self.ty(&ct)];
                     self.warn(ErrorCode::MayNotBeCallable, callee.span, params);
                 } else if none && !ct.is_any() {
-                    let params = vec![self.text(callee.span), self.ty(&ct)];
-                    self.warn(ErrorCode::NotCallable, callee.span, params);
+                    self.not_callable(e, callee, &ct, &arg_ts);
                 }
                 match &ct {
                     Type::Function(f) => {
@@ -3541,6 +3582,14 @@ impl<'s> Analyzer<'s> {
             .iter()
             .map(|&v| self.out.vars[v].declared.clone().unwrap_or(Type::Any))
             .collect()
+    }
+
+    /// Calling a value of a type that is never callable: `NOT_CALLABLE` on the callee and the
+    /// call-level `INCOMPATIBLE_TYPE` (no parameters) (oracle).
+    fn not_callable(&mut self, e: &Expr, callee: &Expr, t: &Type, args: &[Type]) {
+        let params = vec![self.text(callee.span), self.ty(t)];
+        self.warn(ErrorCode::NotCallable, callee.span, params);
+        self.arity_incompatible(e.span, args, &[], false);
     }
 
     /// The call-level `INCOMPATIBLE_TYPE` of a call with the wrong number of arguments
