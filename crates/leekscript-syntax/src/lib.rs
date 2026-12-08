@@ -40,12 +40,17 @@ pub mod lexer;
 mod number;
 mod parser;
 pub mod pragma;
+pub mod sources;
 pub mod span;
 pub mod token;
 pub mod version;
 
 pub use ast::Program;
 pub use diagnostic::{Diagnostic, ErrorCode, Severity};
+pub use sources::{
+    IncludeResolver, Location, ParsedProgram, SourceFile, SourceMap, parse_with_includes,
+    resolve_relative,
+};
 pub use span::{LineCol, LineIndex, Span};
 pub use version::{ParseOptions, Version};
 

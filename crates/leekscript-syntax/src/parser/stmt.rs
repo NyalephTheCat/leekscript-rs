@@ -1658,6 +1658,18 @@ impl Parser<'_> {
             }),
             span,
         });
+        // Spec §7.9 rule 2: the included file's top-level statements follow, once per program.
+        let target = self
+            .includes
+            .as_ref()
+            .and_then(|inc| inc.targets.get(&path_tok.span.start).copied().flatten());
+        if let Some(file) = target {
+            let inc = self.includes.as_mut().expect("multi-file");
+            if !inc.parsed[file] {
+                inc.parsed[file] = true;
+                self.in_included_file(file, Self::statement_loop);
+            }
+        }
         Ok(())
     }
 

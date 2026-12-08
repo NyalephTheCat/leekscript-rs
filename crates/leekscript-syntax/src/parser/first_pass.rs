@@ -7,13 +7,29 @@ use crate::token::{Keyword, TokenKind};
 
 impl Parser<'_> {
     pub(crate) fn first_pass(&mut self) -> PResult<()> {
-        // Every IDENT directly following `class` (spec §3.2).
-        for i in 0..self.toks.len().saturating_sub(1) {
-            if self.toks[i].is_kw(Keyword::Class) && self.toks[i + 1].kind == TokenKind::Ident {
-                self.class_names.insert(self.toks[i + 1].text.clone());
+        // Every IDENT directly following `class` (spec §3.2) — of every file of the program
+        // (an approximation of the reference, which collects them file by file as it
+        // includes them).
+        let mut names = Vec::new();
+        let lists = std::iter::once(&self.toks).chain(
+            self.includes
+                .iter()
+                .flat_map(|inc| inc.files.iter().map(|f| &f.tokens)),
+        );
+        for toks in lists {
+            for w in toks.windows(2) {
+                if w[0].is_kw(Keyword::Class) && w[1].kind == TokenKind::Ident {
+                    names.push(w[1].text.clone());
+                }
             }
         }
+        self.class_names.extend(names);
         self.pos = 0;
+        self.fp_loop()
+    }
+
+    /// The first pass over the current token list.
+    fn fp_loop(&mut self) -> PResult<()> {
         while !self.at_eof() {
             let kind = self.cur().kind;
             match kind {
@@ -57,9 +73,30 @@ impl Parser<'_> {
             let span = self.cur().span;
             return Err(self.fatal(ErrorCode::AiNameExpected, span));
         }
-        // Spec §3.2 rule 1: the named file would be loaded and first-passed here. File access is
-        // the host's business (this crate is WASM-clean); AI_NOT_EXISTING is not emitted.
-        self.bump();
+        // Spec §3.2 rule 1: the named file is loaded and first-passed here (multi-file programs
+        // only: a single file parsed alone does not resolve includes).
+        let path = self.bump();
+        let target = self
+            .includes
+            .as_ref()
+            .and_then(|inc| inc.targets.get(&path.span.start).copied());
+        match target {
+            Some(Some(file)) => {
+                let inc = self.includes.as_mut().expect("multi-file");
+                if !inc.first_passed[file] {
+                    inc.first_passed[file] = true;
+                    let lexical = std::mem::take(&mut inc.files[file].diagnostics);
+                    self.diags.extend(lexical);
+                    self.in_included_file(file, Self::fp_loop);
+                }
+            }
+            Some(None) => {
+                let span = kw.span.to(self.cur().span);
+                let name = crate::lexer::decode_string(&path.text, self.version);
+                self.diags.push(crate::sources::not_existing(&name, span));
+            }
+            None => {}
+        }
         self.expect_after(TokenKind::RParen, ErrorCode::ClosingParenthesisExpected)?;
         Ok(())
     }

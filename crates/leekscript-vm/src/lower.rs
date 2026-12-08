@@ -9,7 +9,11 @@ use leekscript_runtime::value::BuiltinClass;
 use leekscript_runtime::{LStr, Value, Visibility};
 use leekscript_syntax::ast::{self, BinaryOp, ExprKind, StmtKind, UnaryOp};
 
-use crate::External;
+use std::rc::Rc;
+
+use leekscript_host::{ConstValue, FunctionLookup, HostFunction, ManifestIndex};
+use leekscript_syntax::SourceMap;
+
 use crate::ir::*;
 
 /// Fixed cost of a `+`-like operator node.
@@ -34,10 +38,10 @@ enum Elim {
 
 pub(crate) struct Lowerer<'a> {
     an: &'a Analysis,
-    src: &'a str,
+    sources: &'a SourceMap,
     version: u32,
     strict: bool,
-    externals: &'a [External],
+    host: Option<&'a ManifestIndex<'a>>,
     funcs: Vec<Option<Func>>,
     cur: FuncId,
     class_ctx: Option<usize>,
@@ -50,17 +54,17 @@ pub(crate) struct Lowerer<'a> {
 impl<'a> Lowerer<'a> {
     pub(crate) fn new(
         an: &'a Analysis,
-        src: &'a str,
+        sources: &'a SourceMap,
         version: u32,
         strict: bool,
-        externals: &'a [External],
+        host: Option<&'a ManifestIndex<'a>>,
     ) -> Self {
         Lowerer {
             an,
-            src,
+            sources,
             version,
             strict,
-            externals,
+            host,
             funcs: (0..an.funcs.len()).map(|_| None).collect(),
             cur: 0,
             class_ctx: None,
@@ -71,6 +75,41 @@ impl<'a> Lowerer<'a> {
 
     fn v5(&self) -> bool {
         self.version >= 5
+    }
+
+    /// The host function of that name in this version.
+    fn host_function(&self, name: &str) -> Option<&'a HostFunction> {
+        match self.host?.function(name, self.version as u8) {
+            FunctionLookup::Found(f) => Some(f),
+            _ => None,
+        }
+    }
+
+    /// A host function as a value.
+    fn host_value(&self, name: &str) -> Option<Expr> {
+        let f = self.host_function(name)?;
+        Some(Expr::HostValue(Rc::new(HostFn {
+            id: f.id,
+            name: f.name.clone(),
+            min: f.min(),
+            max: f.max(),
+            cost: f.cost,
+        })))
+    }
+
+    /// The value of a language or host constant.
+    fn constant(&self, name: &str) -> Value {
+        if let Some(v) = stdlib::constant(name, self.version as u8) {
+            return v;
+        }
+        match self.host.and_then(|h| h.constant(name, self.version as u8)) {
+            Some(c) => match &c.value {
+                ConstValue::Int(i) => Value::Int(*i),
+                ConstValue::Real(r) => Value::Real(*r),
+                ConstValue::String(s) => Value::from(s.as_str()),
+            },
+            None => Value::Null,
+        }
     }
 
     /// Versions 1–3: legacy arrays, loose `==`.
@@ -197,7 +236,7 @@ impl<'a> Lowerer<'a> {
                 leekscript_analysis::Redefined::System(n) => {
                     match stdlib::FUNCTIONS.iter().find(|d| d.name == n) {
                         Some(def) => Expr::SystemValue(def.name),
-                        None => Expr::Const(Value::Null),
+                        None => self.host_value(n).unwrap_or(Expr::Const(Value::Null)),
                     }
                 }
             };
@@ -1800,16 +1839,15 @@ impl<'a> Lowerer<'a> {
                 None => (Expr::Const(Value::Null), 0),
             },
             Some(Binding::System(n)) => {
-                if let Some(def) = stdlib::FUNCTIONS.iter().find(|d| d.name == n) {
+                if let Some(h) = self.host_value(n) {
+                    (h, 0)
+                } else if let Some(def) = stdlib::FUNCTIONS.iter().find(|d| d.name == n) {
                     (Expr::SystemValue(def.name), 0)
                 } else {
                     (Expr::Const(Value::Null), 0)
                 }
             }
-            Some(Binding::Constant(n)) => (
-                Expr::Const(stdlib::constant(n, self.version as u8).unwrap_or(Value::Null)),
-                0,
-            ),
+            Some(Binding::Constant(n)) => (Expr::Const(self.constant(n)), 0),
             Some(Binding::Field(_, n)) => (Expr::ThisField(n.clone()), 1),
             Some(Binding::StaticField(c, n)) => match self.visible_constant(*c, n) {
                 Some(v) => (Expr::Const(v), 0),
@@ -2198,25 +2236,22 @@ impl<'a> Lowerer<'a> {
                 }
                 Some(Binding::System(n)) => {
                     let (xs, ac) = self.args(args);
-                    if let Some(i) = self.externals.iter().position(|x| x.name == n) {
-                        let cost = self.externals[i].cost;
-                        return (Expr::Call(Callee::External(i), xs), ac + cost);
+                    if let Some(h) = self.host_function(&n) {
+                        // v1–2 calls with extra arguments ignore them (legacy spec §1.6).
+                        let mut xs = xs;
+                        xs.truncate(h.max());
+                        return (Expr::Call(Callee::Host(h.id), xs), ac + h.cost);
                     }
                     let Some(def) = self.system_def(&n) else {
                         return (Expr::Const(Value::Null), ac);
                     };
                     if n == "getSourceLine" || n == "getSourceFile" {
                         // Replaced by a literal at compile time (operations §2.4).
+                        let loc = self.sources.locate(callee.span.start as usize);
                         let v = if n == "getSourceLine" {
-                            let start = (callee.span.start as usize).min(self.src.len());
-                            Value::Int(
-                                1 + self.src.as_bytes()[..start]
-                                    .iter()
-                                    .filter(|b| **b == b'\n')
-                                    .count() as i64,
-                            )
+                            Value::Int(i64::from(loc.pos.line))
                         } else {
-                            Value::from(SOURCE_FILE)
+                            Value::from(self.sources.files()[loc.file].name.as_str())
                         };
                         return (Expr::Const(v), ac + def.cost);
                     }

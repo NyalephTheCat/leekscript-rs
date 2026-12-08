@@ -13,6 +13,7 @@ categories = ["compilers"]
 [dependencies]
 leekscript-syntax = { version = "0.1.0", path = "../leekscript-syntax" }
 leekscript-runtime = { version = "0.1.0", path = "../leekscript-runtime" }
+leekscript-host = { version = "0.1.0", path = "../leekscript-host" }
 
 [lints]
 workspace = true

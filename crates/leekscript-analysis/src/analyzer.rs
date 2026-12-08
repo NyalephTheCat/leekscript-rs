@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use leekscript_host::{ConstValue, FunctionLookup, HostFunction, HostType, ManifestIndex};
 use leekscript_runtime::stdlib::{self, Lookup};
 use leekscript_syntax::ast::*;
 use leekscript_syntax::{Diagnostic, ErrorCode, Severity, Span};
@@ -95,12 +96,35 @@ pub(crate) struct Analyzer<'s> {
     static_call_access: bool,
     /// Functions sharing a name (v5 overloading).
     overloads: HashMap<String, Vec<FuncId>>,
-    /// Inside a v5 `@tailrec` function / nothing else needed.
-    externals: &'s dyn Fn(&str) -> Option<(usize, usize)>,
+    /// Host functions and constants.
+    host: Option<&'s ManifestIndex<'s>>,
 }
 
-fn no_externals(_: &str) -> Option<(usize, usize)> {
-    None
+/// The analysis type of a host type.
+pub(crate) fn host_type(t: &HostType) -> Type {
+    match t {
+        HostType::Any => Type::Any,
+        HostType::Void => Type::Void,
+        HostType::Null => Type::Null,
+        HostType::Bool => Type::Bool,
+        HostType::Int => Type::Int,
+        HostType::Real => Type::Real,
+        HostType::Number => Type::union(vec![Type::Int, Type::Real]),
+        HostType::String => Type::Str,
+        HostType::Function => Type::any_function(),
+        HostType::Array(e) => Type::Array(Box::new(host_type(e))),
+        HostType::Map(k, v) => Type::Map(Box::new(host_type(k)), Box::new(host_type(v))),
+        HostType::Union(ms) => Type::union(ms.iter().map(host_type).collect()),
+    }
+}
+
+fn host_fn_type(f: &HostFunction) -> Type {
+    Type::Function(Box::new(FnType {
+        params: f.params.iter().map(|p| host_type(&p.ty)).collect(),
+        min: f.min(),
+        max: f.max(),
+        ret: host_type(&f.ret),
+    }))
 }
 
 impl<'s> Analyzer<'s> {
@@ -125,14 +149,37 @@ impl<'s> Analyzer<'s> {
             method_callee: false,
             overloads: HashMap::new(),
             static_call_access: false,
-            externals: &no_externals,
+            host: None,
         }
     }
 
-    /// Sets the resolver of external (host) functions: name → (min, max) arity.
-    pub(crate) fn with_externals(mut self, f: &'s dyn Fn(&str) -> Option<(usize, usize)>) -> Self {
-        self.externals = f;
+    /// Sets the host functions and constants.
+    pub(crate) fn with_host(mut self, host: &'s ManifestIndex<'s>) -> Self {
+        self.host = Some(host);
         self
+    }
+
+    /// Whether some version of the host has a function of that name.
+    fn host_has_function(&self, name: &str) -> bool {
+        self.host.is_some_and(|h| h.has_function(name))
+    }
+
+    /// The host function of that name in this version.
+    fn host_function(&self, name: &str) -> FunctionLookup<'s> {
+        match self.host {
+            Some(h) => h.function(name, self.version as u8),
+            None => FunctionLookup::Unknown,
+        }
+    }
+
+    /// The type of a host constant available in this version.
+    fn host_constant(&self, name: &str) -> Option<Type> {
+        let c = self.host?.constant(name, self.version as u8)?;
+        Some(match c.value {
+            ConstValue::Int(_) => Type::Int,
+            ConstValue::Real(_) => Type::Real,
+            ConstValue::String(_) => Type::Str,
+        })
     }
 
     fn v5(&self) -> bool {
@@ -384,7 +431,7 @@ impl<'s> Analyzer<'s> {
                     Some(ProgName::Function(f)) => Redefined::Function(f),
                     Some(_) => continue,
                     None if stdlib::FUNCTIONS.iter().any(|d| d.name == name)
-                        || (self.externals)(&name).is_some() =>
+                        || self.host_has_function(&name) =>
                     {
                         Redefined::System(name.clone())
                     }
@@ -859,10 +906,10 @@ impl<'s> Analyzer<'s> {
         {
             return b;
         }
-        if CONSTANTS.contains(&name) {
+        if CONSTANTS.contains(&name) || self.host_constant(name).is_some() {
             return Binding::Constant(name.to_string());
         }
-        if stdlib::FUNCTIONS.iter().any(|d| d.name == name) || (self.externals)(name).is_some() {
+        if stdlib::FUNCTIONS.iter().any(|d| d.name == name) || self.host_has_function(name) {
             return Binding::System(name.to_string());
         }
         Binding::Unknown
@@ -957,6 +1004,9 @@ impl<'s> Analyzer<'s> {
                 }))
             }
             Binding::System(name) => {
+                if let FunctionLookup::Found(f) = self.host_function(name) {
+                    return host_fn_type(f);
+                }
                 let (min, max) = stdlib::FUNCTIONS
                     .iter()
                     .find(|d| d.name == name)
@@ -972,6 +1022,7 @@ impl<'s> Analyzer<'s> {
             Binding::BuiltinClass(_) => Type::ClassValue(None),
             Binding::Constant(n) => match n.as_str() {
                 "PI" | "E" | "Infinity" | "NaN" => Type::Real,
+                n if !CONSTANTS.contains(&n) => self.host_constant(n).unwrap_or(Type::Any),
                 _ => Type::Int,
             },
             Binding::Field(c, n) => self
@@ -2973,9 +3024,14 @@ impl<'s> Analyzer<'s> {
                     }
                     self.out.funcs[m.func].ret.clone()
                 } else {
-                    let sys = stdlib::FUNCTIONS
-                        .iter()
-                        .any(|d| d.name == name && d.min_args <= n && n <= d.max_args);
+                    let host = matches!(
+                        self.host_function(name),
+                        FunctionLookup::Found(f) if f.min() <= n && n <= f.max()
+                    );
+                    let sys = host
+                        || stdlib::FUNCTIONS
+                            .iter()
+                            .any(|d| d.name == name && d.min_args <= n && n <= d.max_args);
                     if sys {
                         // Falls back to the system function (spec syntax §9.5 rule 18).
                         self.out
@@ -3144,11 +3200,53 @@ impl<'s> Analyzer<'s> {
         args: &[Expr],
     ) -> Type {
         let n = arg_ts.len();
-        if let Some((min, max)) = (self.externals)(name) {
-            if n < min || n > max {
-                self.err(ErrorCode::InvalidParameterCount, callee.span, vec![]);
+        match self.host_function(name) {
+            FunctionLookup::Found(f) => {
+                // Same rules as library functions (legacy spec §1.6 for v1–2).
+                let (min, max) = (f.min(), f.max());
+                let ret = host_type(&f.ret);
+                if (n < min || n > max) && self.version < 3 {
+                    self.warn(ErrorCode::InvalidParameterCount, e.span, vec![]);
+                    return ret;
+                }
+                if n < min || n > max {
+                    self.err(ErrorCode::InvalidParameterCount, callee.span, vec![]);
+                    self.diag(
+                        self.strict,
+                        ErrorCode::InvalidParameterCount,
+                        e.span,
+                        vec![],
+                    );
+                    return Type::Any;
+                }
+                let params: Vec<Type> = f.params.iter().map(|p| host_type(&p.ty)).collect();
+                self.check_arg_types(&params, arg_ts, args);
+                return ret;
             }
-            return Type::Any;
+            FunctionLookup::NotAvailable { since } => {
+                self.err(
+                    ErrorCode::FunctionNotAvailable,
+                    callee.span,
+                    vec![since.to_string(), self.version.to_string()],
+                );
+                return Type::Any;
+            }
+            FunctionLookup::Removed { until, replacement } => {
+                match replacement {
+                    Some(r) => self.err(
+                        ErrorCode::RemovedFunctionReplacement,
+                        callee.span,
+                        vec![until.to_string(), self.version.to_string(), r.to_string()],
+                    ),
+                    None => self.err(
+                        ErrorCode::RemovedFunction,
+                        callee.span,
+                        vec![until.to_string(), self.version.to_string()],
+                    ),
+                }
+                return Type::Any;
+            }
+            FunctionLookup::Unknown => {}
         }
         match stdlib::lookup(name, self.version as u8) {
             Lookup::Found(def) => {
@@ -3242,7 +3340,12 @@ impl<'s> Analyzer<'s> {
         }
         let Some((bi, _)) = best else { return };
         let s = sigs[bi].clone();
-        for (i, (p, a)) in s.params.iter().zip(arg_ts).enumerate() {
+        self.check_arg_types(&s.params, arg_ts, args);
+    }
+
+    /// Argument compatibility diagnostics of a system or host call against one signature.
+    fn check_arg_types(&mut self, params: &[Type], arg_ts: &[Type], args: &[Expr]) {
+        for (i, (p, a)) in params.iter().zip(arg_ts).enumerate() {
             let c = p.accepts(a, &self.out);
             if c == Cast::Incompatible {
                 let params = vec![

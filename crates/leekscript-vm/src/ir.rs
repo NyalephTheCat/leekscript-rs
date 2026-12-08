@@ -7,6 +7,9 @@
 //! interpreter therefore never computes static costs; a compiling backend can emit the same
 //! charges at the same points.
 
+use std::rc::Rc;
+
+use leekscript_host::FnId;
 use leekscript_runtime::Value;
 use leekscript_runtime::stdlib::FnDef;
 use leekscript_runtime::value::BuiltinClass;
@@ -15,6 +18,23 @@ use leekscript_runtime::value::BuiltinClass;
 pub type FuncIdx = usize;
 /// Index of a user class.
 pub type ClassIdx = usize;
+
+/// A host function referenced as a value: called through the value, it charges its fixed
+/// cost, returns null when given fewer than `min` arguments and ignores extra ones (like a
+/// library function value).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostFn {
+    /// Dispatch id.
+    pub id: FnId,
+    /// Name (printed as `#Function name`).
+    pub name: String,
+    /// Minimum argument count.
+    pub min: usize,
+    /// Maximum argument count.
+    pub max: usize,
+    /// Fixed cost.
+    pub cost: i64,
+}
 
 /// A whole lowered program.
 #[derive(Debug, Default)]
@@ -338,8 +358,8 @@ pub enum Callee {
     User(FuncIdx),
     /// A library function called by name.
     System(&'static FnDef),
-    /// A host (fight) function called by name.
-    External(usize),
+    /// A host function called by name (its fixed cost is in the enclosing charge).
+    Host(FnId),
     /// A value (function, class…).
     Value(Box<Expr>),
     /// `o.m(…)`: method by name on a receiver; the flag tells that a v5 built-in method was
@@ -394,6 +414,8 @@ pub enum Expr {
     FuncValue(FuncIdx),
     /// A library function as a value.
     SystemValue(&'static str),
+    /// A host function as a value.
+    HostValue(Rc<HostFn>),
     /// A user class value.
     ClassValue(ClassIdx),
     /// `class` inside a class: the class of `this` in instance code, else the class.

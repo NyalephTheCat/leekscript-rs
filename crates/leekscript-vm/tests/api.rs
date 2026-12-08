@@ -1,11 +1,9 @@
 //! Tests of the public API: host functions, budgets, logs.
 
-use std::cell::Cell;
-use std::rc::Rc;
-
-use leekscript_runtime::{ErrorCode, LogEntry, Value};
+use leekscript_host::{FnId, HostFunction, HostManifest, HostType};
+use leekscript_runtime::{ErrorCode, LogEntry, RuntimeError, Value};
 use leekscript_syntax::Version;
-use leekscript_vm::{External, RunOptions, run};
+use leekscript_vm::{HostFunctions, HostVm, RunOptions, run, run_hosted};
 
 fn options() -> RunOptions {
     RunOptions::default()
@@ -21,27 +19,44 @@ fn result_and_ops() {
 
 #[test]
 fn host_function() {
-    let calls = Rc::new(Cell::new(0));
-    let seen = calls.clone();
-    let mut opts = options();
-    opts.externals.push(External {
-        name: "getLife".into(),
-        min_args: 0,
-        max_args: 1,
-        cost: 15,
-        imp: Rc::new(move |h, args| {
-            seen.set(seen.get() + 1);
-            h.ctx().charge(2)?;
+    struct Life(usize);
+    impl HostFunctions for Life {
+        fn call(
+            &mut self,
+            _: FnId,
+            args: &[Value],
+            vm: &mut dyn HostVm,
+        ) -> Result<Value, RuntimeError> {
+            self.0 += 1;
+            vm.ctx().charge(2)?;
             Ok(Value::Int(100 + args.len() as i64))
-        }),
-    });
-    let out = run("return getLife() + getLife(1)", &opts);
+        }
+    }
+    let mut manifest = HostManifest::new("api", "1");
+    manifest.functions.push(
+        HostFunction::new(FnId(1), "getLife", HostType::Int)
+            .param("entity", HostType::Any)
+            .optional_from(0)
+            .cost(15),
+    );
+    let mut host = Life(0);
+    let out = run_hosted(
+        "return getLife() + getLife(1)",
+        &options(),
+        Some(&manifest),
+        &mut host,
+    );
     assert_eq!(out.result.as_deref(), Some("201"));
-    assert_eq!(calls.get(), 2);
+    assert_eq!(host.0, 2);
     // `+` 1, two fixed costs 15, two dynamic charges 2.
     assert_eq!(out.ops, 1 + 15 * 2 + 2 * 2);
     // Arity is checked by the analysis.
-    let out = run("return getLife(1, 2)", &opts);
+    let out = run_hosted(
+        "return getLife(1, 2)",
+        &options(),
+        Some(&manifest),
+        &mut host,
+    );
     assert_eq!(
         out.compile_error().map(|d| d.code.name()),
         Some("INVALID_PARAMETER_COUNT")

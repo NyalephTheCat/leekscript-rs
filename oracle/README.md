@@ -7,7 +7,8 @@ It is the reference our clean-room Rust implementation is checked against.
 
 ## Licence: fetch-and-patch
 
-Upstream has **no licence**. This directory therefore holds only our own code:
+Upstream had no licence until 2026-12-08 and is MIT since; the project stays clean-room by
+choice (D-035), so this directory holds only our own code:
 
 | file | what |
 |---|---|

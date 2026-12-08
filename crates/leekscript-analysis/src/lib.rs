@@ -21,6 +21,7 @@
 
 use std::collections::HashMap;
 
+use leekscript_host::ManifestIndex;
 use leekscript_syntax::ast::{Access, Program};
 use leekscript_syntax::{Diagnostic, Parsed};
 
@@ -354,14 +355,11 @@ pub fn analyze_program(program: &Program, source: &str, version: u32, strict: bo
     analyzer::Analyzer::new(source, version, strict).run(program)
 }
 
-/// Like [`analyze`], with host (fight) functions: `externals` maps a name to its
-/// `(min, max)` argument counts; such names resolve like library functions.
-pub fn analyze_with(
-    parsed: &Parsed,
-    source: &str,
-    externals: &dyn Fn(&str) -> Option<(usize, usize)>,
-) -> Analysis {
+/// Like [`analyze`], with host functions and constants: host names resolve like library
+/// ones, calls are checked for arity, argument types and version availability with the
+/// library diagnostics, and results take the declared types.
+pub fn analyze_with_host(parsed: &Parsed, source: &str, host: &ManifestIndex<'_>) -> Analysis {
     analyzer::Analyzer::new(source, parsed.version.number(), parsed.strict)
-        .with_externals(externals)
+        .with_host(host)
         .run(&parsed.program)
 }

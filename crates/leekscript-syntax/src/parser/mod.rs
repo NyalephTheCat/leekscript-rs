@@ -100,6 +100,8 @@ pub(crate) struct Parser<'s> {
     pub(crate) type_vars: Vec<String>,
     /// v5: package headers are still allowed (nothing else was parsed yet).
     headers_allowed: bool,
+    /// Multi-file programs: the loaded files (`None` for a single file).
+    pub(crate) includes: Option<crate::sources::Includes>,
 }
 
 impl<'s> Parser<'s> {
@@ -126,6 +128,7 @@ impl<'s> Parser<'s> {
             declared_functions: HashSet::new(),
             type_vars: Vec::new(),
             headers_allowed: true,
+            includes: None,
         }
     }
 
@@ -140,24 +143,52 @@ impl<'s> Parser<'s> {
             return Vec::new();
         }
         self.pos = 0;
+        let _ = self.statement_loop();
+        std::mem::take(&mut self.blocks[0].stmts)
+    }
+
+    /// Parses statements of the current token list up to its end (`Err` on a fatal error).
+    pub(crate) fn statement_loop(&mut self) -> PResult<()> {
         loop {
             if self.diags.len() > 10_000 {
                 let span = self.eof_span();
                 self.error(ErrorCode::TooMuchErrors, span);
-                break;
+                return Ok(());
             }
             if self.at_eof() {
-                break;
+                return Ok(());
             }
             let before = self.pos;
-            if self.parse_statement().is_err() {
-                break;
-            }
+            self.parse_statement()?;
             if self.pos == before && !self.at_eof() {
                 self.pos += 1;
             }
         }
-        std::mem::take(&mut self.blocks[0].stmts)
+    }
+
+    /// Runs `f` over the tokens of the included file `file` (spec §7.9), then restores the
+    /// current token list. A fatal error inside the file is recorded and swallowed: the
+    /// including file continues.
+    pub(crate) fn in_included_file(&mut self, file: usize, f: fn(&mut Self) -> PResult<()>) {
+        let Some(tokens) = self
+            .includes
+            .as_ref()
+            .map(|inc| inc.files[file].tokens.clone())
+        else {
+            return;
+        };
+        let saved_toks = std::mem::replace(&mut self.toks, tokens);
+        let saved_pos = std::mem::replace(&mut self.pos, 0);
+        let (blocks, classes, type_vars) =
+            (self.blocks.len(), self.classes.len(), self.type_vars.len());
+        if f(self).is_err() {
+            // Unwind the constructs left open by the fatal error.
+            self.blocks.truncate(blocks);
+            self.classes.truncate(classes);
+            self.type_vars.truncate(type_vars);
+        }
+        self.toks = saved_toks;
+        self.pos = saved_pos;
     }
 
     // -- token access ------------------------------------------------------------------------

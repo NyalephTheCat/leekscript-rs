@@ -11,7 +11,7 @@
 //!
 //! Pipeline: [`leekscript_syntax::parse`] → [`leekscript_analysis::analyze`] → lowering to
 //! [`ir::Program`] (resolved slots, typed conversions, static operation charges attached to
-//! their charge sites, operations spec §2) → [`interp::Vm`], a tree-walking interpreter over
+//! their charge sites, operations spec §2) → a tree-walking interpreter over
 //! the runtime crate (values, operators, library, dynamic charges).
 //!
 //! ```
@@ -21,43 +21,117 @@
 //! assert_eq!(out.result.as_deref(), Some("[1, 2, 3]"));
 //! ```
 //!
-//! Host (fight) functions are supplied as [`External`] entries: the analysis resolves their
-//! names, the lowering charges their fixed cost at the call site and the interpreter calls
-//! their implementation with the evaluated arguments.
+//! # Hosts and persistent AIs
+//!
+//! A host describes its functions and constants in a [`HostManifest`] (crate
+//! `leekscript-host`). [`compile`] resolves host names against it (arity, argument types and
+//! version availability with the library's diagnostics); the lowering charges a host call's
+//! fixed cost at the call site and the interpreter dispatches it by id to the host's
+//! [`HostFunctions`] implementation, which receives a [`HostVm`] handle on the running AI.
+//!
+//! An [`Ai`] is one persistent instance of a compiled program: its static initialisation runs
+//! once, then [`Ai::run_turn`] runs the main block with a fresh operation budget while globals
+//! persist between turns.
+//!
+//! ```
+//! use leekscript_host::{FnId, HostFunction, HostManifest, HostType};
+//! use leekscript_runtime::{RuntimeError, Value};
+//! use leekscript_vm::{Ai, AiOptions, CompileOptions, HostFunctions, HostVm, compile};
+//!
+//! struct Counter(i64);
+//! impl HostFunctions for Counter {
+//!     fn call(&mut self, _: FnId, _: &[Value], _: &mut dyn HostVm) -> Result<Value, RuntimeError> {
+//!         self.0 += 1;
+//!         Ok(Value::Int(self.0))
+//!     }
+//! }
+//!
+//! let mut manifest = HostManifest::new("doc", "1");
+//! manifest.functions.push(HostFunction::new(FnId(1), "tick", HostType::Int).cost(3));
+//! let compiled = compile(
+//!     "global calls = 0 calls += tick() return calls",
+//!     &CompileOptions::new().manifest(&manifest),
+//! );
+//! let mut ai = Ai::new(&compiled, &AiOptions::default()).unwrap();
+//! let mut host = Counter(0);
+//! assert!(matches!(ai.run_turn(&mut host, 1_000).result, Value::Int(1)));
+//! assert!(matches!(ai.run_turn(&mut host, 1_000).result, Value::Int(3)));
+//! ```
 
 use std::rc::Rc;
 
 use leekscript_analysis::Analysis;
-use leekscript_runtime::{Ctx, Host, LogEntry, RuntimeError, Value, Version as RtVersion};
-use leekscript_syntax::{Diagnostic, ParseOptions, Version, parse};
+use leekscript_host::{HostManifest, ManifestHash};
+use leekscript_runtime::{Clock, Ctx, Host, LogEntry, RuntimeError, Value, Version as RtVersion};
+use leekscript_syntax::{
+    Diagnostic, IncludeResolver, LineCol, ParseOptions, Parsed, SourceMap, Version, parse,
+    parse_with_includes,
+};
 
-pub mod interp;
+mod host;
+mod interp;
 pub mod ir;
 mod lower;
 
-pub use interp::Vm;
+pub use host::{HostFunctions, HostVm, NoHost, arg, array, array_v4, int_arg, map, string};
 
-/// Implementation of a host function.
-pub type ExternalFn = Rc<dyn Fn(&mut dyn Host, &[Value]) -> Result<Value, RuntimeError>>;
+use interp::{Vm, VmState};
 
-/// A host (fight) function callable by name from LeekScript.
-#[derive(Clone)]
-pub struct External {
-    /// Name.
-    pub name: String,
-    /// Minimum argument count.
-    pub min_args: usize,
-    /// Maximum argument count.
-    pub max_args: usize,
-    /// Fixed (static) operation cost, charged at the call site like a library function.
-    pub cost: i64,
-    /// Implementation (dynamic charges are its own business).
-    pub imp: ExternalFn,
+/// Name of a program compiled from a single snippet (what `getSourceFile()` returns).
+pub const SNIPPET_NAME: &str = lower::SOURCE_FILE;
+
+/// Options of [`compile`].
+#[derive(Debug, Clone, Copy)]
+pub struct CompileOptions<'a> {
+    /// Language version (a `// @version` pragma of the root file may override it).
+    pub version: Version,
+    /// Strict mode (a `// @strict` pragma of the root file may turn it on).
+    pub strict: bool,
+    /// Host functions and constants.
+    pub manifest: Option<&'a HostManifest>,
+    /// Name of the root file (`getSourceFile()`, include resolution, diagnostics).
+    pub name: &'a str,
 }
 
-impl std::fmt::Debug for External {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "External({})", self.name)
+impl Default for CompileOptions<'_> {
+    fn default() -> Self {
+        CompileOptions {
+            version: Version::V4,
+            strict: false,
+            manifest: None,
+            name: SNIPPET_NAME,
+        }
+    }
+}
+
+impl<'a> CompileOptions<'a> {
+    /// Version 4, not strict, no host, named [`SNIPPET_NAME`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the version.
+    pub fn version(mut self, version: Version) -> Self {
+        self.version = version;
+        self
+    }
+
+    /// Sets strict mode.
+    pub fn strict(mut self, strict: bool) -> Self {
+        self.strict = strict;
+        self
+    }
+
+    /// Sets the host manifest.
+    pub fn manifest(mut self, manifest: &'a HostManifest) -> Self {
+        self.manifest = Some(manifest);
+        self
+    }
+
+    /// Sets the root file name.
+    pub fn name(mut self, name: &'a str) -> Self {
+        self.name = name;
+        self
     }
 }
 
@@ -77,8 +151,6 @@ pub struct RunOptions {
     pub max_depth: usize,
     /// Seed of the AI's random generator.
     pub seed: i64,
-    /// Host functions.
-    pub externals: Vec<External>,
 }
 
 impl Default for RunOptions {
@@ -90,7 +162,6 @@ impl Default for RunOptions {
             max_ram: leekscript_runtime::budget::DEFAULT_RAM_LIMIT,
             max_depth: 6000,
             seed: 0,
-            externals: Vec::new(),
         }
     }
 }
@@ -125,9 +196,10 @@ impl RunOutcome {
     }
 }
 
-/// A compiled program: syntax tree, analysis and lowered IR.
+/// A compiled program: analysis, lowered IR and the source files.
 pub struct Compiled {
-    /// Diagnostics (parse then analysis).
+    /// Diagnostics (parse then analysis), spans indexing [`SourceMap::text`] of
+    /// [`Compiled::sources`].
     pub diagnostics: Vec<Diagnostic>,
     /// Effective version.
     pub version: Version,
@@ -136,38 +208,82 @@ pub struct Compiled {
     /// The analysis.
     pub analysis: Analysis,
     /// The lowered program (`None` when compilation failed).
-    pub program: Option<ir::Program>,
+    pub program: Option<Rc<ir::Program>>,
+    /// The source files (root first).
+    pub sources: SourceMap,
+    /// Hash of the manifest the program was compiled against.
+    pub manifest_hash: Option<ManifestHash>,
 }
 
-/// Parses, analyses and lowers a source file.
-pub fn compile(source: &str, version: Version, strict: bool, externals: &[External]) -> Compiled {
+impl Compiled {
+    /// Whether compilation succeeded.
+    pub fn is_ok(&self) -> bool {
+        self.program.is_some()
+    }
+
+    /// File name and position (1-based line, 0-based UTF-16 column) of a diagnostic.
+    pub fn locate(&self, d: &Diagnostic) -> (&str, LineCol) {
+        let loc = self.sources.locate_span(d.span);
+        (self.sources.files()[loc.file].name.as_str(), loc.pos)
+    }
+}
+
+/// Parses, analyses and lowers a single source file (`include` statements are not resolved:
+/// see [`compile_with_includes`]).
+pub fn compile(source: &str, options: &CompileOptions<'_>) -> Compiled {
     let parsed = parse(
         source,
         &ParseOptions {
-            version,
-            strict,
+            version: options.version,
+            strict: options.strict,
             allow_unreleased: true,
         },
     );
+    finish(parsed, SourceMap::single(options.name, source), options)
+}
+
+/// Parses, analyses and lowers a program made of the root file `source` (named
+/// `options.name`) and the files it includes, loaded through `resolver` (syntax spec §7.9).
+/// Diagnostics of included files point into their own file ([`Compiled::locate`]).
+pub fn compile_with_includes(
+    source: &str,
+    options: &CompileOptions<'_>,
+    resolver: &mut dyn IncludeResolver,
+) -> Compiled {
+    let p = parse_with_includes(
+        options.name,
+        source,
+        &ParseOptions {
+            version: options.version,
+            strict: options.strict,
+            allow_unreleased: true,
+        },
+        resolver,
+    );
+    finish(p.parsed, p.sources, options)
+}
+
+fn finish(parsed: Parsed, sources: SourceMap, options: &CompileOptions<'_>) -> Compiled {
     let mut diagnostics = parsed.diagnostics.clone();
     let fatal_parse = parsed.diagnostics.iter().any(Diagnostic::is_error);
-    let names: Vec<(String, usize, usize)> = externals
-        .iter()
-        .map(|e| (e.name.clone(), e.min_args, e.max_args))
-        .collect();
-    let lookup = move |n: &str| names.iter().find(|x| x.0 == n).map(|x| (x.1, x.2));
-    let analysis = leekscript_analysis::analyze_with(&parsed, source, &lookup);
+    let index = options.manifest.map(HostManifest::index);
+    let analysis = match &index {
+        Some(ix) => leekscript_analysis::analyze_with_host(&parsed, sources.text(), ix),
+        None => leekscript_analysis::analyze(&parsed, sources.text()),
+    };
     diagnostics.extend(analysis.diagnostics.iter().cloned());
     let ok = !fatal_parse && !analysis.has_error();
     let program = ok.then(|| {
-        lower::Lowerer::new(
-            &analysis,
-            source,
-            parsed.version.number(),
-            parsed.strict,
-            externals,
+        Rc::new(
+            lower::Lowerer::new(
+                &analysis,
+                &sources,
+                parsed.version.number(),
+                parsed.strict,
+                index.as_ref(),
+            )
+            .lower(&parsed.program),
         )
-        .lower(&parsed.program)
     });
     Compiled {
         diagnostics,
@@ -175,46 +291,288 @@ pub fn compile(source: &str, version: Version, strict: bool, externals: &[Extern
         strict: parsed.strict,
         analysis,
         program,
+        sources,
+        manifest_hash: options.manifest.map(HostManifest::hash),
+    }
+}
+
+/// Options of an [`Ai`].
+#[derive(Debug, Clone, Copy)]
+pub struct AiOptions {
+    /// Seed of the AI's random generator.
+    pub seed: i64,
+    /// RAM limit in 8-byte units (accounting persists across turns).
+    pub max_ram: i64,
+    /// Maximum LeekScript call depth before `STACKOVERFLOW`.
+    pub max_depth: usize,
+    /// The AI's clock (`getDate`, `getTime`…).
+    pub clock: Clock,
+}
+
+impl Default for AiOptions {
+    fn default() -> Self {
+        AiOptions {
+            seed: 0,
+            max_ram: leekscript_runtime::budget::DEFAULT_RAM_LIMIT,
+            max_depth: 6000,
+            clock: Clock::default(),
+        }
+    }
+}
+
+/// The outcome of a turn ([`Ai::run_turn`]) or of a call into the AI ([`Ai::call`]).
+#[derive(Debug, Clone, Default)]
+pub struct TurnOutcome {
+    /// The returned value (`null` after an error).
+    pub result: Value,
+    /// The operation counter at the end (the overflowing value after `TOO_MUCH_OPERATIONS`).
+    pub ops: i64,
+    /// RAM used at the end, in units.
+    pub ram: i64,
+    /// The fatal error that ended the run, if any (the AI stays usable).
+    pub error: Option<RuntimeError>,
+    /// Log entries emitted during the run (debug output, logged errors), in order.
+    pub logs: Vec<LogEntry>,
+}
+
+/// Returned by [`Ai::new`] for a program that did not compile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotCompiled;
+
+impl std::fmt::Display for NotCompiled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the program did not compile")
+    }
+}
+
+impl std::error::Error for NotCompiled {}
+
+/// A persistent instance of a compiled program (one entity's AI in a fight).
+///
+/// Lifecycle (semantics spec §1, operations spec §1.4): the static initialisation (class
+/// values, static fields) runs once — explicitly with [`Ai::init`] or implicitly at the start
+/// of the first run, after the counter reset, so that it is charged to that run; then each
+/// [`Ai::run_turn`] resets the operation counter, sets the turn's budget and runs the main
+/// block. Globals, static fields and function-value identities persist; top-level `var`s are
+/// locals of each turn. A fatal error (budget exceeded, run-time error, host error) ends the
+/// run only.
+pub struct Ai {
+    program: Rc<ir::Program>,
+    state: VmState,
+    manifest_hash: Option<ManifestHash>,
+}
+
+impl std::fmt::Debug for Ai {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ai")
+            .field("version", &self.state.ctx.version)
+            .field("ops", &self.state.ctx.ops.operations())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Ai {
+    /// Instantiates a compiled program.
+    pub fn new(compiled: &Compiled, options: &AiOptions) -> Result<Ai, NotCompiled> {
+        let program = compiled.program.clone().ok_or(NotCompiled)?;
+        let mut ctx = Ctx::new(RtVersion(compiled.version.number() as u8));
+        ctx.strict = compiled.strict;
+        ctx.ram.set_limit(options.max_ram);
+        ctx.rng.set_seed(options.seed);
+        ctx.clock = options.clock;
+        let state = VmState::new(&program, ctx, options.max_depth);
+        Ok(Ai {
+            program,
+            state,
+            manifest_hash: compiled.manifest_hash,
+        })
+    }
+
+    /// Hash of the manifest the program was compiled against.
+    pub fn manifest_hash(&self) -> Option<ManifestHash> {
+        self.manifest_hash
+    }
+
+    /// The runtime context (operation counter and limit, RAM, random generator, log, clock).
+    pub fn ctx(&self) -> &Ctx {
+        &self.state.ctx
+    }
+
+    /// Mutable runtime context: hosts use it to adjust the counter between runs (hooks,
+    /// summons, plant awakenings — operations spec §1.5–1.6) or to charge the fight layer's
+    /// unchecked error-log costs.
+    pub fn ctx_mut(&mut self) -> &mut Ctx {
+        &mut self.state.ctx
+    }
+
+    /// Whether the static initialisation has run.
+    pub fn is_initialised(&self) -> bool {
+        self.state.initialised
+    }
+
+    /// Runs the static initialisation if it has not run yet, charging the current counter
+    /// (no reset). It runs at most once, even when it fails.
+    pub fn init(&mut self, host: &mut dyn HostFunctions) -> Result<(), RuntimeError> {
+        if self.state.initialised {
+            return Ok(());
+        }
+        self.state.initialised = true;
+        self.state.reset_calls();
+        let r = Vm::new(&self.program, &mut self.state, Some(host)).init_classes();
+        self.state.reset_calls();
+        r
+    }
+
+    /// Runs one turn: resets the operation counter, sets the limit to `budget`, runs the
+    /// static initialisation if needed, then the main block.
+    pub fn run_turn(&mut self, host: &mut dyn HostFunctions, budget: i64) -> TurnOutcome {
+        self.state.ctx.ops.reset();
+        self.state.ctx.ops.set_limit(budget);
+        self.run_main(host)
+    }
+
+    /// Runs the main block with the counter and limit as they are (no reset), after the
+    /// static initialisation if needed.
+    pub fn run_main(&mut self, host: &mut dyn HostFunctions) -> TurnOutcome {
+        let r = self.init(host).and_then(|()| {
+            self.state.reset_calls();
+            Vm::new(&self.program, &mut self.state, Some(host)).run_main()
+        });
+        self.outcome(r)
+    }
+
+    /// Calls a function value of this AI (a hook such as `beforeFight`, a callback stored by
+    /// the host) with the counter and limit as they are, after the static initialisation if
+    /// needed.
+    pub fn call(&mut self, host: &mut dyn HostFunctions, f: &Value, args: &[Value]) -> TurnOutcome {
+        let r = self.init(host).and_then(|()| {
+            self.state.reset_calls();
+            HostVm::call(
+                &mut Vm::new(&self.program, &mut self.state, None),
+                host,
+                f,
+                args,
+            )
+        });
+        self.outcome(r)
+    }
+
+    /// The declared parameter count of a function value (a host calling a closure with
+    /// `null` for each declared parameter, like summon AIs, uses it).
+    pub fn param_count(&mut self, f: &Value) -> Option<usize> {
+        let mut host = NoHost;
+        Host::param_count(
+            &mut Vm::new(&self.program, &mut self.state, Some(&mut host)),
+            f,
+        )
+    }
+
+    /// The value of the named user function `name` (`None` if the program declares none).
+    pub fn function(&mut self, name: &str) -> Option<Value> {
+        let i = self
+            .program
+            .funcs
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, f)| f.kind == ir::FuncKind::Named && f.name == name)?
+            .0;
+        if let Some(v) = self.state.named(i) {
+            return Some(v.clone());
+        }
+        let mut host = NoHost;
+        Some(Vm::new(&self.program, &mut self.state, Some(&mut host)).named_value(i))
+    }
+
+    /// Runs `f` with the AI as a runtime-library [`Host`] (rendering, conversions, building
+    /// values outside a turn), `host` serving the host functions it may reach.
+    pub fn with_runtime<T>(
+        &mut self,
+        host: &mut dyn HostFunctions,
+        f: impl FnOnce(&mut dyn Host) -> T,
+    ) -> T {
+        let mut vm = Vm::new(&self.program, &mut self.state, Some(host));
+        f(&mut vm)
+    }
+
+    fn outcome(&mut self, r: Result<Value, RuntimeError>) -> TurnOutcome {
+        self.state.reset_calls();
+        let (result, error) = match r {
+            Ok(v) => (v, None),
+            Err(e) => (Value::Null, Some(e)),
+        };
+        TurnOutcome {
+            result,
+            ops: self.state.ctx.ops.operations(),
+            ram: self.state.ctx.ram.used(),
+            error,
+            logs: std::mem::take(&mut self.state.ctx.log.entries),
+        }
     }
 }
 
 /// Compiles and runs a program (the official test harness sequence: compile, static
 /// initialisation, counter reset, run, export of the result).
 pub fn run(source: &str, options: &RunOptions) -> RunOutcome {
-    let compiled = compile(source, options.version, options.strict, &options.externals);
-    let mut out = RunOutcome {
-        diagnostics: compiled.diagnostics,
-        ..RunOutcome::default()
-    };
-    let Some(program) = compiled.program else {
+    run_hosted(source, options, None, &mut NoHost)
+}
+
+/// [`run`] with host functions and constants.
+pub fn run_hosted(
+    source: &str,
+    options: &RunOptions,
+    manifest: Option<&HostManifest>,
+    host: &mut dyn HostFunctions,
+) -> RunOutcome {
+    let compiled = compile(
+        source,
+        &CompileOptions {
+            version: options.version,
+            strict: options.strict,
+            manifest,
+            name: SNIPPET_NAME,
+        },
+    );
+    let mut out = RunOutcome::default();
+    let ai = Ai::new(
+        &compiled,
+        &AiOptions {
+            seed: options.seed,
+            max_ram: options.max_ram,
+            max_depth: options.max_depth,
+            clock: Clock::default(),
+        },
+    );
+    out.diagnostics = compiled.diagnostics;
+    let Ok(mut ai) = ai else {
         return out;
     };
-    let mut ctx = Ctx::new(RtVersion(compiled.version.number() as u8));
-    ctx.strict = compiled.strict;
-    ctx.ops.set_limit(i64::MAX / 2);
-    ctx.ram.set_limit(options.max_ram);
-    ctx.rng.set_seed(options.seed);
-    let mut vm = Vm::new(&program, ctx, &options.externals, options.max_depth);
-    let r = vm.init_classes().and_then(|()| {
-        vm.ctx.ops.reset();
-        vm.ctx.ops.set_limit(options.max_ops);
-        vm.run_main()
-    });
-    match r {
-        Ok(v) => {
-            out.ops = vm.ctx.ops.operations();
-            vm.ctx.ops.set_limit(i64::MAX / 2);
-            match leekscript_runtime::render::export(&mut vm, &v) {
+    let mut logs = Vec::new();
+    ai.ctx_mut().ops.set_limit(i64::MAX / 2);
+    if let Err(e) = ai.init(host) {
+        out.ops = ai.ctx().ops.operations();
+        out.ram = ai.ctx().ram.used();
+        out.error = Some(e);
+        out.logs = std::mem::take(&mut ai.ctx_mut().log.entries);
+        return out;
+    }
+    let turn = ai.run_turn(host, options.max_ops);
+    out.ops = turn.ops;
+    logs.extend(turn.logs);
+    match turn.error {
+        None => {
+            ai.ctx_mut().ops.set_limit(i64::MAX / 2);
+            match ai.with_runtime(host, |h| {
+                leekscript_runtime::render::export(h, &turn.result)
+            }) {
                 Ok(s) => out.result = Some(s.to_string_lossy()),
                 Err(e) => out.error = Some(e),
             }
         }
-        Err(e) => {
-            out.ops = vm.ctx.ops.operations();
-            out.error = Some(e);
-        }
+        Some(e) => out.error = Some(e),
     }
-    out.ram = vm.ctx.ram.used();
-    out.logs = std::mem::take(&mut vm.ctx.log.entries);
+    out.ram = ai.ctx().ram.used();
+    logs.extend(std::mem::take(&mut ai.ctx_mut().log.entries));
+    out.logs = logs;
     out
 }

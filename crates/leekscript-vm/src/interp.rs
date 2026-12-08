@@ -15,8 +15,9 @@ use leekscript_runtime::{
     RuntimeError, Set, Value, Visibility, log_error,
 };
 
-use crate::External;
+use crate::host::{HostFunctions, HostVm};
 use crate::ir::*;
+use leekscript_host::FnId;
 
 /// A shared mutable cell (captured variable).
 pub(crate) type Cell = Rc<RefCell<Value>>;
@@ -94,23 +95,24 @@ pub(crate) enum FnPayload {
     Unbound { class: ClassIdx, name: String },
     /// `C.m` on a static method.
     Static { class: ClassIdx, name: String },
+    /// A host function used as a value.
+    Host(Rc<HostFn>),
 }
 
 /// Class payload: the user class index.
 struct ClassPayload(ClassIdx);
 
-/// The interpreter.
-pub struct Vm<'p> {
-    prog: &'p Program,
+/// Interpreter state that outlives a run: the runtime context, globals, class values,
+/// function-value identities and call bookkeeping. A persistent AI keeps it between turns.
+pub(crate) struct VmState {
     /// The runtime context (operations, RAM, log, RNG…).
-    pub ctx: Ctx,
+    pub(crate) ctx: Ctx,
     globals: Vec<Value>,
     globals_init: Vec<bool>,
     classes: Vec<Rc<ClassDef>>,
     named: Vec<Option<Value>>,
     depth: usize,
     max_depth: usize,
-    externals: &'p [External],
     next_fn_id: u64,
     /// The pending method call was resolved statically (v5 built-in method).
     static_method: bool,
@@ -122,6 +124,8 @@ pub struct Vm<'p> {
     skip_content: bool,
     /// Function values of library functions (identity).
     system_values: std::collections::HashMap<&'static str, Value>,
+    /// Function values of host functions (identity).
+    host_values: std::collections::HashMap<FnId, Value>,
     /// Static and unbound method values (identity).
     method_values: std::collections::HashMap<(ClassIdx, String, u8), Value>,
     /// Versions 1–3 (legacy arrays and library).
@@ -134,6 +138,63 @@ pub struct Vm<'p> {
     ret_cell_pending: bool,
     /// Version 1 (cell model).
     v1: bool,
+    /// Static initialisation done.
+    pub(crate) initialised: bool,
+}
+
+impl VmState {
+    /// Fresh state for a lowered program.
+    pub(crate) fn new(prog: &Program, ctx: Ctx, max_depth: usize) -> Self {
+        let legacy = !ctx.v(4);
+        let v1 = ctx.version.0 == 1;
+        VmState {
+            ctx,
+            globals: vec![Value::Null; prog.globals],
+            globals_init: vec![false; prog.globals],
+            classes: Vec::new(),
+            named: vec![None; prog.funcs.len()],
+            depth: 0,
+            max_depth,
+            next_fn_id: 1,
+            static_method: false,
+            in_ctor: false,
+            pending_ctor: false,
+            skip_content: false,
+            system_values: std::collections::HashMap::new(),
+            host_values: std::collections::HashMap::new(),
+            method_values: std::collections::HashMap::new(),
+            legacy,
+            arg_refs: Vec::new(),
+            ret_cell: false,
+            ret_cell_pending: false,
+            v1,
+            initialised: false,
+        }
+    }
+
+    /// Clears the call bookkeeping left by an execution that ended with an error.
+    pub(crate) fn reset_calls(&mut self) {
+        self.depth = 0;
+        self.static_method = false;
+        self.in_ctor = false;
+        self.pending_ctor = false;
+        self.skip_content = false;
+        self.arg_refs.clear();
+        self.ret_cell = false;
+        self.ret_cell_pending = false;
+    }
+
+    /// The value of a named user function (identity kept across turns).
+    pub(crate) fn named(&self, i: FuncIdx) -> Option<&Value> {
+        self.named.get(i)?.as_ref()
+    }
+}
+
+/// The interpreter: a program, its state and (during a host-enabled run) the host.
+pub(crate) struct Vm<'p, 'h> {
+    prog: &'p Program,
+    s: &'h mut VmState,
+    host: Option<&'h mut (dyn HostFunctions + 'h)>,
 }
 
 fn fatal_cast(from: &Value, to: &str) -> RuntimeError {
@@ -143,34 +204,14 @@ fn fatal_cast(from: &Value, to: &str) -> RuntimeError {
     )
 }
 
-impl<'p> Vm<'p> {
-    /// A VM for a lowered program.
-    pub fn new(prog: &'p Program, ctx: Ctx, externals: &'p [External], max_depth: usize) -> Self {
-        let ctx_legacy_probe = ctx.v(4);
-        let ctx_v1_probe = ctx.version.0 == 1;
-        Vm {
-            prog,
-            ctx,
-            globals: vec![Value::Null; prog.globals],
-            globals_init: vec![false; prog.globals],
-            classes: Vec::new(),
-            named: vec![None; prog.funcs.len()],
-            depth: 0,
-            max_depth,
-            externals,
-            next_fn_id: 1,
-            static_method: false,
-            in_ctor: false,
-            pending_ctor: false,
-            skip_content: false,
-            system_values: std::collections::HashMap::new(),
-            method_values: std::collections::HashMap::new(),
-            legacy: !ctx_legacy_probe,
-            arg_refs: Vec::new(),
-            ret_cell: false,
-            ret_cell_pending: false,
-            v1: ctx_v1_probe,
-        }
+impl<'p, 'h> Vm<'p, 'h> {
+    /// A VM over a program and its state, with the host functions' implementation.
+    pub(crate) fn new(
+        prog: &'p Program,
+        s: &'h mut VmState,
+        host: Option<&'h mut (dyn HostFunctions + 'h)>,
+    ) -> Self {
+        Vm { prog, s, host }
     }
 
     // -----------------------------------------------------------------------------------------
@@ -179,7 +220,7 @@ impl<'p> Vm<'p> {
     /// Builds the class values and runs the static initialisation (semantics §6.7).
     pub fn init_classes(&mut self) -> R<()> {
         for (i, c) in self.prog.classes.iter().enumerate() {
-            let parent = c.parent.and_then(|p| self.classes.get(p).cloned());
+            let parent = c.parent.and_then(|p| self.s.classes.get(p).cloned());
             let decl = |f: &FieldDef| FieldDecl {
                 name: Rc::from(f.name.as_str()),
                 visibility: f.visibility,
@@ -213,12 +254,12 @@ impl<'p> Vm<'p> {
                 static_methods,
                 payload: Some(Rc::new(ClassPayload(i))),
             };
-            self.classes.push(Rc::new(def));
+            self.s.classes.push(Rc::new(def));
         }
         // Phase 2: static initialisers in order.
         for (i, c) in self.prog.classes.iter().enumerate() {
             for (j, f) in c.static_fields.iter().enumerate() {
-                self.ctx.charge(1)?;
+                self.s.ctx.charge(1)?;
                 if f.constant.is_some() {
                     continue;
                 }
@@ -229,14 +270,14 @@ impl<'p> Vm<'p> {
                         self.convert(v, &f.init_conv)?
                     }
                     None => {
-                        if self.ctx.v(5) {
+                        if self.s.ctx.v(5) {
                             self.type_default(&f.conv, false)?
                         } else {
                             f.default.clone()
                         }
                     }
                 };
-                self.classes[i].statics.borrow_mut()[j] = v;
+                self.s.classes[i].statics.borrow_mut()[j] = v;
             }
         }
         Ok(())
@@ -340,17 +381,17 @@ impl<'p> Vm<'p> {
     /// Fresh default value of a typed slot without initialiser.
     fn type_default(&mut self, conv: &Conv, local: bool) -> R<Value> {
         // Legacy spec §4.6: a typed v1 variable without initialiser holds null.
-        if local && self.v1 {
+        if local && self.s.v1 {
             return Ok(Value::Null);
         }
-        let ram = self.ctx.ram.clone();
+        let ram = self.s.ctx.ram.clone();
         Ok(match conv {
             Conv::Int(false) => Value::Int(0),
             Conv::Real(false) => Value::Real(0.0),
             Conv::Bool(false) => Value::Bool(false),
             Conv::Str(false) => Value::from(""),
-            Conv::Big(false) => leekscript_runtime::bigops::make(&mut self.ctx, 0.into())?,
-            Conv::Array(false, _) if self.legacy => Value::Legacy(LegacyArray::new(&ram)?),
+            Conv::Big(false) => leekscript_runtime::bigops::make(&mut self.s.ctx, 0.into())?,
+            Conv::Array(false, _) if self.s.legacy => Value::Legacy(LegacyArray::new(&ram)?),
             Conv::Array(false, _) => Value::Array(Array::new(&ram)?),
             Conv::Map(false, ..) => Value::Map(Map::new(&ram)?),
             Conv::Set(false, _) => Value::Set(Set::new(&ram)?),
@@ -360,7 +401,7 @@ impl<'p> Vm<'p> {
 
     /// Typed-slot conversion (semantics §3.7).
     pub(crate) fn convert(&mut self, v: Value, conv: &Conv) -> R<Value> {
-        let v5 = self.ctx.v(5);
+        let v5 = self.s.ctx.v(5);
         Ok(match conv {
             Conv::None => v,
             Conv::Int(nullable) => match v {
@@ -368,14 +409,14 @@ impl<'p> Vm<'p> {
                 Value::Null if *nullable => v,
                 Value::Null if v5 => return Err(fatal_cast(&v, "integer")),
                 Value::Real(r) => Value::Int(convert::trunc(r)),
-                other => Value::Int(longint(&mut self.ctx, &other)?),
+                other => Value::Int(longint(&mut self.s.ctx, &other)?),
             },
             Conv::Real(nullable) => match v {
                 Value::Real(_) => v,
                 Value::Null if *nullable => v,
                 Value::Null if v5 => return Err(fatal_cast(&v, "real")),
                 Value::Int(i) => Value::Real(i as f64),
-                other => Value::Real(real(&mut self.ctx, &other)?),
+                other => Value::Real(real(&mut self.s.ctx, &other)?),
             },
             Conv::Bool(nullable) => match v {
                 Value::Bool(_) => v,
@@ -386,8 +427,8 @@ impl<'p> Vm<'p> {
                 Value::Big(_) => v,
                 Value::Null if *nullable => v,
                 other => {
-                    let b = to_big(&mut self.ctx, &other)?;
-                    let ram = self.ctx.ram.clone();
+                    let b = to_big(&mut self.s.ctx, &other)?;
+                    let ram = self.s.ctx.ram.clone();
                     Value::big(&ram, b)?
                 }
             },
@@ -440,7 +481,7 @@ impl<'p> Vm<'p> {
             Conv::Instance(_, c) => match &v {
                 Value::Null => v,
                 Value::Instance(i) => {
-                    let target = &self.classes[*c];
+                    let target = &self.s.classes[*c];
                     if i.class.is_subclass_of(target) {
                         v
                     } else {
@@ -456,7 +497,7 @@ impl<'p> Vm<'p> {
     /// Conversion of a value stored into a typed container element: v5 also refuses `null`
     /// for a non-nullable element type.
     pub(crate) fn convert_elem(&mut self, v: Value, conv: &Conv) -> R<Value> {
-        if self.ctx.v(5)
+        if self.s.ctx.v(5)
             && v.is_null()
             && !conv_nullable(conv)
             && let Some(name) = conv_name(conv, &self.prog.classes)
@@ -483,27 +524,27 @@ impl<'p> Vm<'p> {
     /// v5 typed content check (operations §3.12): `C(size)` per checked container, each
     /// element must already have the element type.
     fn check_content(&mut self, v: &Value, conv: &Conv) -> R<()> {
-        if self.skip_content {
+        if self.s.skip_content {
             return Ok(());
         }
         match (v, conv) {
             (Value::Array(a), Conv::Array(_, e)) if !e.is_none() => {
                 let items = a.to_vec();
-                self.ctx.charge(items.len() as i64)?;
+                self.s.ctx.charge(items.len() as i64)?;
                 for x in &items {
                     self.check_element(x, e)?;
                 }
             }
             (Value::Set(st), Conv::Set(_, e)) if !e.is_none() => {
                 let items = st.values();
-                self.ctx.charge(items.len() as i64)?;
+                self.s.ctx.charge(items.len() as i64)?;
                 for x in &items {
                     self.check_element(x, e)?;
                 }
             }
             (Value::Map(m), Conv::Map(_, k, e)) if !e.is_none() || !k.is_none() => {
                 let entries = m.entries();
-                self.ctx.charge(entries.len() as i64)?;
+                self.s.ctx.charge(entries.len() as i64)?;
                 for (kx, x) in &entries {
                     self.check_element(kx, k)?;
                     self.check_element(x, e)?;
@@ -533,7 +574,9 @@ impl<'p> Vm<'p> {
                 self.check_content(x, conv)?;
                 true
             }
-            (Conv::Instance(_, c), Value::Instance(i)) => i.class.is_subclass_of(&self.classes[*c]),
+            (Conv::Instance(_, c), Value::Instance(i)) => {
+                i.class.is_subclass_of(&self.s.classes[*c])
+            }
             _ => false,
         };
         if ok {
@@ -553,17 +596,17 @@ impl<'p> Vm<'p> {
         receiver: Option<Value>,
         payload: FnPayload,
     ) -> Value {
-        self.next_fn_id += 1;
+        self.s.next_fn_id += 1;
         Value::Function(Rc::new(Function {
-            id: self.next_fn_id,
+            id: self.s.next_fn_id,
             name,
             receiver,
             payload: Some(Rc::new(payload)),
         }))
     }
 
-    fn named_value(&mut self, f: FuncIdx) -> Value {
-        if let Some(v) = &self.named[f] {
+    pub(crate) fn named_value(&mut self, f: FuncIdx) -> Value {
+        if let Some(v) = &self.s.named[f] {
             return v.clone();
         }
         let name = FunctionName::Named(Rc::from(self.prog.funcs[f].name.as_str()));
@@ -577,8 +620,35 @@ impl<'p> Vm<'p> {
                 class: None,
             },
         );
-        self.named[f] = Some(v.clone());
+        self.s.named[f] = Some(v.clone());
         v
+    }
+
+    /// The value of a host function (identity kept per id).
+    fn host_value(&mut self, h: &Rc<HostFn>) -> Value {
+        if let Some(v) = self.s.host_values.get(&h.id) {
+            return v.clone();
+        }
+        let name = FunctionName::Named(Rc::from(h.name.as_str()));
+        let v = self.new_function(name, None, FnPayload::Host(h.clone()));
+        self.s.host_values.insert(h.id, v.clone());
+        v
+    }
+
+    /// Calls a host function by id through the host (its fixed cost was charged by the
+    /// caller).
+    fn call_host(&mut self, id: FnId, args: &[Value]) -> R<Value> {
+        let Some(host) = self.host.take() else {
+            // Only reachable when a program compiled against a manifest runs without a host.
+            return Err(RuntimeError::with_params(
+                ErrorCode::UnknownError,
+                vec![format!("host function {id} called without a host")],
+            ));
+        };
+        let r = host.call(id, args, self);
+        self.host = Some(host);
+        self.s.ret_cell = false;
+        r
     }
 
     fn method_value(
@@ -610,11 +680,11 @@ impl<'p> Vm<'p> {
             return self.new_function(fname, receiver, payload);
         }
         let key = (class, name.to_string(), kind);
-        if let Some(v) = self.method_values.get(&key) {
+        if let Some(v) = self.s.method_values.get(&key) {
             return v.clone();
         }
         let v = self.new_function(fname, receiver, payload);
-        self.method_values.insert(key, v.clone());
+        self.s.method_values.insert(key, v.clone());
         v
     }
 
@@ -643,7 +713,7 @@ impl<'p> Vm<'p> {
     }
 
     fn charge(&mut self, n: i64) -> R<()> {
-        self.ctx.charge(n)
+        self.s.ctx.charge(n)
     }
 
     fn exec(&mut self, s: &Stmt, f: &mut Frame) -> R<Flow> {
@@ -707,8 +777,8 @@ impl<'p> Vm<'p> {
                 conv,
                 cost,
             } => {
-                if !self.globals_init[*index] {
-                    self.globals_init[*index] = true;
+                if !self.s.globals_init[*index] {
+                    self.s.globals_init[*index] = true;
                     let v = match init {
                         Some(e) => {
                             let v = self.eval(e, f)?;
@@ -716,7 +786,7 @@ impl<'p> Vm<'p> {
                         }
                         None => self.type_default(conv, true)?,
                     };
-                    self.globals[*index] = v;
+                    self.s.globals[*index] = v;
                     if *cost > 0 {
                         self.charge(*cost)?;
                     }
@@ -862,7 +932,7 @@ impl<'p> Vm<'p> {
             Value::Array(_) | Value::Map(_) | Value::Set(_) | Value::Interval(_) | Value::Legacy(_)
         );
         // Legacy spec §3.7: v1 silently skips a non-iterable value.
-        if !iterable_ok && self.v1 {
+        if !iterable_ok && self.s.v1 {
             return Ok(Flow::Normal);
         }
         if !iterable_ok {
@@ -939,7 +1009,7 @@ impl<'p> Vm<'p> {
                     let mut m = false;
                     for l in &c.labels {
                         let lv = self.eval(l, f)?;
-                        if operators::loose_eq(&mut self.ctx, &s, &lv)? {
+                        if operators::loose_eq(&mut self.s.ctx, &s, &lv)? {
                             m = true;
                             break;
                         }
@@ -978,7 +1048,7 @@ impl<'p> Vm<'p> {
                 .get(*i)
                 .map(|c| c.borrow().clone())
                 .unwrap_or_default()),
-            Place::Global(g, _) => Ok(self.globals[*g].clone()),
+            Place::Global(g, _) => Ok(self.s.globals[*g].clone()),
             Place::ThisField(n) => {
                 let this = f.this.clone();
                 self.get_field_direct(&this, n)
@@ -1034,7 +1104,7 @@ impl<'p> Vm<'p> {
             }
             Place::Global(g, conv) => {
                 let v = self.convert(v, conv)?;
-                self.globals[*g] = v.clone();
+                self.s.globals[*g] = v.clone();
                 Ok(v)
             }
             Place::ThisField(n) => {
@@ -1100,7 +1170,7 @@ impl<'p> Vm<'p> {
     }
 
     fn compute(&mut self, op: AssignOp, a: &Value, b: &Value, in_place: bool) -> R<Value> {
-        let ctx = &mut self.ctx;
+        let ctx = &mut self.s.ctx;
         Ok(match op {
             AssignOp::Add => {
                 if in_place {
@@ -1127,7 +1197,7 @@ impl<'p> Vm<'p> {
     }
 
     fn compound(&mut self, op: AssignOp, p: &Place, value: &Expr, f: &mut Frame) -> R<Value> {
-        let v5 = self.ctx.v(5);
+        let v5 = self.s.ctx.v(5);
         match p {
             Place::Index(_, _, _, vc) => {
                 let (o, k) = self.place_parts(p, f)?.unwrap_or_default();
@@ -1168,8 +1238,8 @@ impl<'p> Vm<'p> {
                     }
                     Value::Map(m) => {
                         // Oracle: read `U(2)` then write `U(3)`.
-                        self.ctx.charge_unchecked(5);
-                        if v5 && self.ctx.strict && !m.contains_key(&k) {
+                        self.s.ctx.charge_unchecked(5);
+                        if v5 && self.s.ctx.strict && !m.contains_key(&k) {
                             return Err(RuntimeError::new(ErrorCode::MapKeyNotFound));
                         }
                         let old = m.get(&k).unwrap_or_default();
@@ -1184,8 +1254,8 @@ impl<'p> Vm<'p> {
                     }
                     // Oracle: v1–2 ignore an update of a non-container element; v3 logs
                     // `VALUE_IS_NOT_AN_ARRAY` once.
-                    _ if self.legacy => {
-                        if self.ctx.v(3) {
+                    _ if self.s.legacy => {
+                        if self.s.ctx.v(3) {
                             log_error(
                                 self,
                                 ErrorCode::ValueIsNotAnArray,
@@ -1229,7 +1299,7 @@ impl<'p> Vm<'p> {
         v: Value,
         from: Option<ClassIdx>,
     ) -> R<Value> {
-        let v5 = self.ctx.v(5);
+        let v5 = self.s.ctx.v(5);
         {
             {
                 if let Value::Object(obj) = o {
@@ -1277,7 +1347,7 @@ impl<'p> Vm<'p> {
         value: &Expr,
         f: &mut Frame,
     ) -> R<Value> {
-        let v5 = self.ctx.v(5);
+        let v5 = self.s.ctx.v(5);
         {
             {
                 let mut old = self.read_place(p, f, None)?;
@@ -1300,8 +1370,8 @@ impl<'p> Vm<'p> {
                     | Place::Capture(_, Conv::Big(_))
                     | Place::Global(_, Conv::Big(_)) = p
                 {
-                    let b = to_big(&mut self.ctx, &old)?;
-                    let ram = self.ctx.ram.clone();
+                    let b = to_big(&mut self.s.ctx, &old)?;
+                    let ram = self.s.ctx.ram.clone();
                     old = Value::big(&ram, b)?;
                 }
                 let mut v = self.eval(value, f)?;
@@ -1341,7 +1411,7 @@ impl<'p> Vm<'p> {
                 // Legacy spec §6: v1 only extends legacy arrays in place.
                 // Oracle: v1 extends a legacy array in place whatever the target, and
                 // nothing else (sets use `+`).
-                let in_place = if self.v1 {
+                let in_place = if self.s.v1 {
                     matches!(old, Value::Legacy(_))
                 } else {
                     v5 || matches!(p, Place::Local(..))
@@ -1356,9 +1426,9 @@ impl<'p> Vm<'p> {
                     r
                 };
                 // The result of an operation on a typed slot needs no content check.
-                self.skip_content = true;
+                self.s.skip_content = true;
                 let stored = self.write_simple(p, f, r.clone());
-                self.skip_content = false;
+                self.s.skip_content = false;
                 let stored = stored?;
                 // Plain locals and globals yield the stored value; cells and fields the
                 // computed one (before the slot conversion).
@@ -1374,10 +1444,10 @@ impl<'p> Vm<'p> {
     /// Gets or creates the element of a legacy array for an in-place update (lookup `U(2)`,
     /// creation of a null element when the key is new); returns the normalised key.
     fn legacy_slot(&mut self, a: &LegacyArray, k: &Value) -> R<Value> {
-        let key = legacy::key(&mut self.ctx, k)?;
-        legacy::lookup_charge(&mut self.ctx);
+        let key = legacy::key(&mut self.s.ctx, k)?;
+        legacy::lookup_charge(&mut self.s.ctx);
         if a.put_if_absent(key.clone())? {
-            legacy::create_charge(&mut self.ctx, a.len())?;
+            legacy::create_charge(&mut self.s.ctx, a.len())?;
         }
         Ok(key)
     }
@@ -1442,7 +1512,7 @@ impl<'p> Vm<'p> {
                 let n = if inc {
                     operators::add(self, v, &Value::Int(1))?
                 } else {
-                    operators::sub(&mut self.ctx, v, &Value::Int(1))?
+                    operators::sub(&mut self.s.ctx, v, &Value::Int(1))?
                 };
                 (Some(n.clone()), if prefix { n } else { v.clone() })
             }
@@ -1470,12 +1540,12 @@ impl<'p> Vm<'p> {
             if inc {
                 operators::add(vm, v, &one)
             } else {
-                operators::sub(&mut vm.ctx, v, &one)
+                operators::sub(&mut vm.s.ctx, v, &one)
             }
         };
         let back = |vm: &mut Self, v: &Value| -> R<Value> {
             if inc {
-                operators::sub(&mut vm.ctx, v, &one)
+                operators::sub(&mut vm.s.ctx, v, &one)
             } else {
                 operators::add(vm, v, &one)
             }
@@ -1552,8 +1622,8 @@ impl<'p> Vm<'p> {
                         Ok(if prefix { new } else { old })
                     }
                     Value::Map(m) => {
-                        self.ctx.charge_unchecked(5);
-                        if self.ctx.v(5) && self.ctx.strict && !m.contains_key(&k) {
+                        self.s.ctx.charge_unchecked(5);
+                        if self.s.ctx.v(5) && self.s.ctx.strict && !m.contains_key(&k) {
                             return Err(RuntimeError::new(ErrorCode::MapKeyNotFound));
                         }
                         let old = m.get(&k).unwrap_or_default();
@@ -1567,7 +1637,7 @@ impl<'p> Vm<'p> {
                         self.incdec_member(&o, &name, inc, prefix, f.class)
                     }
                     _ => {
-                        if !self.legacy || self.ctx.v(3) {
+                        if !self.s.legacy || self.s.ctx.v(3) {
                             log_error(
                                 self,
                                 ErrorCode::ValueIsNotAnArray,
@@ -1645,7 +1715,7 @@ impl<'p> Vm<'p> {
                 let new = if inc {
                     operators::add(self, &old, &Value::Int(1))?
                 } else {
-                    operators::sub(&mut self.ctx, &old, &Value::Int(1))?
+                    operators::sub(&mut self.s.ctx, &old, &Value::Int(1))?
                 };
                 let new = self.set_member(o, name, new, class)?;
                 Ok(if prefix { new } else { old })
@@ -1659,14 +1729,14 @@ impl<'p> Vm<'p> {
     pub(crate) fn eval(&mut self, e: &Expr, f: &mut Frame) -> R<Value> {
         match e {
             Expr::Const(v) => Ok(v.clone()),
-            Expr::BigLit(b) => leekscript_runtime::bigops::make(&mut self.ctx, b.clone()),
+            Expr::BigLit(b) => leekscript_runtime::bigops::make(&mut self.s.ctx, b.clone()),
             Expr::Local(s) | Expr::Boxed(s) => Ok(f.slots[*s].get()),
             Expr::Capture(i) => Ok(f
                 .env
                 .get(*i)
                 .map(|c| c.borrow().clone())
                 .unwrap_or_default()),
-            Expr::Global(g) => Ok(self.globals[*g].clone()),
+            Expr::Global(g) => Ok(self.s.globals[*g].clone()),
             Expr::This => Ok(f.this.clone()),
             Expr::Required(x) => match self.eval(x, f)? {
                 Value::Null => Err(RuntimeError::with_params(
@@ -1689,16 +1759,18 @@ impl<'p> Vm<'p> {
             Expr::Static(c, n) => self.get_static(*c, n, f.class),
             Expr::FuncValue(i) => Ok(self.named_value(*i)),
             Expr::SystemValue(n) => Ok(self
+                .s
                 .system_values
                 .entry(n)
                 .or_insert_with(|| Value::Function(Rc::new(Function::system(n))))
                 .clone()),
-            Expr::ClassValue(c) => Ok(Value::Class(self.classes[*c].clone())),
+            Expr::HostValue(h) => Ok(self.host_value(h)),
+            Expr::ClassValue(c) => Ok(Value::Class(self.s.classes[*c].clone())),
             Expr::ThisClass(c) => Ok(match &f.this {
                 Value::Instance(i) => Value::Class(i.class.clone()),
-                _ => Value::Class(self.classes[*c].clone()),
+                _ => Value::Class(self.s.classes[*c].clone()),
             }),
-            Expr::BuiltinClass(b) => Ok(Value::Class(self.ctx.classes.get(*b))),
+            Expr::BuiltinClass(b) => Ok(Value::Class(self.s.ctx.classes.get(*b))),
             Expr::MethodValue(c, n, is_static) => {
                 if *is_static {
                     Ok(self.method_value(*c, n, None, 2))
@@ -1739,11 +1811,11 @@ impl<'p> Vm<'p> {
                 for x in items {
                     vs.push(self.eval(x, f)?);
                 }
-                let ram = self.ctx.ram.clone();
+                let ram = self.s.ctx.ram.clone();
                 Ok(Value::Array(Array::from_vec(&ram, vs)?))
             }
             Expr::Map(entries) => {
-                let ram = self.ctx.ram.clone();
+                let ram = self.s.ctx.ram.clone();
                 let m = Map::new(&ram)?;
                 for (k, v) in entries {
                     let k = self.eval(k, f)?;
@@ -1753,7 +1825,7 @@ impl<'p> Vm<'p> {
                 Ok(Value::Map(m))
             }
             Expr::Set(items) => {
-                let ram = self.ctx.ram.clone();
+                let ram = self.s.ctx.ram.clone();
                 let s = Set::new(&ram)?;
                 for it in items {
                     match it {
@@ -1764,18 +1836,18 @@ impl<'p> Vm<'p> {
                         SetElem::Range(a, b) => {
                             let a = self.eval(a, f)?;
                             let b = self.eval(b, f)?;
-                            let a = longint(&mut self.ctx, &a)?;
-                            let b = longint(&mut self.ctx, &b)?;
-                            self.ctx.charge(1)?;
+                            let a = longint(&mut self.s.ctx, &a)?;
+                            let b = longint(&mut self.s.ctx, &b)?;
+                            self.s.ctx.charge(1)?;
                             if a <= b {
                                 for i in a..=b {
-                                    self.ctx.charge(1)?;
+                                    self.s.ctx.charge(1)?;
                                     s.insert(Value::Int(i))?;
                                 }
                             } else {
                                 let mut i = a;
                                 while i >= b {
-                                    self.ctx.charge(1)?;
+                                    self.s.ctx.charge(1)?;
                                     s.insert(Value::Int(i))?;
                                     i -= 1;
                                 }
@@ -1814,21 +1886,21 @@ impl<'p> Vm<'p> {
                 };
                 let iv = if int {
                     let a = match &lo {
-                        Some(v) => longint(&mut self.ctx, v)?,
+                        Some(v) => longint(&mut self.s.ctx, v)?,
                         None => i64::MIN,
                     };
                     let b = match &hi {
-                        Some(v) => longint(&mut self.ctx, v)?,
+                        Some(v) => longint(&mut self.s.ctx, v)?,
                         None => i64::MAX,
                     };
                     Interval::int(a, b, *left_closed, *right_closed)?
                 } else {
                     let a = match &lo {
-                        Some(v) => real(&mut self.ctx, v)?,
+                        Some(v) => real(&mut self.s.ctx, v)?,
                         None => f64::NEG_INFINITY,
                     };
                     let b = match &hi {
-                        Some(v) => real(&mut self.ctx, v)?,
+                        Some(v) => real(&mut self.s.ctx, v)?,
                         None => f64::INFINITY,
                     };
                     Interval::real(a, b, *left_closed, *right_closed)?
@@ -1836,11 +1908,11 @@ impl<'p> Vm<'p> {
                 Ok(Value::Interval(Rc::new(iv)))
             }
             Expr::Object(fields) => {
-                let ram = self.ctx.ram.clone();
+                let ram = self.s.ctx.ram.clone();
                 let o = Object::new(&ram)?;
                 for (k, x) in fields {
                     let v = self.eval(x, f)?;
-                    self.ctx.charge(1)?;
+                    self.s.ctx.charge(1)?;
                     o.set(LStr::from(k.as_str()), v)?;
                 }
                 Ok(Value::Object(o))
@@ -1848,9 +1920,9 @@ impl<'p> Vm<'p> {
             Expr::Unary(op, x) => {
                 let v = self.eval(x, f)?;
                 match op {
-                    UnOp::Neg => operators::neg(&mut self.ctx, &v),
+                    UnOp::Neg => operators::neg(&mut self.s.ctx, &v),
                     UnOp::Not => Ok(operators::not(&v)),
-                    UnOp::BitNot => operators::bit_not(&mut self.ctx, &v),
+                    UnOp::BitNot => operators::bit_not(&mut self.s.ctx, &v),
                 }
             }
             Expr::Binary(op, a, b) => {
@@ -1898,7 +1970,7 @@ impl<'p> Vm<'p> {
             }
             Expr::Charge(x, n) => {
                 let v = self.eval(x, f)?;
-                self.ctx.charge(*n)?;
+                self.s.ctx.charge(*n)?;
                 Ok(v)
             }
             Expr::Assign(p, v) => self.assign(p, v, f),
@@ -1985,7 +2057,7 @@ impl<'p> Vm<'p> {
                         Some(ps) => {
                             for p in ps {
                                 let pv = self.eval(p, f)?;
-                                if operators::loose_eq(&mut self.ctx, &s, &pv)? {
+                                if operators::loose_eq(&mut self.s.ctx, &s, &pv)? {
                                     return self.eval(value, f);
                                 }
                             }
@@ -2018,7 +2090,7 @@ impl<'p> Vm<'p> {
                 for x in items {
                     vs.push(self.eval(x, f)?);
                 }
-                Ok(Value::Legacy(legacy::literal(&mut self.ctx, vs)?))
+                Ok(Value::Legacy(legacy::literal(&mut self.s.ctx, vs)?))
             }
             Expr::LegacyMap(entries) => {
                 let mut vs = Vec::with_capacity(entries.len());
@@ -2027,24 +2099,24 @@ impl<'p> Vm<'p> {
                     let v = self.eval(v, f)?;
                     vs.push((k, v));
                 }
-                Ok(Value::Legacy(legacy::literal_entries(&mut self.ctx, vs)?))
+                Ok(Value::Legacy(legacy::literal_entries(&mut self.s.ctx, vs)?))
             }
             Expr::Copy(x) => {
                 let v = self.eval(x, f)?;
-                legacy::v1_copy(&mut self.ctx, &v)
+                legacy::v1_copy(&mut self.s.ctx, &v)
             }
             Expr::CopyResult(x) => {
-                self.ret_cell = false;
+                self.s.ret_cell = false;
                 let v = self.eval(x, f)?;
-                if std::mem::take(&mut self.ret_cell) {
-                    legacy::v1_copy(&mut self.ctx, &v)
+                if std::mem::take(&mut self.s.ret_cell) {
+                    legacy::v1_copy(&mut self.s.ctx, &v)
                 } else {
                     Ok(v)
                 }
             }
             Expr::CellReturn(x) => {
                 let v = self.eval(x, f)?;
-                self.ret_cell_pending = true;
+                self.s.ret_cell_pending = true;
                 Ok(v)
             }
             Expr::Alias(p, src) => {
@@ -2071,9 +2143,9 @@ impl<'p> Vm<'p> {
                 v => Ok(v),
             },
             Expr::PassReturn(x) => {
-                self.ret_cell = false;
+                self.s.ret_cell = false;
                 let v = self.eval(x, f)?;
-                self.ret_cell_pending = std::mem::take(&mut self.ret_cell);
+                self.s.ret_cell_pending = std::mem::take(&mut self.s.ret_cell);
                 Ok(v)
             }
             Expr::RefArg(p) => Ok(self.ref_arg(p, f)?.0),
@@ -2107,7 +2179,7 @@ impl<'p> Vm<'p> {
                 let k = self.eval(k, f)?;
                 let v = self.index_get(&o, &k, f.class)?;
                 if let Value::Legacy(a) = &o {
-                    let key = legacy::key(&mut self.ctx, &k)?;
+                    let key = legacy::key(&mut self.s.ctx, &k)?;
                     if a.contains_key(&key) {
                         return Ok((v, Some(CellRef::Elem(a.clone(), key))));
                     }
@@ -2143,7 +2215,7 @@ impl<'p> Vm<'p> {
     }
 
     fn binary(&mut self, op: BinOp, a: &Value, b: &Value) -> R<Value> {
-        let ctx = &mut self.ctx;
+        let ctx = &mut self.s.ctx;
         Ok(match op {
             BinOp::Add => return operators::add(self, a, b),
             BinOp::Sub => operators::sub(ctx, a, b)?,
@@ -2233,7 +2305,7 @@ impl<'p> Vm<'p> {
                     log_error(self, code, &[cname, Value::from(name)])?;
                     return Ok(Value::Null);
                 }
-                Ok(self.classes[dc].statics.borrow()[j].clone())
+                Ok(self.s.classes[dc].statics.borrow()[j].clone())
             }
             None => Ok(Value::Null),
         }
@@ -2244,7 +2316,7 @@ impl<'p> Vm<'p> {
             Some((dc, j)) => {
                 let conv = self.prog.classes[dc].static_fields[j].conv.clone();
                 let v = self.convert(v, &conv)?;
-                self.classes[dc].statics.borrow_mut()[j] = v.clone();
+                self.s.classes[dc].statics.borrow_mut()[j] = v.clone();
                 Ok(v)
             }
             None => Ok(Value::Null),
@@ -2262,7 +2334,7 @@ impl<'p> Vm<'p> {
 
     fn get_member(&mut self, o: &Value, name: &str, from: Option<ClassIdx>) -> R<Value> {
         if name == "class" {
-            return Ok(Value::Class(self.ctx.classes.class_of(o)));
+            return Ok(Value::Class(self.s.ctx.classes.class_of(o)));
         }
         match o {
             Value::Instance(inst) => {
@@ -2311,8 +2383,8 @@ impl<'p> Vm<'p> {
     }
 
     fn class_member(&mut self, c: &Rc<ClassDef>, name: &str, from: Option<ClassIdx>) -> R<Value> {
-        let ram = self.ctx.ram.clone();
-        let legacy_lists = self.legacy;
+        let ram = self.s.ctx.ram.clone();
+        let legacy_lists = self.s.legacy;
         let names = |ctx: &mut Ctx, list: Vec<String>| -> R<Value> {
             let vs = list.into_iter().map(|s| Value::from(s.as_str())).collect();
             // Legacy spec §5.9.3: v2–3 name lists are legacy arrays (built like literals).
@@ -2333,13 +2405,13 @@ impl<'p> Vm<'p> {
             }
             "fields" => {
                 return names(
-                    &mut self.ctx,
+                    &mut self.s.ctx,
                     c.fields.iter().map(|f| f.name.to_string()).collect(),
                 );
             }
             "staticFields" => {
                 return names(
-                    &mut self.ctx,
+                    &mut self.s.ctx,
                     c.static_fields.iter().map(|f| f.name.to_string()).collect(),
                 );
             }
@@ -2356,17 +2428,17 @@ impl<'p> Vm<'p> {
                     };
                     out.extend(list.iter().map(|m| m.name.clone()));
                 }
-                return names(&mut self.ctx, out);
+                return names(&mut self.s.ctx, out);
             }
             "methods" => {
                 return names(
-                    &mut self.ctx,
+                    &mut self.s.ctx,
                     c.methods.iter().map(|m| m.to_string()).collect(),
                 );
             }
             "staticMethods" => {
                 return names(
-                    &mut self.ctx,
+                    &mut self.s.ctx,
                     c.static_methods.iter().map(|m| m.to_string()).collect(),
                 );
             }
@@ -2383,7 +2455,7 @@ impl<'p> Vm<'p> {
                 (BuiltinClass::Math, "Infinity") => return Ok(Value::Real(f64::INFINITY)),
                 _ => {}
             }
-            if self.ctx.v(5)
+            if self.s.ctx.v(5)
                 && let Some(def) = stdlib::lookup_static(b.name(), name, 5)
             {
                 return Ok(Value::Function(Rc::new(Function::system(def.name))));
@@ -2409,7 +2481,7 @@ impl<'p> Vm<'p> {
                 log_error(self, code, &[Value::from(&*c.name), Value::from(name)])?;
                 return Ok(Value::Null);
             }
-            return Ok(self.classes[dc].statics.borrow()[j].clone());
+            return Ok(self.s.classes[dc].statics.borrow()[j].clone());
         }
         if self.has_method(ci, name, true) {
             return Ok(self.method_value(ci, name, None, 2));
@@ -2433,7 +2505,7 @@ impl<'p> Vm<'p> {
                 };
                 for c in self.chain(ci) {
                     if let Some(fd) = self.prog.classes[c].fields.iter().find(|x| x.name == name) {
-                        if fd.is_final && !(self.in_ctor && from == Some(c)) {
+                        if fd.is_final && !(self.s.in_ctor && from == Some(c)) {
                             log_error(
                                 self,
                                 ErrorCode::CannotAssignFinalField,
@@ -2493,7 +2565,7 @@ impl<'p> Vm<'p> {
                         if fd.is_final {
                             return Err(RuntimeError::new(ErrorCode::CannotAssignFinalField));
                         }
-                        if self.ctx.v(5) && !self.visible(dc, fd.visibility, from) {
+                        if self.s.ctx.v(5) && !self.visible(dc, fd.visibility, from) {
                             let code = if fd.visibility == Visibility::Private {
                                 ErrorCode::PrivateStaticField
                             } else {
@@ -2529,17 +2601,17 @@ impl<'p> Vm<'p> {
         match o {
             // Dynamic `[]` on instances and class values: `C(1)`.
             Value::Instance(_) | Value::Class(_) => {
-                self.ctx.charge(1)?;
+                self.s.ctx.charge(1)?;
                 let name = render::to_lstr(self, k)?.to_string_lossy();
                 // Oracle: v2–3 `[]` on an instance reads its fields and methods only;
                 // anything else is null (v2) or `VALUE_IS_NOT_AN_ARRAY` (v3).
-                if self.legacy
+                if self.s.legacy
                     && let Value::Instance(inst) = o
                     && self.field_index(inst, &name).is_none()
                     && !Self::class_idx(&inst.class)
                         .is_some_and(|c| self.has_method(c, &name, false))
                 {
-                    if self.ctx.v(3) {
+                    if self.s.ctx.v(3) {
                         log_error(self, ErrorCode::ValueIsNotAnArray, std::slice::from_ref(o))?;
                     }
                     return Ok(Value::Null);
@@ -2549,12 +2621,12 @@ impl<'p> Vm<'p> {
             // Oracle: a missing key reads null even in v5 strict mode (`m[k] ?? d` works);
             // only compound assignments fail with MAP_KEY_NOT_FOUND.
             Value::Map(m) => {
-                self.ctx.charge_unchecked(2);
+                self.s.ctx.charge_unchecked(2);
                 Ok(m.get(k).unwrap_or_default())
             }
             Value::Interval(iv) => {
                 // Spec §7.4 (Open): indexing an interval reads its i-th element.
-                let n = longint(&mut self.ctx, k)?;
+                let n = longint(&mut self.s.ctx, k)?;
                 match iv.bounds {
                     Bounds::Int(..) => Ok(iv
                         .first_int()
@@ -2569,7 +2641,7 @@ impl<'p> Vm<'p> {
     fn index_set(&mut self, o: &Value, k: &Value, v: Value, from: Option<ClassIdx>) -> R<Value> {
         match o {
             Value::Array(a) => access::array_set(self, a, k, v),
-            Value::Legacy(a) => legacy::set(&mut self.ctx, a, k, v),
+            Value::Legacy(a) => legacy::set(&mut self.s.ctx, a, k, v),
             Value::Map(m) => access::map_set(self, m, k.clone(), v),
             // Oracle: `o[k] = v` only pays the field creation (`test['a'] = 8` costs 2).
             Value::Object(obj) => {
@@ -2605,12 +2677,12 @@ impl<'p> Vm<'p> {
     fn call(&mut self, callee: &Callee, args: &[Expr], f: &mut Frame) -> R<Value> {
         match callee {
             Callee::User(func) => {
-                if !self.v1 {
+                if !self.s.v1 {
                     let args = self.eval_args(args, f)?;
                     return self.invoke(*func, args, Value::Null, None, Rc::new(Vec::new()), true);
                 }
                 let (args, refs) = self.eval_ref_args(args, f)?;
-                self.arg_refs = refs;
+                self.s.arg_refs = refs;
                 self.invoke(*func, args, Value::Null, None, Rc::new(Vec::new()), true)
             }
             Callee::System(def) => {
@@ -2621,21 +2693,20 @@ impl<'p> Vm<'p> {
                 let args = self.eval_args(args, f)?;
                 self.call_system(def, &args)
             }
-            Callee::External(i) => {
+            Callee::Host(id) => {
                 let args = self.eval_args(args, f)?;
-                let imp = self.externals[*i].imp.clone();
-                imp(self, &args)
+                self.call_host(*id, &args)
             }
             Callee::Value(x) => {
                 let v = self.eval(x, f)?;
-                if !self.v1 {
+                if !self.s.v1 {
                     let args = self.eval_args(args, f)?;
                     return self.call_value(&v, args);
                 }
                 let (args, refs) = self.eval_ref_args(args, f)?;
-                self.arg_refs = refs;
+                self.s.arg_refs = refs;
                 let r = self.call_value(&v, args);
-                self.arg_refs.clear();
+                self.s.arg_refs.clear();
                 r
             }
             Callee::Method(o, name, resolved, optional) => {
@@ -2644,7 +2715,7 @@ impl<'p> Vm<'p> {
                     return Ok(Value::Null);
                 }
                 let args = self.eval_args(args, f)?;
-                self.static_method = *resolved;
+                self.s.static_method = *resolved;
                 self.call_method(&o, name, args, f.class)
             }
             Callee::ThisMethod(c, name) => {
@@ -2716,14 +2787,14 @@ impl<'p> Vm<'p> {
             Callee::Index(o, k) => {
                 let o = self.eval(o, f)?;
                 let k = self.eval(k, f)?;
-                if !self.v1 {
+                if !self.s.v1 {
                     let args = self.eval_args(args, f)?;
                     return self.call_index(&o, &k, args, f.class);
                 }
                 let (args, refs) = self.eval_ref_args(args, f)?;
-                self.arg_refs = refs;
+                self.s.arg_refs = refs;
                 let r = self.call_index(&o, &k, args, f.class);
-                self.arg_refs.clear();
+                self.s.arg_refs.clear();
                 r
             }
             Callee::SuperCtor(c) => {
@@ -2758,7 +2829,7 @@ impl<'p> Vm<'p> {
     ) -> R<Value> {
         match o {
             Value::Instance(inst) => {
-                self.ctx.charge(1)?;
+                self.s.ctx.charge(1)?;
                 let name = render::to_lstr(self, k)?.to_string_lossy();
                 let n = args.len();
                 let ci = Self::class_idx(&inst.class).unwrap_or(0);
@@ -2788,7 +2859,7 @@ impl<'p> Vm<'p> {
                 Ok(Value::Null)
             }
             Value::Object(obj) => {
-                self.ctx.charge(1)?;
+                self.s.ctx.charge(1)?;
                 let name = render::to_lstr(self, k)?;
                 match obj.get(&name) {
                     Some(v) => self.call_value(&v, args),
@@ -2812,7 +2883,7 @@ impl<'p> Vm<'p> {
     }
 
     fn call_system(&mut self, def: &FnDef, args: &[Value]) -> R<Value> {
-        let imp = if self.legacy && def.legacy.is_some() {
+        let imp = if self.s.legacy && def.legacy.is_some() {
             def.legacy
         } else {
             def.imp
@@ -2822,7 +2893,7 @@ impl<'p> Vm<'p> {
             None => Ok(Value::Null),
         };
         // A callback's cell return does not make the library result a cell.
-        self.ret_cell = false;
+        self.s.ret_cell = false;
         r
     }
 
@@ -2856,8 +2927,8 @@ impl<'p> Vm<'p> {
         }
         if let Some((dc, j)) = self.static_field(c, name) {
             // Oracle: calling a static field's function through the class costs `C(1)`.
-            self.ctx.charge(1)?;
-            let v = self.classes[dc].statics.borrow()[j].clone();
+            self.s.ctx.charge(1)?;
+            let v = self.s.classes[dc].statics.borrow()[j].clone();
             return self.call_value(&v, args);
         }
         let cname = Value::from(self.prog.classes[c].name.as_str());
@@ -2909,16 +2980,16 @@ impl<'p> Vm<'p> {
                 }
                 // Oracle: v2–3 instances only have `keys()`, a legacy array charged
                 // `C(1 + n)` without element creations.
-                if (name == "keys" || (name == "values" && !self.legacy)) && n == 0 {
+                if (name == "keys" || (name == "values" && !self.s.legacy)) && n == 0 {
                     let fields = inst.class.all_fields();
-                    self.ctx.charge(1 + fields.len() as i64)?;
+                    self.s.ctx.charge(1 + fields.len() as i64)?;
                     let vs: Vec<Value> = if name == "keys" {
                         fields.iter().map(|f| Value::from(&*f.name)).collect()
                     } else {
                         inst.values()
                     };
-                    let ram = self.ctx.ram.clone();
-                    if self.legacy {
+                    let ram = self.s.ctx.ram.clone();
+                    if self.s.legacy {
                         let a = LegacyArray::new(&ram)?;
                         for v in vs {
                             a.push_raw(v)?;
@@ -2951,8 +3022,8 @@ impl<'p> Vm<'p> {
             {
                 let fields = obj.fields();
                 // Legacy spec §5.9.3: v2–3 only pay the legacy element creations.
-                if !self.legacy {
-                    self.ctx.charge(1 + fields.len() as i64)?;
+                if !self.s.legacy {
+                    self.s.ctx.charge(1 + fields.len() as i64)?;
                 }
                 let vs = fields
                     .into_iter()
@@ -2964,10 +3035,10 @@ impl<'p> Vm<'p> {
                         }
                     })
                     .collect();
-                if self.legacy {
-                    return legacy::build(&mut self.ctx, vs);
+                if self.s.legacy {
+                    return legacy::build(&mut self.s.ctx, vs);
                 }
-                let ram = self.ctx.ram.clone();
+                let ram = self.s.ctx.ram.clone();
                 Ok(Value::Array(Array::from_vec(&ram, vs)?))
             }
             Value::Object(obj) => match obj.get(&LStr::from(name)) {
@@ -2983,15 +3054,15 @@ impl<'p> Vm<'p> {
             },
             Value::Class(c) => {
                 if let Some(ci) = Self::class_idx(c) {
-                    self.ctx.charge(1)?;
+                    self.s.ctx.charge(1)?;
                     return self.call_static(ci, name, args, from);
                 }
                 // v5 namespace call through a built-in class value.
                 if let Some(b) = c.builtin
-                    && self.ctx.v(5)
+                    && self.s.ctx.v(5)
                     && let Some(def) = stdlib::lookup_static(b.name(), name, 5)
                 {
-                    self.ctx.charge(def.cost - 1)?;
+                    self.s.ctx.charge(def.cost - 1)?;
                     return self.call_system(def, &args);
                 }
                 log_error(
@@ -3002,12 +3073,12 @@ impl<'p> Vm<'p> {
                 Ok(Value::Null)
             }
             _ => {
-                if self.ctx.v(5)
+                if self.s.ctx.v(5)
                     && let Some(r) = Receiver::of(o)
                     && let Some(def) = stdlib::lookup_method(r, name, 5)
                 {
-                    if !std::mem::take(&mut self.static_method) {
-                        self.ctx.charge(def.cost - 1)?;
+                    if !std::mem::take(&mut self.s.static_method) {
+                        self.s.ctx.charge(def.cost - 1)?;
                     }
                     let mut full = Vec::with_capacity(n + 1);
                     full.push(o.clone());
@@ -3029,9 +3100,9 @@ impl<'p> Vm<'p> {
         match v {
             Value::Function(func) => {
                 if let FunctionName::System(name) = func.name {
-                    self.arg_refs.clear();
+                    self.s.arg_refs.clear();
                     let r = stdlib::call_value(self, name, &args);
-                    self.ret_cell = false;
+                    self.s.ret_cell = false;
                     return r;
                 }
                 let Some(payload) = func
@@ -3105,6 +3176,17 @@ impl<'p> Vm<'p> {
                             }
                         }
                     }
+                    FnPayload::Host(h) => {
+                        let h = h.clone();
+                        self.s.arg_refs.clear();
+                        self.s.ctx.charge(h.cost)?;
+                        if args.len() < h.min {
+                            return Ok(Value::Null);
+                        }
+                        let mut args = args;
+                        args.truncate(h.max);
+                        self.call_host(h.id, &args)
+                    }
                     FnPayload::Static { class, name } => {
                         let (class, name) = (*class, name.clone());
                         match self.find_method_loose(class, &name, args.len(), true) {
@@ -3156,24 +3238,24 @@ impl<'p> Vm<'p> {
     ) -> R<Value> {
         let prog = self.prog;
         let func = &prog.funcs[fi];
-        if self.depth >= self.max_depth {
+        if self.s.depth >= self.s.max_depth {
             return Err(RuntimeError::new(ErrorCode::Stackoverflow));
         }
         let mut frame = Frame::new(func.slots, env, this, class);
-        let refs = if self.v1 {
-            std::mem::take(&mut self.arg_refs)
+        let refs = if self.s.v1 {
+            std::mem::take(&mut self.s.arg_refs)
         } else {
             Vec::new()
         };
         let mut args: Vec<Value> = args;
-        if self.legacy {
+        if self.s.legacy {
             self.legacy_array_params(func, &mut args)?;
         }
         let mut args = args.into_iter();
         for (pi, p) in func.params.iter().enumerate() {
             // Legacy spec §4.2 / §7.1: every v1 parameter is a cell (`C(1)`); a plain one
             // receives a copy, an `@` one aliases the caller's cell (free) when there is one.
-            if self.v1
+            if self.s.v1
                 && let Some(v) = args.next()
             {
                 let r = refs.get(pi).cloned().flatten();
@@ -3191,7 +3273,7 @@ impl<'p> Vm<'p> {
                     if p.copy {
                         // `@p`: shallow copy of the argument (semantics §2.10.3).
                         self.charge(1)?;
-                        operators::clone_value(&mut self.ctx, &v, 1)?
+                        operators::clone_value(&mut self.s.ctx, &v, 1)?
                     } else {
                         v
                     }
@@ -3199,7 +3281,7 @@ impl<'p> Vm<'p> {
                 None => match &p.default {
                     Some((d, cost)) if func.kind != FuncKind::Lambda => {
                         // v1: every parameter is a cell, defaults included.
-                        if p.boxed || self.v1 {
+                        if p.boxed || self.s.v1 {
                             self.charge(1)?;
                             // Oracle: a method's captured default costs one more.
                             if func.kind == FuncKind::Method {
@@ -3225,7 +3307,7 @@ impl<'p> Vm<'p> {
                 self.charge(1)?;
                 frame.slots[p.slot] = Slot::Cell(Rc::new(RefCell::new(v)));
             } else {
-                if self.v1 {
+                if self.s.v1 {
                     self.charge(1)?;
                 }
                 frame.slots[p.slot] = Slot::Val(v);
@@ -3234,18 +3316,18 @@ impl<'p> Vm<'p> {
         if matches!(func.kind, FuncKind::Named | FuncKind::Lambda) {
             self.charge(1)?;
         }
-        self.depth += 1;
-        let ctor = std::mem::take(&mut self.pending_ctor);
-        let saved_ctor = std::mem::replace(&mut self.in_ctor, ctor);
+        self.s.depth += 1;
+        let ctor = std::mem::take(&mut self.s.pending_ctor);
+        let saved_ctor = std::mem::replace(&mut self.s.in_ctor, ctor);
         // Deep LeekScript recursion: grow the native stack on demand (bounded by the
         // `max_depth` limit, after which STACKOVERFLOW is raised).
         let r = stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
             self.exec_block(&func.body, &mut frame)
         });
-        self.in_ctor = saved_ctor;
-        self.depth -= 1;
-        if self.v1 {
-            self.ret_cell = std::mem::take(&mut self.ret_cell_pending);
+        self.s.in_ctor = saved_ctor;
+        self.s.depth -= 1;
+        if self.s.v1 {
+            self.s.ret_cell = std::mem::take(&mut self.s.ret_cell_pending);
         }
         match r? {
             Flow::Return(v) => self.convert(v, &func.ret),
@@ -3273,7 +3355,7 @@ impl<'p> Vm<'p> {
             {
                 let v = v.clone();
                 stdlib::wrong_argument(self, pi, &v, "Array (V1-3)")?;
-                args[pi] = legacy::empty(&mut self.ctx)?;
+                args[pi] = legacy::empty(&mut self.s.ctx)?;
             }
         }
         Ok(())
@@ -3312,7 +3394,7 @@ impl<'p> Vm<'p> {
             self.cast_arg(v, &p.conv)?
         };
         let v = if named || r.is_some() {
-            legacy::v1_copy(&mut self.ctx, &v)?
+            legacy::v1_copy(&mut self.s.ctx, &v)?
         } else {
             v
         };
@@ -3341,22 +3423,24 @@ impl<'p> Vm<'p> {
     // Construction
 
     fn construct_builtin(&mut self, b: BuiltinClass) -> R<Value> {
-        let ram = self.ctx.ram.clone();
+        let ram = self.s.ctx.ram.clone();
         Ok(match b {
             BuiltinClass::Null => Value::Null,
             BuiltinClass::Boolean => Value::Bool(false),
             BuiltinClass::Integer => Value::Int(0),
             BuiltinClass::Real | BuiltinClass::Number => Value::Real(0.0),
             BuiltinClass::String => Value::from(""),
-            BuiltinClass::Array if self.legacy => Value::Legacy(LegacyArray::new(&ram)?),
+            BuiltinClass::Array if self.s.legacy => Value::Legacy(LegacyArray::new(&ram)?),
             BuiltinClass::Array => Value::Array(Array::new(&ram)?),
             BuiltinClass::Map => Value::Map(Map::new(&ram)?),
             BuiltinClass::Set => Value::Set(Set::new(&ram)?),
             BuiltinClass::Object => Value::Object(Object::new(&ram)?),
-            BuiltinClass::BigInteger => leekscript_runtime::bigops::make(&mut self.ctx, 0.into())?,
+            BuiltinClass::BigInteger => {
+                leekscript_runtime::bigops::make(&mut self.s.ctx, 0.into())?
+            }
             BuiltinClass::Interval => Value::Interval(Rc::new(Interval::empty_real())),
             other => {
-                let cv = Value::Class(self.ctx.classes.get(other));
+                let cv = Value::Class(self.s.ctx.classes.get(other));
                 log_error(self, ErrorCode::UnknownConstructor, &[cv, Value::Int(0)])?;
                 Value::Null
             }
@@ -3366,9 +3450,9 @@ impl<'p> Vm<'p> {
     /// `new C(args)` (semantics §6.8).
     fn construct(&mut self, c: ClassIdx, args: Vec<Value>) -> R<Value> {
         self.charge(1)?;
-        let def = self.classes[c].clone();
+        let def = self.s.classes[c].clone();
         let n_fields = def.field_count();
-        let ram = self.ctx.ram.clone();
+        let ram = self.s.ctx.ram.clone();
         let inst = Instance::new(&ram, def.clone(), vec![Value::Null; n_fields])?;
         let this = Value::Instance(inst.clone());
         // Field initialisation, root class first.
@@ -3385,7 +3469,7 @@ impl<'p> Vm<'p> {
                         self.convert(v, &fd.init_conv)?
                     }
                     None => {
-                        if fd.default.is_null() && self.ctx.v(5) {
+                        if fd.default.is_null() && self.s.ctx.v(5) {
                             self.type_default(&fd.conv, false)?
                         } else {
                             fd.default.clone()
@@ -3436,11 +3520,11 @@ impl<'p> Vm<'p> {
             .iter()
             .any(|s| matches!(s, Stmt::Expr(Expr::Call(Callee::SuperCtor(_), _), _)));
         if let Some(p) = self.prog.classes[dc].parent
-            && !(self.ctx.v(5) && explicit_super)
+            && !(self.s.ctx.v(5) && explicit_super)
         {
             self.run_constructor(p, this, Vec::new())?;
         }
-        self.pending_ctor = true;
+        self.s.pending_ctor = true;
         self.invoke(
             m.func,
             args,
@@ -3460,7 +3544,7 @@ fn method_sig(name: &str, n: usize) -> String {
 
 /// The foreach iteration loop (semantics §6.3).
 fn foreach_steps(
-    vm: &mut Vm<'_>,
+    vm: &mut Vm<'_, '_>,
     key: Option<&Place>,
     value: &Place,
     c: Value,
@@ -3468,8 +3552,8 @@ fn foreach_steps(
     elem_cost: i64,
     f: &mut Frame,
 ) -> R<Flow> {
-    let step = |vm: &mut Vm<'_>, k: Value, v: Value, f: &mut Frame| -> R<Option<Flow>> {
-        vm.ctx.charge(elem_cost)?;
+    let step = |vm: &mut Vm<'_, '_>, k: Value, v: Value, f: &mut Frame| -> R<Option<Flow>> {
+        vm.s.ctx.charge(elem_cost)?;
         if let Some(kp) = key {
             vm.write_simple(kp, f, k)?;
         }
@@ -3555,13 +3639,13 @@ fn foreach_steps(
     Ok(Flow::Normal)
 }
 
-impl Host for Vm<'_> {
+impl Host for Vm<'_, '_> {
     fn ctx(&mut self) -> &mut Ctx {
-        &mut self.ctx
+        &mut self.s.ctx
     }
 
     fn returned_cell(&mut self) -> bool {
-        self.ret_cell
+        self.s.ret_cell
     }
 
     fn param_count(&mut self, f: &Value) -> Option<usize> {
@@ -3592,6 +3676,7 @@ impl Host for Vm<'_> {
             FnPayload::Bound { class, name } => methods_max(*class, name, false),
             FnPayload::Unbound { class, name } => methods_max(*class, name, false).map(|n| n + 1),
             FnPayload::Static { class, name } => methods_max(*class, name, true),
+            FnPayload::Host(h) => Some(h.max),
         }
     }
 
@@ -3613,9 +3698,9 @@ impl Host for Vm<'_> {
                 args.get(index).cloned().unwrap_or_default(),
             ))),
         });
-        self.arg_refs = refs;
+        self.s.arg_refs = refs;
         let r = self.call_value(f, args.to_vec());
-        self.arg_refs.clear();
+        self.s.arg_refs.clear();
         r
     }
 
@@ -3705,4 +3790,41 @@ fn conv_name(c: &Conv, classes: &[Class]) -> Option<String> {
         Conv::ClassValue(_) => "Class".into(),
         Conv::Instance(_, k) => classes[*k].name.clone(),
     })
+}
+
+impl HostVm for Vm<'_, '_> {
+    fn ctx(&mut self) -> &mut Ctx {
+        &mut self.s.ctx
+    }
+
+    fn call(
+        &mut self,
+        host: &mut dyn HostFunctions,
+        f: &Value,
+        args: &[Value],
+    ) -> Result<Value, RuntimeError> {
+        let mut inner = Vm {
+            prog: self.prog,
+            s: &mut *self.s,
+            host: Some(host),
+        };
+        inner.call_value(f, args.to_vec())
+    }
+
+    fn param_count(&mut self, f: &Value) -> Option<usize> {
+        Host::param_count(self, f)
+    }
+
+    fn with_runtime(
+        &mut self,
+        host: &mut dyn HostFunctions,
+        f: &mut dyn FnMut(&mut dyn Host) -> Result<Value, RuntimeError>,
+    ) -> Result<Value, RuntimeError> {
+        let mut inner = Vm {
+            prog: self.prog,
+            s: &mut *self.s,
+            host: Some(host),
+        };
+        f(&mut inner)
+    }
 }
