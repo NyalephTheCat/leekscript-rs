@@ -1696,6 +1696,16 @@ Narrowed types feed every later check and inference: `x!` on a narrowed `x` warn
 variable (so `x = m[j]` warns `DANGEROUS_CONVERSION_VARIABLE` and converts null to 0), members
 of a `C` narrowed by `instanceof` resolve.
 
+### 9.11 Generic inference (v5)
+
+A type variable is `any` for every check, except two inferences (oracle): the call of a generic
+function whose return type is exactly a type variable `T` has the type of the argument passed for
+the first parameter declared exactly `T`; and the field `f` of a construction `[new] C(args)` of
+a generic class, `f` declared exactly with a type variable `T`, has the type of the argument
+passed for the constructor's first parameter declared `T` (`integer i = id('a')` and
+`integer i = new Box('a').value` are `ASSIGNMENT_INCOMPATIBLE_TYPE` in strict mode). Note that
+`new C(args).f` parses as `new (C(args).f)`.
+
 ---
 
 ## 10. Version 5 additions (parser-relevant summary)

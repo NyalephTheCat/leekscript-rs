@@ -2578,6 +2578,14 @@ pub(crate) fn conv_of(t: &Type) -> Conv {
         Type::ClassValue(_) => Conv::ClassValue(nullable),
         Type::Instance(c) => Conv::Instance(nullable, c),
         Type::Null => Conv::Null,
+        Type::Union(ms) => {
+            let ms: Vec<Conv> = ms.iter().map(conv_of).collect();
+            if ms.iter().any(|m| m.is_none() || *m == Conv::Null) {
+                Conv::None
+            } else {
+                Conv::Union(nullable, ms)
+            }
+        }
         _ => Conv::None,
     }
 }

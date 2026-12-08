@@ -507,7 +507,7 @@ impl<'p, 'h> Vm<'p, 'h> {
                 }
                 other => return Err(fatal_cast(other, &self.prog.classes[*c].name)),
             },
-            Conv::Null => v,
+            Conv::Null | Conv::Union(..) => v,
         })
     }
 
@@ -647,6 +647,7 @@ impl<'p, 'h> Vm<'p, 'h> {
             (Conv::Instance(_, c), Value::Instance(i)) => {
                 i.class.is_subclass_of(&self.s.classes[*c])
             }
+            (Conv::Union(_, ms), _) => ms.iter().any(|m| self.check_element(x, m).is_ok()),
             _ => false,
         };
         if ok {
@@ -3927,7 +3928,8 @@ fn conv_nullable(c: &Conv) -> bool {
         | Conv::Object(n)
         | Conv::Function(n)
         | Conv::ClassValue(n)
-        | Conv::Instance(n, _) => *n,
+        | Conv::Instance(n, _)
+        | Conv::Union(n, _) => *n,
     }
 }
 
@@ -3947,6 +3949,13 @@ fn conv_name(c: &Conv, classes: &[Class]) -> Option<String> {
         Conv::Function(_) => "Function".into(),
         Conv::ClassValue(_) => "Class".into(),
         Conv::Instance(_, k) => classes[*k].name.clone(),
+        // Oracle: the members in reverse order (`integer | string` → `string | integer`).
+        Conv::Union(_, ms) => ms
+            .iter()
+            .rev()
+            .filter_map(|m| conv_name(m, classes))
+            .collect::<Vec<_>>()
+            .join(" | "),
     })
 }
 

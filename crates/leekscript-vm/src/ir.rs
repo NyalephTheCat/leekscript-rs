@@ -183,6 +183,9 @@ pub enum Conv {
     ClassValue(bool),
     /// A user class instance.
     Instance(bool, ClassIdx),
+    /// A union of types (only checked as a v5 container element type: a slot of a union type
+    /// is not converted).
+    Union(bool, Vec<Conv>),
     /// `null`.
     Null,
 }

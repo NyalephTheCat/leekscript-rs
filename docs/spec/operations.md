@@ -573,7 +573,10 @@ Source: `StringClass.java:36-140`. Let `L` = length of the subject string, `m` =
 Converting a value to a typed container type (`Array<T>`, `Set<T>`, `Map<K, V>`) whose element types are
 not all `any` checks the content: `C(size)` for the container, recursively for nested typed containers
 (`ContentType.java:109-146`). Example: `Array<integer> a = (=> [1, 2])()` costs 6 in v4, 8 in v5
-(`TEST/TestV5Types.java:210-213`).
+(`TEST/TestV5Types.java:210-213`). An element type that is a union of non-null types
+(`Array<integer | string>`) is checked too (each element must have one of the member types,
+else IMPOSSIBLE_CAST(type, members in reverse order, e.g. `string | integer`)); a nullable single
+type (`integer | null`) is not (oracle).
 
 ### 3.13 Callbacks and dynamic dispatch
 

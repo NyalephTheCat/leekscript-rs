@@ -102,6 +102,44 @@ pub(crate) struct Analyzer<'s> {
     narrowings: Vec<Vec<(String, Type)>>,
     /// Facts deciding the map-entry narrowings ([`EntryFacts`]).
     entry_facts: EntryFacts,
+    /// v5 generic functions: the type variable of the return type and of each parameter.
+    generic_fns: HashMap<FuncId, GenericSig>,
+    /// v5 generic classes: the type variable of each field typed by one, and of each
+    /// constructor parameter (by constructor arity range).
+    generic_classes: HashMap<ClassId, GenericClass>,
+}
+
+/// Type variables of a generic signature: return type and parameters (`None`: not a bare type
+/// variable).
+#[derive(Debug, Clone, Default)]
+struct GenericSig {
+    ret: Option<String>,
+    params: Vec<Option<String>>,
+}
+
+/// Type variables of a generic class.
+#[derive(Debug, Clone, Default)]
+struct GenericClass {
+    fields: HashMap<String, String>,
+    ctors: Vec<(usize, usize, Vec<Option<String>>)>,
+}
+
+/// The type variable a type expression is, if it is exactly one of `vars`.
+fn type_var(t: Option<&TypeExpr>, vars: &[Ident]) -> Option<String> {
+    match &t?.kind {
+        TypeKind::Named(n) if vars.iter().any(|v| v.name == *n) => Some(n.clone()),
+        _ => None,
+    }
+}
+
+/// The argument type bound to type variable `var` by a call with argument types `args`.
+fn bind_type_var(var: &str, params: &[Option<String>], args: &[Type]) -> Option<Type> {
+    params
+        .iter()
+        .zip(args)
+        .find(|(p, _)| p.as_deref() == Some(var))
+        .map(|(_, a)| a.clone())
+        .filter(|a| !a.is_any())
 }
 
 /// The analysis type of a host type.
@@ -143,6 +181,8 @@ impl<'s> Analyzer<'s> {
             scopes: Vec::new(),
             narrowings: vec![Vec::new()],
             entry_facts: EntryFacts::default(),
+            generic_fns: HashMap::new(),
+            generic_classes: HashMap::new(),
             fstack: Vec::new(),
             class_ctx: None,
             prog: HashMap::new(),
@@ -357,6 +397,18 @@ impl<'s> Analyzer<'s> {
             if let StmtKind::Function(f) = &s.kind {
                 let id = self.new_func(FuncKind::Named, f.name.name.clone(), None);
                 self.out.func_nodes.insert(NodeId::of(&**f), id);
+                if !f.type_params.is_empty() {
+                    let ret = match &f.ret {
+                        Some(ReturnSpec::Type(t)) => type_var(Some(t), &f.type_params),
+                        _ => None,
+                    };
+                    let params = f
+                        .params
+                        .iter()
+                        .map(|p| type_var(p.ty.as_ref(), &f.type_params))
+                        .collect();
+                    self.generic_fns.insert(id, GenericSig { ret, params });
+                }
                 let (min, max) = arity(&f.params);
                 let info = &mut self.out.funcs[id];
                 info.min_args = min;
@@ -541,6 +593,28 @@ impl<'s> Analyzer<'s> {
 
     fn register_members(&mut self, c: &ClassDecl, id: ClassId) {
         let v4 = self.version >= 4;
+        if !c.type_params.is_empty() {
+            let mut g = GenericClass::default();
+            for m in &c.members {
+                match &m.kind {
+                    MemberKind::Field { ty, name, .. } if m.static_span.is_none() => {
+                        if let Some(v) = type_var(ty.as_ref(), &c.type_params) {
+                            g.fields.insert(name.name.clone(), v);
+                        }
+                    }
+                    MemberKind::Constructor { params, .. } => {
+                        let (min, max) = arity(params);
+                        let vars = params
+                            .iter()
+                            .map(|p| type_var(p.ty.as_ref(), &c.type_params))
+                            .collect();
+                        g.ctors.push((min, max, vars));
+                    }
+                    _ => {}
+                }
+            }
+            self.generic_classes.insert(id, g);
+        }
         let mut ctor_ranges: Vec<(usize, usize)> = Vec::new();
         for (i, m) in c.members.iter().enumerate() {
             let access = m.access.map_or(Access::Public, |a| a.0);
@@ -1405,6 +1479,52 @@ impl<'s> Analyzer<'s> {
     // Flow narrowing (oracle: `x != null`, `x instanceof C`, `mapContainsKey(m, k)` /
     // `m.containsKey(k)` refine the type of `x`, `this.f`, `x.f` or `m[k]` where they hold)
 
+    /// Whether `object` is a construction `C(args)` of a user class declaring field `name`.
+    fn constructed_field(&self, object: &Expr, name: &str) -> bool {
+        let ExprKind::Call { callee, .. } = &strip_parens(object).kind else {
+            return false;
+        };
+        match self.out.bindings.get(&NodeId::of(&**callee)) {
+            Some(Binding::Class(c)) => self.field_info(*c, name, false).is_some(),
+            _ => false,
+        }
+    }
+
+    /// v5 generics: the type of field `name` of `[new] C(args)` when it is declared with a type
+    /// variable of `C` bound by the constructor's arguments.
+    fn generic_field(&self, object: &Expr, name: &str) -> Option<Type> {
+        // `new C(args).f` parses as `new (C(args).f)`: the object is the call `C(args)`.
+        let inner = match &strip_parens(object).kind {
+            ExprKind::Unary {
+                op: UnaryOp::New,
+                operand,
+                ..
+            } => strip_parens(operand),
+            _ => strip_parens(object),
+        };
+        let ExprKind::Call { callee, args } = &inner.kind else {
+            return None;
+        };
+        let Some(Binding::Class(c)) = self.out.bindings.get(&NodeId::of(&**callee)) else {
+            return None;
+        };
+        let g = self.generic_classes.get(c)?;
+        let var = g.fields.get(name)?;
+        let n = args.len();
+        let (_, _, vars) = g.ctors.iter().find(|(a, b, _)| *a <= n && n <= *b)?;
+        let arg_ts: Vec<Type> = args
+            .iter()
+            .map(|a| {
+                self.out
+                    .types
+                    .get(&NodeId::of(a))
+                    .cloned()
+                    .unwrap_or(Type::Any)
+            })
+            .collect();
+        bind_type_var(var, vars, &arg_ts)
+    }
+
     /// The narrowing key of an expression: a variable, a field of `this` or of a variable, or
     /// a map entry `m[k]` with `m` a variable and `k` a variable or a literal.
     fn narrow_key(&self, e: &Expr) -> Option<String> {
@@ -2259,6 +2379,7 @@ impl<'s> Analyzer<'s> {
                 optional,
             } => {
                 let t = self.member(e, object, name);
+                let t = self.generic_field(object, &name.name).unwrap_or(t);
                 let t = self.narrowed(e).unwrap_or(t);
                 if *optional { t.nullable() } else { t }
             }
@@ -2501,6 +2622,12 @@ impl<'s> Analyzer<'s> {
                     }
                     (ExprKind::Call { .. }, _) => t,
                     (_, Type::ClassValue(Some(ClassRef::User(c)))) => Type::Instance(*c),
+                    // `new C(args).f` parses as `new (C(args).f)`: the member of the instance.
+                    (ExprKind::Member { object, name, .. }, _)
+                        if self.constructed_field(object, &name.name) =>
+                    {
+                        t
+                    }
                     _ => Type::Any,
                 }
             }
@@ -3231,6 +3358,13 @@ impl<'s> Analyzer<'s> {
                 } else {
                     let ps = self.param_types(f);
                     self.check_call_args(e.span, &arg_ts, &ps, false);
+                }
+                // v5 generics: a return type `T` is the type of the argument bound to `T`.
+                if let Some(g) = self.generic_fns.get(&f)
+                    && let Some(r) = &g.ret
+                    && let Some(t) = bind_type_var(r, &g.params, &arg_ts)
+                {
+                    return t;
                 }
                 info.ret
             }
