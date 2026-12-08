@@ -862,7 +862,8 @@ fn system_function_values() {
 fn v5_null_numeric_argument() {
     let mut h = TestHost::new(Version::V5);
     let r = h.call_fn("substring", &[s("hello"), Value::Null, Value::Int(2)]);
-    assert!(r.is_null());
+    // Oracle (`TestV5Types.java:230`): the default of the return type, `""`.
+    assert_eq!(h.ex(&r), "\"\"");
     assert_eq!(h.ctx.log.system_errors(), 1);
     h.ctx.strict = true;
     let e = h.try_call("abs", &[Value::Null]).unwrap_err();

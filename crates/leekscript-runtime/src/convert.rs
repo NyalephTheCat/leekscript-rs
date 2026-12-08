@@ -208,7 +208,17 @@ pub fn real_to_big(x: f64) -> BigInt {
 
 /// Conversion to a big integer (semantics §2.4.3).
 pub fn to_big(ctx: &mut Ctx, v: &Value) -> Result<BigInt, RuntimeError> {
-    let _ = &ctx;
+    let b = to_big_uncharged(v)?;
+    if !matches!(v, Value::Big(_)) {
+        // Oracle: converting a non-big operand creates a big integer, charged like any
+        // creation (`5L + 5` costs 4 more than `5L + 5L` minus a literal).
+        ctx.charge(4 + crate::render::java_bit_length(&b) as i64 / 1000)?;
+    }
+    Ok(b)
+}
+
+/// [`to_big`] without the creation charge.
+pub fn to_big_uncharged(v: &Value) -> Result<BigInt, RuntimeError> {
     Ok(match v {
         Value::Big(b) => b.value.clone(),
         Value::Int(i) => BigInt::from(*i),

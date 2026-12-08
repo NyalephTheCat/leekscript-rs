@@ -1,0 +1,3209 @@
+//! The tree-walking interpreter over [`crate::ir`].
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use leekscript_runtime::access::{self, MapCursor, SetCursor};
+use leekscript_runtime::convert::{self, longint, real, to_big, truthy};
+use leekscript_runtime::operators::{self, BitOp};
+use leekscript_runtime::render;
+use leekscript_runtime::stdlib::{self, FnDef, Receiver};
+use leekscript_runtime::value::{BuiltinClass, FieldDecl, FunctionName};
+use leekscript_runtime::{
+    Array, Bounds, ClassDef, Ctx, ErrorCode, Function, Host, Instance, Interval, LStr, Map, Object,
+    RuntimeError, Set, Value, Visibility, log_error,
+};
+
+use crate::External;
+use crate::ir::*;
+
+/// A shared mutable cell (captured variable).
+pub(crate) type Cell = Rc<RefCell<Value>>;
+
+type R<T> = Result<T, RuntimeError>;
+
+/// A frame slot: a plain value or a cell for captured variables.
+#[derive(Clone)]
+enum Slot {
+    Val(Value),
+    Cell(Cell),
+}
+
+/// An activation record.
+pub(crate) struct Frame {
+    slots: Vec<Slot>,
+    env: Rc<Vec<Cell>>,
+    this: Value,
+    class: Option<ClassIdx>,
+}
+
+impl Frame {
+    fn new(slots: usize, env: Rc<Vec<Cell>>, this: Value, class: Option<ClassIdx>) -> Frame {
+        Frame {
+            slots: vec![Slot::Val(Value::Null); slots.max(1)],
+            env,
+            this,
+            class,
+        }
+    }
+}
+
+/// Control flow out of a statement.
+enum Flow {
+    Normal,
+    Break,
+    Continue,
+    Return(Value),
+}
+
+/// Interpreter-owned payload of function values.
+pub(crate) enum FnPayload {
+    /// A user function or closure.
+    Closure {
+        func: FuncIdx,
+        env: Rc<Vec<Cell>>,
+        this: Value,
+        class: Option<ClassIdx>,
+    },
+    /// A method bound to the receiver stored in [`Function::receiver`].
+    Bound { class: ClassIdx, name: String },
+    /// `C.m`: an instance method whose first argument is the receiver.
+    Unbound { class: ClassIdx, name: String },
+    /// `C.m` on a static method.
+    Static { class: ClassIdx, name: String },
+}
+
+/// Class payload: the user class index.
+struct ClassPayload(ClassIdx);
+
+/// The interpreter.
+pub struct Vm<'p> {
+    prog: &'p Program,
+    /// The runtime context (operations, RAM, log, RNG…).
+    pub ctx: Ctx,
+    globals: Vec<Value>,
+    globals_init: Vec<bool>,
+    classes: Vec<Rc<ClassDef>>,
+    named: Vec<Option<Value>>,
+    depth: usize,
+    max_depth: usize,
+    externals: &'p [External],
+    next_fn_id: u64,
+    /// The pending method call was resolved statically (v5 built-in method).
+    static_method: bool,
+    /// Code currently running is a constructor body.
+    in_ctor: bool,
+    /// The next invoked body is a constructor.
+    pending_ctor: bool,
+    /// Suppresses v5 content checks for the current store.
+    skip_content: bool,
+    /// Function values of library functions (identity).
+    system_values: std::collections::HashMap<&'static str, Value>,
+    /// Static and unbound method values (identity).
+    method_values: std::collections::HashMap<(ClassIdx, String, u8), Value>,
+}
+
+fn fatal_cast(from: &Value, to: &str) -> RuntimeError {
+    RuntimeError::with_params(
+        ErrorCode::ImpossibleCast,
+        vec![from.type_name(), to.to_string()],
+    )
+}
+
+impl<'p> Vm<'p> {
+    /// A VM for a lowered program.
+    pub fn new(prog: &'p Program, ctx: Ctx, externals: &'p [External], max_depth: usize) -> Self {
+        Vm {
+            prog,
+            ctx,
+            globals: vec![Value::Null; prog.globals],
+            globals_init: vec![false; prog.globals],
+            classes: Vec::new(),
+            named: vec![None; prog.funcs.len()],
+            depth: 0,
+            max_depth,
+            externals,
+            next_fn_id: 1,
+            static_method: false,
+            in_ctor: false,
+            pending_ctor: false,
+            skip_content: false,
+            system_values: std::collections::HashMap::new(),
+            method_values: std::collections::HashMap::new(),
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Classes and static initialisation
+
+    /// Builds the class values and runs the static initialisation (semantics §6.7).
+    pub fn init_classes(&mut self) -> R<()> {
+        for (i, c) in self.prog.classes.iter().enumerate() {
+            let parent = c.parent.and_then(|p| self.classes.get(p).cloned());
+            let decl = |f: &FieldDef| FieldDecl {
+                name: Rc::from(f.name.as_str()),
+                visibility: f.visibility,
+                is_final: f.is_final,
+            };
+            let mut methods: Vec<Rc<str>> = Vec::new();
+            for m in &c.methods {
+                if !methods.iter().any(|x| **x == *m.name) {
+                    methods.push(Rc::from(m.name.as_str()));
+                }
+            }
+            let mut static_methods: Vec<Rc<str>> = Vec::new();
+            for m in &c.static_methods {
+                if !static_methods.iter().any(|x| **x == *m.name) {
+                    static_methods.push(Rc::from(m.name.as_str()));
+                }
+            }
+            let statics = c
+                .static_fields
+                .iter()
+                .map(|f| f.constant.clone().unwrap_or(Value::Null))
+                .collect();
+            let def = ClassDef {
+                name: Rc::from(c.name.as_str()),
+                parent,
+                builtin: None,
+                fields: c.fields.iter().map(decl).collect(),
+                static_fields: c.static_fields.iter().map(decl).collect(),
+                statics: RefCell::new(statics),
+                methods,
+                static_methods,
+                payload: Some(Rc::new(ClassPayload(i))),
+            };
+            self.classes.push(Rc::new(def));
+        }
+        // Phase 2: static initialisers in order.
+        for (i, c) in self.prog.classes.iter().enumerate() {
+            for (j, f) in c.static_fields.iter().enumerate() {
+                self.ctx.charge(1)?;
+                if f.constant.is_some() {
+                    continue;
+                }
+                let v = match &f.init {
+                    Some(e) => {
+                        let mut frame = Frame::new(0, Rc::new(Vec::new()), Value::Null, Some(i));
+                        let v = self.eval(e, &mut frame)?;
+                        self.convert(v, &f.init_conv)?
+                    }
+                    None => {
+                        if self.ctx.v(5) {
+                            self.type_default(&f.conv, false)?
+                        } else {
+                            f.default.clone()
+                        }
+                    }
+                };
+                self.classes[i].statics.borrow_mut()[j] = v;
+            }
+        }
+        Ok(())
+    }
+
+    fn class_idx(def: &ClassDef) -> Option<ClassIdx> {
+        def.payload
+            .as_ref()
+            .and_then(|p| p.downcast_ref::<ClassPayload>())
+            .map(|p| p.0)
+    }
+
+    /// The class chain from `c` up (most derived first).
+    fn chain(&self, c: ClassIdx) -> Vec<ClassIdx> {
+        let mut out = vec![c];
+        let mut cur = c;
+        while let Some(p) = self.prog.classes[cur].parent {
+            if out.contains(&p) {
+                break;
+            }
+            out.push(p);
+            cur = p;
+        }
+        out
+    }
+
+    fn find_method(
+        &self,
+        class: ClassIdx,
+        name: &str,
+        n: usize,
+        is_static: bool,
+    ) -> Option<(ClassIdx, MethodDef)> {
+        for c in self.chain(class) {
+            let list = if is_static {
+                &self.prog.classes[c].static_methods
+            } else {
+                &self.prog.classes[c].methods
+            };
+            if let Some(m) = list
+                .iter()
+                .find(|m| m.name == name && m.min <= n && n <= m.max)
+            {
+                return Some((c, m.clone()));
+            }
+        }
+        None
+    }
+
+    fn has_method(&self, class: ClassIdx, name: &str, is_static: bool) -> bool {
+        self.chain(class).iter().any(|&c| {
+            let list = if is_static {
+                &self.prog.classes[c].static_methods
+            } else {
+                &self.prog.classes[c].methods
+            };
+            list.iter().any(|m| m.name == name)
+        })
+    }
+
+    /// Bound-method dispatch: exact arity, else closest lower, else closest higher.
+    fn find_method_loose(
+        &self,
+        class: ClassIdx,
+        name: &str,
+        n: usize,
+        is_static: bool,
+    ) -> Option<(ClassIdx, MethodDef)> {
+        if let Some(m) = self.find_method(class, name, n, is_static) {
+            return Some(m);
+        }
+        for k in (0..n).rev() {
+            if let Some(m) = self.find_method(class, name, k, is_static) {
+                return Some(m);
+            }
+        }
+        for k in n + 1..n + 32 {
+            if let Some(m) = self.find_method(class, name, k, is_static) {
+                return Some(m);
+            }
+        }
+        None
+    }
+
+    fn static_field(&self, class: ClassIdx, name: &str) -> Option<(ClassIdx, usize)> {
+        for c in self.chain(class) {
+            if let Some(j) = self.prog.classes[c]
+                .static_fields
+                .iter()
+                .position(|f| f.name == name)
+            {
+                return Some((c, j));
+            }
+        }
+        None
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Conversions
+
+    /// Fresh default value of a typed slot without initialiser.
+    fn type_default(&mut self, conv: &Conv, _local: bool) -> R<Value> {
+        let ram = self.ctx.ram.clone();
+        Ok(match conv {
+            Conv::Int(false) => Value::Int(0),
+            Conv::Real(false) => Value::Real(0.0),
+            Conv::Bool(false) => Value::Bool(false),
+            Conv::Str(false) => Value::from(""),
+            Conv::Big(false) => leekscript_runtime::bigops::make(&mut self.ctx, 0.into())?,
+            Conv::Array(false, _) => Value::Array(Array::new(&ram)?),
+            Conv::Map(false, ..) => Value::Map(Map::new(&ram)?),
+            Conv::Set(false, _) => Value::Set(Set::new(&ram)?),
+            _ => Value::Null,
+        })
+    }
+
+    /// Typed-slot conversion (semantics §3.7).
+    pub(crate) fn convert(&mut self, v: Value, conv: &Conv) -> R<Value> {
+        let v5 = self.ctx.v(5);
+        Ok(match conv {
+            Conv::None => v,
+            Conv::Int(nullable) => match v {
+                Value::Int(_) => v,
+                Value::Null if *nullable => v,
+                Value::Null if v5 => return Err(fatal_cast(&v, "integer")),
+                Value::Real(r) => Value::Int(convert::trunc(r)),
+                other => Value::Int(longint(&mut self.ctx, &other)?),
+            },
+            Conv::Real(nullable) => match v {
+                Value::Real(_) => v,
+                Value::Null if *nullable => v,
+                Value::Null if v5 => return Err(fatal_cast(&v, "real")),
+                Value::Int(i) => Value::Real(i as f64),
+                other => Value::Real(real(&mut self.ctx, &other)?),
+            },
+            Conv::Bool(nullable) => match v {
+                Value::Bool(_) => v,
+                Value::Null if *nullable => v,
+                other => Value::Bool(truthy(&other)),
+            },
+            Conv::Big(nullable) => match v {
+                Value::Big(_) => v,
+                Value::Null if *nullable => v,
+                other => {
+                    let b = to_big(&mut self.ctx, &other)?;
+                    let ram = self.ctx.ram.clone();
+                    Value::big(&ram, b)?
+                }
+            },
+            Conv::Str(_) => match v {
+                Value::Str(_) | Value::Null => v,
+                other => return Err(fatal_cast(&other, "string")),
+            },
+            Conv::Array(_, _) | Conv::Map(..) | Conv::Set(..) => match &v {
+                Value::Null => v,
+                Value::Array(_) if matches!(conv, Conv::Array(..)) => {
+                    if v5 {
+                        self.check_content(&v, conv)?;
+                    }
+                    v
+                }
+                Value::Map(_) if matches!(conv, Conv::Map(..)) => {
+                    if v5 {
+                        self.check_content(&v, conv)?;
+                    }
+                    v
+                }
+                Value::Set(_) if matches!(conv, Conv::Set(..)) => {
+                    if v5 {
+                        self.check_content(&v, conv)?;
+                    }
+                    v
+                }
+                other => {
+                    let name = conv_name(conv, &self.prog.classes).unwrap_or_default();
+                    return Err(fatal_cast(other, &name));
+                }
+            },
+            Conv::Interval(_) => match v {
+                Value::Interval(_) | Value::Null => v,
+                other => return Err(fatal_cast(&other, "Interval")),
+            },
+            Conv::Object(_) => match v {
+                Value::Object(_) | Value::Instance(_) | Value::Null => v,
+                other => return Err(fatal_cast(&other, "Object")),
+            },
+            Conv::Function(_) => match v {
+                Value::Function(_) | Value::Class(_) | Value::Null => v,
+                other => return Err(fatal_cast(&other, "Function")),
+            },
+            Conv::ClassValue(_) => match v {
+                Value::Class(_) | Value::Null => v,
+                other => return Err(fatal_cast(&other, "Class")),
+            },
+            Conv::Instance(_, c) => match &v {
+                Value::Null => v,
+                Value::Instance(i) => {
+                    let target = &self.classes[*c];
+                    if i.class.is_subclass_of(target) {
+                        v
+                    } else {
+                        return Err(fatal_cast(&v, &self.prog.classes[*c].name));
+                    }
+                }
+                other => return Err(fatal_cast(other, &self.prog.classes[*c].name)),
+            },
+            Conv::Null => v,
+        })
+    }
+
+    /// Conversion of a value stored into a typed container element: v5 also refuses `null`
+    /// for a non-nullable element type.
+    pub(crate) fn convert_elem(&mut self, v: Value, conv: &Conv) -> R<Value> {
+        if self.ctx.v(5)
+            && v.is_null()
+            && !conv_nullable(conv)
+            && let Some(name) = conv_name(conv, &self.prog.classes)
+        {
+            return Err(fatal_cast(&v, &name));
+        }
+        self.convert(v, conv)
+    }
+
+    /// Cast of an element read from a typed container: numbers are converted between
+    /// `integer` and `real`, other kinds must match.
+    fn read_cast(&mut self, v: Value, check: &Conv) -> R<Value> {
+        match (check, &v) {
+            (Conv::Real(_), Value::Int(_)) | (Conv::Int(_), Value::Real(_)) => {
+                self.convert(v, check)
+            }
+            _ => {
+                check_kind(&v, check)?;
+                Ok(v)
+            }
+        }
+    }
+
+    /// v5 typed content check (operations §3.12): `C(size)` per checked container, each
+    /// element must already have the element type.
+    fn check_content(&mut self, v: &Value, conv: &Conv) -> R<()> {
+        if self.skip_content {
+            return Ok(());
+        }
+        match (v, conv) {
+            (Value::Array(a), Conv::Array(_, e)) if !e.is_none() => {
+                let items = a.to_vec();
+                self.ctx.charge(items.len() as i64)?;
+                for x in &items {
+                    self.check_element(x, e)?;
+                }
+            }
+            (Value::Set(st), Conv::Set(_, e)) if !e.is_none() => {
+                let items = st.values();
+                self.ctx.charge(items.len() as i64)?;
+                for x in &items {
+                    self.check_element(x, e)?;
+                }
+            }
+            (Value::Map(m), Conv::Map(_, k, e)) if !e.is_none() || !k.is_none() => {
+                let entries = m.entries();
+                self.ctx.charge(entries.len() as i64)?;
+                for (kx, x) in &entries {
+                    self.check_element(kx, k)?;
+                    self.check_element(x, e)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn check_element(&mut self, x: &Value, conv: &Conv) -> R<()> {
+        let ok = match (conv, x) {
+            (Conv::None, _) => true,
+            (c, Value::Null) => conv_nullable(c),
+            (Conv::Int(_), Value::Int(_))
+            | (Conv::Real(_), Value::Real(_) | Value::Int(_))
+            | (Conv::Bool(_), Value::Bool(_))
+            | (Conv::Big(_), Value::Big(_))
+            | (Conv::Str(_), Value::Str(_))
+            | (Conv::Interval(_), Value::Interval(_))
+            | (Conv::Object(_), Value::Object(_) | Value::Instance(_))
+            | (Conv::Function(_), Value::Function(_) | Value::Class(_))
+            | (Conv::ClassValue(_), Value::Class(_)) => true,
+            (Conv::Array(..), Value::Array(_))
+            | (Conv::Map(..), Value::Map(_))
+            | (Conv::Set(..), Value::Set(_)) => {
+                self.check_content(x, conv)?;
+                true
+            }
+            (Conv::Instance(_, c), Value::Instance(i)) => i.class.is_subclass_of(&self.classes[*c]),
+            _ => false,
+        };
+        if ok {
+            Ok(())
+        } else {
+            let name = conv_name(conv, &self.prog.classes).unwrap_or_default();
+            Err(fatal_cast(x, &name))
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Function values
+
+    fn new_function(
+        &mut self,
+        name: FunctionName,
+        receiver: Option<Value>,
+        payload: FnPayload,
+    ) -> Value {
+        self.next_fn_id += 1;
+        Value::Function(Rc::new(Function {
+            id: self.next_fn_id,
+            name,
+            receiver,
+            payload: Some(Rc::new(payload)),
+        }))
+    }
+
+    fn named_value(&mut self, f: FuncIdx) -> Value {
+        if let Some(v) = &self.named[f] {
+            return v.clone();
+        }
+        let name = FunctionName::Named(Rc::from(self.prog.funcs[f].name.as_str()));
+        let v = self.new_function(
+            name,
+            None,
+            FnPayload::Closure {
+                func: f,
+                env: Rc::new(Vec::new()),
+                this: Value::Null,
+                class: None,
+            },
+        );
+        self.named[f] = Some(v.clone());
+        v
+    }
+
+    fn method_value(
+        &mut self,
+        class: ClassIdx,
+        name: &str,
+        receiver: Option<Value>,
+        kind: u8,
+    ) -> Value {
+        let fname = FunctionName::Method {
+            class: Rc::from(self.prog.classes[class].name.as_str()),
+            method: Rc::from(name),
+        };
+        let payload = match kind {
+            0 => FnPayload::Bound {
+                class,
+                name: name.to_string(),
+            },
+            1 => FnPayload::Unbound {
+                class,
+                name: name.to_string(),
+            },
+            _ => FnPayload::Static {
+                class,
+                name: name.to_string(),
+            },
+        };
+        if kind == 0 {
+            return self.new_function(fname, receiver, payload);
+        }
+        let key = (class, name.to_string(), kind);
+        if let Some(v) = self.method_values.get(&key) {
+            return v.clone();
+        }
+        let v = self.new_function(fname, receiver, payload);
+        self.method_values.insert(key, v.clone());
+        v
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Running
+
+    /// Runs the main block; returns its result.
+    pub fn run_main(&mut self) -> R<Value> {
+        let main = &self.prog.funcs[0];
+        let mut frame = Frame::new(main.slots, Rc::new(Vec::new()), Value::Null, None);
+        let prog = self.prog;
+        match self.exec_block(&prog.funcs[0].body, &mut frame)? {
+            Flow::Return(v) => Ok(v),
+            _ => Ok(Value::Null),
+        }
+    }
+
+    fn exec_block(&mut self, stmts: &[Stmt], f: &mut Frame) -> R<Flow> {
+        for s in stmts {
+            match self.exec(s, f)? {
+                Flow::Normal => {}
+                other => return Ok(other),
+            }
+        }
+        Ok(Flow::Normal)
+    }
+
+    fn charge(&mut self, n: i64) -> R<()> {
+        self.ctx.charge(n)
+    }
+
+    fn exec(&mut self, s: &Stmt, f: &mut Frame) -> R<Flow> {
+        match s {
+            Stmt::Expr(e, cost) => {
+                self.eval(e, f)?;
+                if *cost > 0 {
+                    self.charge(*cost)?;
+                }
+                Ok(Flow::Normal)
+            }
+            Stmt::Result(e, cost) => {
+                let v = self.eval(e, f)?;
+                if *cost > 0 {
+                    self.charge(*cost)?;
+                }
+                Ok(Flow::Return(v))
+            }
+            Stmt::Decl {
+                slot,
+                boxed,
+                init,
+                conv,
+                default: _,
+                cost,
+                box_charge,
+            } => {
+                if *boxed {
+                    let cell: Cell = Rc::new(RefCell::new(Value::Null));
+                    f.slots[*slot] = Slot::Cell(cell.clone());
+                    let v = match init {
+                        Some(e) => {
+                            let v = self.eval(e, f)?;
+                            self.convert(v, conv)?
+                        }
+                        None => self.type_default(conv, true)?,
+                    };
+                    *cell.borrow_mut() = v;
+                    if *box_charge {
+                        self.charge(1)?;
+                    }
+                    if *cost > 0 {
+                        self.charge(*cost)?;
+                    }
+                } else {
+                    let v = match init {
+                        Some(e) => {
+                            let v = self.eval(e, f)?;
+                            self.convert(v, conv)?
+                        }
+                        None => self.type_default(conv, true)?,
+                    };
+                    f.slots[*slot] = Slot::Val(v);
+                    self.charge(*cost)?;
+                }
+                Ok(Flow::Normal)
+            }
+            Stmt::Global {
+                index,
+                init,
+                conv,
+                cost,
+            } => {
+                if !self.globals_init[*index] {
+                    self.globals_init[*index] = true;
+                    let v = match init {
+                        Some(e) => {
+                            let v = self.eval(e, f)?;
+                            self.convert(v, conv)?
+                        }
+                        None => self.type_default(conv, true)?,
+                    };
+                    self.globals[*index] = v;
+                    if *cost > 0 {
+                        self.charge(*cost)?;
+                    }
+                    self.charge(1)?;
+                }
+                Ok(Flow::Normal)
+            }
+            Stmt::Return(e, cost) => {
+                if *cost > 0 {
+                    self.charge(*cost)?;
+                }
+                let v = match e {
+                    Some(e) => self.eval(e, f)?,
+                    None => Value::Null,
+                };
+                Ok(Flow::Return(v))
+            }
+            Stmt::ReturnOpt(e, cost) => {
+                if *cost > 0 {
+                    self.charge(*cost)?;
+                }
+                let v = match e {
+                    Some(e) => self.eval(e, f)?,
+                    None => return Ok(Flow::Return(Value::Null)),
+                };
+                if truthy(&v) {
+                    Ok(Flow::Return(v))
+                } else {
+                    Ok(Flow::Normal)
+                }
+            }
+            Stmt::If(c, a, b) => {
+                let cv = self.eval(c, f)?;
+                if truthy(&cv) {
+                    self.exec_block(a, f)
+                } else {
+                    self.exec_block(b, f)
+                }
+            }
+            Stmt::While(c, body) => {
+                loop {
+                    let cv = self.eval(c, f)?;
+                    if !truthy(&cv) {
+                        break;
+                    }
+                    self.charge(1)?;
+                    match self.exec_block(body, f)? {
+                        Flow::Break => break,
+                        Flow::Return(v) => return Ok(Flow::Return(v)),
+                        _ => {}
+                    }
+                }
+                Ok(Flow::Normal)
+            }
+            Stmt::DoWhile(body, c) => {
+                loop {
+                    self.charge(1)?;
+                    match self.exec_block(body, f)? {
+                        Flow::Break => break,
+                        Flow::Return(v) => return Ok(Flow::Return(v)),
+                        _ => {}
+                    }
+                    let cv = self.eval(c, f)?;
+                    if !truthy(&cv) {
+                        break;
+                    }
+                }
+                Ok(Flow::Normal)
+            }
+            Stmt::For {
+                init,
+                cond,
+                incr,
+                body,
+            } => {
+                if let Flow::Return(v) = self.exec_block(init, f)? {
+                    return Ok(Flow::Return(v));
+                }
+                loop {
+                    let cv = self.eval(cond, f)?;
+                    if !truthy(&cv) {
+                        break;
+                    }
+                    self.charge(1)?;
+                    match self.exec_block(body, f)? {
+                        Flow::Break => break,
+                        Flow::Return(v) => return Ok(Flow::Return(v)),
+                        _ => {}
+                    }
+                    self.eval(incr, f)?;
+                }
+                Ok(Flow::Normal)
+            }
+            Stmt::ForIn {
+                key,
+                value,
+                iterable,
+                decl_cost,
+                fresh_boxes,
+                body,
+            } => self.foreach(
+                key.as_ref(),
+                value,
+                iterable,
+                *decl_cost,
+                fresh_boxes,
+                body,
+                f,
+            ),
+            Stmt::Switch {
+                subject,
+                subject_cost,
+                clauses,
+                shape,
+            } => self.switch(subject, *subject_cost, clauses, shape, f),
+            Stmt::Break => {
+                self.charge(1)?;
+                Ok(Flow::Break)
+            }
+            Stmt::Continue => {
+                self.charge(1)?;
+                Ok(Flow::Continue)
+            }
+            Stmt::Block(b) => self.exec_block(b, f),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn foreach(
+        &mut self,
+        key: Option<&Place>,
+        value: &Place,
+        iterable: &Expr,
+        decl_cost: i64,
+        fresh: &[usize],
+        body: &[Stmt],
+        f: &mut Frame,
+    ) -> R<Flow> {
+        let c = self.eval(iterable, f)?;
+        let iterable_ok = matches!(
+            c,
+            Value::Array(_) | Value::Map(_) | Value::Set(_) | Value::Interval(_)
+        );
+        if !iterable_ok {
+            log_error(self, ErrorCode::NotIterable, std::slice::from_ref(&c))?;
+            return Ok(Flow::Normal);
+        }
+        for &slot in fresh {
+            f.slots[slot] = Slot::Cell(Rc::new(RefCell::new(Value::Null)));
+        }
+        self.charge(decl_cost)?;
+        foreach_steps(self, key, value, c, body, f)
+    }
+
+    fn switch(
+        &mut self,
+        subject: &Expr,
+        subject_cost: i64,
+        clauses: &[SwitchClause],
+        shape: &SwitchShape,
+        f: &mut Frame,
+    ) -> R<Flow> {
+        let s = self.eval(subject, f)?;
+        if subject_cost > 0 {
+            self.charge(subject_cost)?;
+        }
+        let default = clauses.iter().position(|c| c.is_default);
+        let mut selected: Option<Option<usize>> = None;
+        match shape {
+            SwitchShape::Int { table, guarded } => {
+                let matches_kind = matches!(s, Value::Int(_));
+                if matches_kind || !guarded {
+                    self.charge(1)?;
+                    let i = match s {
+                        Value::Int(i) => Some(i),
+                        _ => None,
+                    };
+                    selected = Some(
+                        table
+                            .iter()
+                            .find(|(v, _)| Some(*v) == i)
+                            .map(|x| x.1)
+                            .or(default),
+                    );
+                }
+            }
+            SwitchShape::Str { table, guarded } => {
+                let matches_kind = matches!(s, Value::Str(_));
+                if matches_kind || !guarded {
+                    self.charge(1)?;
+                    let st = match &s {
+                        Value::Str(x) => Some(x.to_string_lossy()),
+                        _ => None,
+                    };
+                    selected = Some(
+                        table
+                            .iter()
+                            .find(|(v, _)| Some(v) == st.as_ref())
+                            .map(|x| x.1)
+                            .or(default),
+                    );
+                }
+            }
+            SwitchShape::Chain => {}
+        }
+        let start = match selected {
+            Some(x) => x,
+            None => {
+                let mut found = None;
+                for (ci, c) in clauses.iter().enumerate() {
+                    // A clause holding `default` is only reached as the default.
+                    if c.labels.is_empty() || c.is_default {
+                        continue;
+                    }
+                    let mut m = false;
+                    for l in &c.labels {
+                        let lv = self.eval(l, f)?;
+                        if operators::loose_eq(&mut self.ctx, &s, &lv)? {
+                            m = true;
+                            break;
+                        }
+                    }
+                    self.charge(c.test_cost)?;
+                    if m {
+                        found = Some(ci);
+                        break;
+                    }
+                }
+                found.or(default)
+            }
+        };
+        let Some(start) = start else {
+            return Ok(Flow::Normal);
+        };
+        for c in &clauses[start..] {
+            self.charge(1)?;
+            match self.exec_block(&c.body, f)? {
+                Flow::Normal => {}
+                Flow::Break => return Ok(Flow::Normal),
+                other => return Ok(other),
+            }
+        }
+        Ok(Flow::Normal)
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Places
+
+    fn read_place(&mut self, p: &Place, f: &mut Frame, obj: Option<(&Value, &Value)>) -> R<Value> {
+        match p {
+            Place::Local(s, _) => Ok(match &f.slots[*s] {
+                Slot::Val(v) => v.clone(),
+                Slot::Cell(c) => c.borrow().clone(),
+            }),
+            Place::Boxed(s, _) => Ok(match &f.slots[*s] {
+                Slot::Val(v) => v.clone(),
+                Slot::Cell(c) => c.borrow().clone(),
+            }),
+            Place::Capture(i, _) => Ok(f
+                .env
+                .get(*i)
+                .map(|c| c.borrow().clone())
+                .unwrap_or_default()),
+            Place::Global(g, _) => Ok(self.globals[*g].clone()),
+            Place::ThisField(n) => {
+                let this = f.this.clone();
+                self.get_field_direct(&this, n)
+            }
+            Place::Static(c, n) => self.get_static(*c, n, f.class),
+            Place::Index(..) | Place::Member(..) => {
+                let (o, k) = obj.expect("evaluated receiver");
+                match p {
+                    Place::Index(..) => self.index_get(o, k, f.class),
+                    _ => {
+                        let name = match k {
+                            Value::Str(s) => s.to_string_lossy(),
+                            _ => String::new(),
+                        };
+                        self.get_member(o, &name, f.class)
+                    }
+                }
+            }
+            Place::Invalid => Ok(Value::Null),
+        }
+    }
+
+    fn write_simple(&mut self, p: &Place, f: &mut Frame, v: Value) -> R<Value> {
+        match p {
+            Place::Local(s, conv) => {
+                let v = self.convert(v, conv)?;
+                match &f.slots[*s] {
+                    Slot::Cell(c) => *c.borrow_mut() = v.clone(),
+                    Slot::Val(_) => f.slots[*s] = Slot::Val(v.clone()),
+                }
+                Ok(v)
+            }
+            Place::Boxed(s, conv) => {
+                let v = self.convert(v, conv)?;
+                match &f.slots[*s] {
+                    Slot::Cell(c) => *c.borrow_mut() = v.clone(),
+                    Slot::Val(_) => f.slots[*s] = Slot::Cell(Rc::new(RefCell::new(v.clone()))),
+                }
+                Ok(v)
+            }
+            Place::Capture(i, conv) => {
+                let v = self.convert(v, conv)?;
+                if let Some(c) = f.env.get(*i) {
+                    *c.borrow_mut() = v.clone();
+                }
+                Ok(v)
+            }
+            Place::Global(g, conv) => {
+                let v = self.convert(v, conv)?;
+                self.globals[*g] = v.clone();
+                Ok(v)
+            }
+            Place::ThisField(n) => {
+                let this = f.this.clone();
+                self.set_field_direct(&this, n, v)
+            }
+            Place::Static(c, n) => self.set_static(*c, n, v),
+            _ => Ok(Value::Null),
+        }
+    }
+
+    fn write_obj(
+        &mut self,
+        p: &Place,
+        o: &Value,
+        k: &Value,
+        v: Value,
+        class: Option<ClassIdx>,
+    ) -> R<Value> {
+        match p {
+            Place::Index(_, _, kc, vc) => {
+                let k = self.convert_elem(k.clone(), kc)?;
+                let v = self.convert_elem(v, vc)?;
+                self.index_set(o, &k, v, class)
+            }
+            _ => {
+                let name = match k {
+                    Value::Str(s) => s.to_string_lossy(),
+                    _ => String::new(),
+                };
+                self.set_member(o, &name, v, class)
+            }
+        }
+    }
+
+    /// Evaluates the receiver and key of an element/member place.
+    fn place_parts(&mut self, p: &Place, f: &mut Frame) -> R<Option<(Value, Value)>> {
+        match p {
+            Place::Index(o, k, ..) => {
+                let o = self.eval(o, f)?;
+                let k = self.eval(k, f)?;
+                Ok(Some((o, k)))
+            }
+            Place::Member(o, n) => {
+                let o = self.eval(o, f)?;
+                Ok(Some((o, Value::from(n.as_str()))))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn assign(&mut self, p: &Place, value: &Expr, f: &mut Frame) -> R<Value> {
+        match self.place_parts(p, f)? {
+            Some((o, k)) => {
+                let v = self.eval(value, f)?;
+                self.write_obj(p, &o, &k, v, f.class)
+            }
+            None => {
+                let v = self.eval(value, f)?;
+                self.write_simple(p, f, v)
+            }
+        }
+    }
+
+    fn compute(&mut self, op: AssignOp, a: &Value, b: &Value, in_place: bool) -> R<Value> {
+        let ctx = &mut self.ctx;
+        Ok(match op {
+            AssignOp::Add => {
+                if in_place {
+                    operators::add_assign(self, a, b)?
+                } else {
+                    operators::add(self, a, b)?
+                }
+            }
+            AssignOp::Sub => operators::sub(ctx, a, b)?,
+            AssignOp::Mul => operators::mul(ctx, a, b)?,
+            AssignOp::Div => operators::div(ctx, a, b)?,
+            AssignOp::IntDiv => operators::intdiv(ctx, a, b)?,
+            AssignOp::Mod => operators::rem(ctx, a, b)?,
+            AssignOp::Pow => operators::pow(ctx, a, b)?,
+            AssignOp::Shl => operators::bit_op(ctx, BitOp::Shl, a, b)?,
+            AssignOp::Shr => operators::bit_op(ctx, BitOp::Shr, a, b)?,
+            AssignOp::UShr => operators::bit_op(ctx, BitOp::UShr, a, b)?,
+            AssignOp::BitAnd => operators::bit_op(ctx, BitOp::And, a, b)?,
+            AssignOp::BitOr => operators::bit_op(ctx, BitOp::Or, a, b)?,
+            AssignOp::BitXor => operators::bit_op(ctx, BitOp::Xor, a, b)?,
+        })
+    }
+
+    fn compound(&mut self, op: AssignOp, p: &Place, value: &Expr, f: &mut Frame) -> R<Value> {
+        let v5 = self.ctx.v(5);
+        match p {
+            Place::Index(_, _, _, vc) => {
+                let (o, k) = self.place_parts(p, f)?.unwrap_or_default();
+                let v = self.eval(value, f)?;
+                let bit = matches!(
+                    op,
+                    AssignOp::Shl
+                        | AssignOp::Shr
+                        | AssignOp::UShr
+                        | AssignOp::BitAnd
+                        | AssignOp::BitOr
+                        | AssignOp::BitXor
+                );
+                match &o {
+                    Value::Array(a) => {
+                        let Some(i) = access::array_write_index(self, a, &k)? else {
+                            return Ok(if bit { Value::Int(0) } else { Value::Null });
+                        };
+                        let old = a.get(i).unwrap_or_default();
+                        let r = self.compute(op, &old, &v, v5)?;
+                        let stored = self.convert_elem(r.clone(), vc)?;
+                        a.set(i, stored.clone());
+                        // Oracle: bitwise operators on boolean elements yield the stored
+                        // boolean (`a[0] |= true`).
+                        Ok(if bit && matches!(vc, Conv::Bool(_)) {
+                            stored
+                        } else {
+                            r
+                        })
+                    }
+                    Value::Map(m) => {
+                        // Oracle: read `U(2)` then write `U(3)`.
+                        self.ctx.charge_unchecked(5);
+                        if v5 && self.ctx.strict && !m.contains_key(&k) {
+                            return Err(RuntimeError::new(ErrorCode::MapKeyNotFound));
+                        }
+                        let old = m.get(&k).unwrap_or_default();
+                        let r = self.compute(op, &old, &v, v5)?;
+                        let stored = self.convert_elem(r.clone(), vc)?;
+                        m.insert(k, stored)?;
+                        Ok(r)
+                    }
+                    Value::Object(_) | Value::Instance(_) | Value::Class(_) => {
+                        let name = render::to_lstr(self, &k)?.to_string_lossy();
+                        self.compound_member(op, &o, &name, v, f.class)
+                    }
+                    _ => {
+                        let old = self.index_get(&o, &k, f.class)?;
+                        let r = self.compute(op, &old, &v, v5)?;
+                        self.index_set(&o, &k, r, f.class)
+                    }
+                }
+            }
+            Place::Member(..) => {
+                let (o, k) = self.place_parts(p, f)?.unwrap_or_default();
+                let name = match &k {
+                    Value::Str(s) => s.to_string_lossy(),
+                    _ => String::new(),
+                };
+                let v = self.eval(value, f)?;
+                self.compound_member(op, &o, &name, v, f.class)
+            }
+            Place::Static(c, n) => {
+                let old = self.get_static(*c, n, f.class)?;
+                let v = self.eval(value, f)?;
+                let r = self.compute(op, &old, &v, v5)?;
+                self.set_static(*c, n, r)
+            }
+            _ => self.compound_simple(op, p, value, f),
+        }
+    }
+
+    /// `o.name op= v` (also `o[name] op= v` on objects, instances and class values).
+    fn compound_member(
+        &mut self,
+        op: AssignOp,
+        o: &Value,
+        name: &str,
+        v: Value,
+        from: Option<ClassIdx>,
+    ) -> R<Value> {
+        let v5 = self.ctx.v(5);
+        {
+            {
+                if let Value::Object(obj) = o {
+                    let lname = LStr::from(name);
+                    match obj.field(&lname) {
+                        None => return Err(RuntimeError::new(ErrorCode::UnknownField)),
+                        Some(fl) if fl.is_final => {
+                            log_error(
+                                self,
+                                ErrorCode::CannotAssignFinalField,
+                                &[Value::from("Object"), Value::from(name)],
+                            )?;
+                            return Ok(Value::Null);
+                        }
+                        Some(fl) => {
+                            let r = self.compute(op, &fl.value, &v, v5)?;
+                            obj.set(lname, r.clone())?;
+                            return Ok(r);
+                        }
+                    }
+                }
+                if let Value::Class(c) = o
+                    && let Some(ci) = Self::class_idx(c)
+                {
+                    if let Some((dc, j)) = self.static_field(ci, name) {
+                        if self.prog.classes[dc].static_fields[j].is_final {
+                            return Err(RuntimeError::new(ErrorCode::CannotAssignFinalField));
+                        }
+                    } else {
+                        return Err(RuntimeError::new(ErrorCode::UnknownField));
+                    }
+                }
+                let old = self.get_member(o, name, from)?;
+                let r = self.compute(op, &old, &v, v5)?;
+                self.set_member(o, name, r, from)
+            }
+        }
+    }
+
+    /// Compound assignment on a variable, global, `this` field or static field.
+    fn compound_simple(
+        &mut self,
+        op: AssignOp,
+        p: &Place,
+        value: &Expr,
+        f: &mut Frame,
+    ) -> R<Value> {
+        let v5 = self.ctx.v(5);
+        {
+            {
+                let mut old = self.read_place(p, f, None)?;
+                // A null in a `big_integer?` slot is converted first for the operators that
+                // follow the static type (`\ & | ^ << >> >>>`, semantics §2.4.2).
+                let static_big_op = matches!(
+                    op,
+                    AssignOp::IntDiv
+                        | AssignOp::BitAnd
+                        | AssignOp::BitOr
+                        | AssignOp::BitXor
+                        | AssignOp::Shl
+                        | AssignOp::Shr
+                        | AssignOp::UShr
+                );
+                if static_big_op
+                    && old.is_null()
+                    && let Place::Local(_, Conv::Big(_))
+                    | Place::Boxed(_, Conv::Big(_))
+                    | Place::Capture(_, Conv::Big(_))
+                    | Place::Global(_, Conv::Big(_)) = p
+                {
+                    let b = to_big(&mut self.ctx, &old)?;
+                    let ram = self.ctx.ram.clone();
+                    old = Value::big(&ram, b)?;
+                }
+                let mut v = self.eval(value, f)?;
+                // v5: adding an element to a typed field checks the element.
+                if v5
+                    && op == AssignOp::Add
+                    && let Place::ThisField(n) = p
+                    && let Value::Instance(i) = &f.this
+                {
+                    match (self.field_conv(i, n), &v) {
+                        (Conv::Array(_, e), x) | (Conv::Set(_, e), x)
+                            if !matches!(x, Value::Array(_) | Value::Set(_)) =>
+                        {
+                            v = self.convert_elem(v, &e)?;
+                        }
+                        _ => {}
+                    }
+                }
+                // v5: adding an element to a typed container checks the element.
+                if v5
+                    && op == AssignOp::Add
+                    && let Place::Local(_, conv)
+                    | Place::Boxed(_, conv)
+                    | Place::Capture(_, conv)
+                    | Place::Global(_, conv) = p
+                {
+                    match (conv, &v) {
+                        (Conv::Array(_, e), x) if !matches!(x, Value::Array(_)) => {
+                            v = self.convert(v, e)?;
+                        }
+                        (Conv::Set(_, e), x) if !matches!(x, Value::Set(_)) => {
+                            v = self.convert(v, e)?;
+                        }
+                        _ => {}
+                    }
+                }
+                let in_place = v5 || matches!(p, Place::Local(..));
+                let r = self.compute(op, &old, &v, in_place)?;
+                let r = if op == AssignOp::Div {
+                    match r {
+                        Value::Int(i) => Value::Real(i as f64),
+                        r => r,
+                    }
+                } else {
+                    r
+                };
+                // The result of an operation on a typed slot needs no content check.
+                self.skip_content = true;
+                let stored = self.write_simple(p, f, r.clone());
+                self.skip_content = false;
+                let stored = stored?;
+                // Plain locals and globals yield the stored value; cells and fields the
+                // computed one (before the slot conversion).
+                if matches!(p, Place::Local(..) | Place::Global(..)) {
+                    Ok(stored)
+                } else {
+                    Ok(r)
+                }
+            }
+        }
+    }
+
+    fn coalesce_assign(&mut self, p: &Place, value: &Expr, f: &mut Frame) -> R<Value> {
+        let parts = self.place_parts(p, f)?;
+        // Oracle: `a[i] ??= v` on an array is one element access (`U(2)`).
+        if let (Place::Index(_, _, _, vc), Some((Value::Array(a), k))) = (p, &parts) {
+            let Some(i) = access::array_write_index(self, a, k)? else {
+                return Ok(Value::Null);
+            };
+            let cur = a.get(i).unwrap_or_default();
+            if !cur.is_null() {
+                return Ok(cur);
+            }
+            // Oracle: `??=` stores the value without the element conversion
+            // (`m[1] ??= null` keeps null in a `Map<integer, integer>`).
+            let _ = vc;
+            let v = self.eval(value, f)?;
+            a.set(i, v.clone());
+            return Ok(v);
+        }
+        let cur = match &parts {
+            Some((o, k)) => self.read_place(p, f, Some((o, k)))?,
+            None => self.read_place(p, f, None)?,
+        };
+        if !cur.is_null() {
+            return Ok(cur);
+        }
+        let v = self.eval(value, f)?;
+        match parts {
+            Some((o, k)) if matches!(p, Place::Index(..)) => self.index_set(&o, &k, v, f.class),
+            Some((o, k)) => self.write_obj(p, &o, &k, v, f.class),
+            None => self.write_simple(p, f, v),
+        }
+    }
+
+    fn box_step(&mut self, v: &Value, inc: bool, prefix: bool) -> R<(Option<Value>, Value)> {
+        // Box rules (semantics §4.15.3): returns (new value, expression value).
+        let d = if inc { 1 } else { -1 };
+        Ok(match v {
+            Value::Int(i) => {
+                let n = Value::Int(i.wrapping_add(d));
+                (Some(n.clone()), if prefix { n } else { v.clone() })
+            }
+            Value::Real(r) => {
+                let n = Value::Real(r + d as f64);
+                (Some(n.clone()), if prefix { n } else { v.clone() })
+            }
+            Value::Big(_) => {
+                let n = if inc {
+                    operators::add(self, v, &Value::Int(1))?
+                } else {
+                    operators::sub(&mut self.ctx, v, &Value::Int(1))?
+                };
+                (Some(n.clone()), if prefix { n } else { v.clone() })
+            }
+            Value::Null => {
+                let n = Value::Int(d);
+                (Some(n.clone()), if prefix { n } else { Value::Int(0) })
+            }
+            other => {
+                let text = render::export(self, other)?.to_string_lossy();
+                let op = if inc { "++" } else { "--" };
+                let s = if prefix {
+                    format!("{op}{text}")
+                } else {
+                    format!("{text}{op}")
+                };
+                log_error(self, ErrorCode::InvalidOperator, &[Value::from(s.as_str())])?;
+                (None, Value::Null)
+            }
+        })
+    }
+
+    fn incdec(&mut self, p: &Place, inc: bool, prefix: bool, f: &mut Frame) -> R<Value> {
+        let one = Value::Int(1);
+        let step = |vm: &mut Self, v: &Value| -> R<Value> {
+            if inc {
+                operators::add(vm, v, &one)
+            } else {
+                operators::sub(&mut vm.ctx, v, &one)
+            }
+        };
+        let back = |vm: &mut Self, v: &Value| -> R<Value> {
+            if inc {
+                operators::sub(&mut vm.ctx, v, &one)
+            } else {
+                operators::add(vm, v, &one)
+            }
+        };
+        match p {
+            Place::Local(_, conv) | Place::Global(_, conv) => {
+                let old = self.read_place(p, f, None)?;
+                if matches!(conv, Conv::Int(_) | Conv::Real(_)) {
+                    let new = step(self, &old)?;
+                    let new = self.write_simple(p, f, new)?;
+                    return Ok(if prefix { new } else { old });
+                }
+                let new = step(self, &old)?;
+                let new = self.write_simple(p, f, new)?;
+                if prefix { Ok(new) } else { back(self, &new) }
+            }
+            Place::ThisField(n) => {
+                let old = self.read_place(p, f, None)?;
+                let numeric = match &f.this {
+                    Value::Instance(i) => {
+                        matches!(self.field_conv(i, n), Conv::Int(_) | Conv::Real(_))
+                    }
+                    _ => false,
+                };
+                let new = step(self, &old)?;
+                let new = self.write_simple(p, f, new)?;
+                if prefix || numeric {
+                    Ok(if prefix { new } else { old })
+                } else {
+                    back(self, &new)
+                }
+            }
+            Place::Boxed(_, conv) | Place::Capture(_, conv) => {
+                let old = self.read_place(p, f, None)?;
+                if matches!(conv, Conv::Int(_) | Conv::Real(_)) {
+                    let new = step(self, &old)?;
+                    let new = self.write_simple(p, f, new)?;
+                    return Ok(if prefix { new } else { old });
+                }
+                let (new, val) = self.box_step(&old, inc, prefix)?;
+                if let Some(n) = new {
+                    self.write_simple(p, f, n)?;
+                }
+                Ok(val)
+            }
+            Place::Static(c, n) => {
+                let old = self.get_static(*c, n, f.class)?;
+                let (new, val) = self.box_step(&old, inc, prefix)?;
+                if let Some(nv) = new {
+                    self.set_static(*c, n, nv)?;
+                }
+                Ok(val)
+            }
+            Place::Index(_, _, _, vc) => {
+                let (o, k) = self.place_parts(p, f)?.unwrap_or_default();
+                match &o {
+                    Value::Array(a) => {
+                        let Some(i) = access::array_write_index(self, a, &k)? else {
+                            return Ok(Value::Null);
+                        };
+                        let old = a.get(i).unwrap_or_default();
+                        let new = step(self, &old)?;
+                        let new = self.convert_elem(new, vc)?;
+                        a.set(i, new.clone());
+                        Ok(if prefix { new } else { old })
+                    }
+                    Value::Map(m) => {
+                        self.ctx.charge_unchecked(5);
+                        if self.ctx.v(5) && self.ctx.strict && !m.contains_key(&k) {
+                            return Err(RuntimeError::new(ErrorCode::MapKeyNotFound));
+                        }
+                        let old = m.get(&k).unwrap_or_default();
+                        let new = step(self, &old)?;
+                        let new = self.convert_elem(new, vc)?;
+                        m.insert(k, new.clone())?;
+                        Ok(if prefix { new } else { old })
+                    }
+                    Value::Object(_) | Value::Instance(_) | Value::Class(_) => {
+                        let name = render::to_lstr(self, &k)?.to_string_lossy();
+                        self.incdec_member(&o, &name, inc, prefix, f.class)
+                    }
+                    _ => {
+                        log_error(self, ErrorCode::ValueIsNotAnArray, std::slice::from_ref(&o))?;
+                        Ok(Value::Null)
+                    }
+                }
+            }
+            Place::Member(..) => {
+                let (o, k) = self.place_parts(p, f)?.unwrap_or_default();
+                let name = match &k {
+                    Value::Str(s) => s.to_string_lossy(),
+                    _ => String::new(),
+                };
+                self.incdec_member(&o, &name, inc, prefix, f.class)
+            }
+            Place::Invalid => Ok(Value::Null),
+        }
+    }
+
+    fn incdec_member(
+        &mut self,
+        o: &Value,
+        name: &str,
+        inc: bool,
+        prefix: bool,
+        class: Option<ClassIdx>,
+    ) -> R<Value> {
+        match o {
+            Value::Object(obj) => {
+                let lname = LStr::from(name);
+                match obj.field(&lname) {
+                    None => Err(RuntimeError::new(ErrorCode::UnknownField)),
+                    Some(fl) if fl.is_final => {
+                        log_error(
+                            self,
+                            ErrorCode::CannotAssignFinalField,
+                            &[Value::from("Object"), Value::from(name)],
+                        )?;
+                        Ok(Value::Null)
+                    }
+                    Some(fl) => {
+                        let (new, val) = self.box_step(&fl.value, inc, prefix)?;
+                        if let Some(n) = new {
+                            obj.set(lname, n)?;
+                        }
+                        Ok(val)
+                    }
+                }
+            }
+            Value::Class(c) => {
+                if let Some(ci) = Self::class_idx(c) {
+                    match self.static_field(ci, name) {
+                        Some((dc, j)) => {
+                            if self.prog.classes[dc].static_fields[j].is_final {
+                                return Err(RuntimeError::new(ErrorCode::CannotAssignFinalField));
+                            }
+                            let old = self.get_static(ci, name, class)?;
+                            let (new, val) = self.box_step(&old, inc, prefix)?;
+                            if let Some(nv) = new {
+                                self.set_static(ci, name, nv)?;
+                            }
+                            Ok(val)
+                        }
+                        None => Err(RuntimeError::new(ErrorCode::UnknownField)),
+                    }
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+            _ => {
+                let old = self.get_member(o, name, class)?;
+                let new = if inc {
+                    operators::add(self, &old, &Value::Int(1))?
+                } else {
+                    operators::sub(&mut self.ctx, &old, &Value::Int(1))?
+                };
+                let new = self.set_member(o, name, new, class)?;
+                Ok(if prefix { new } else { old })
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Expressions
+
+    pub(crate) fn eval(&mut self, e: &Expr, f: &mut Frame) -> R<Value> {
+        match e {
+            Expr::Const(v) => Ok(v.clone()),
+            Expr::BigLit(b) => leekscript_runtime::bigops::make(&mut self.ctx, b.clone()),
+            Expr::Local(s) | Expr::Boxed(s) => Ok(match &f.slots[*s] {
+                Slot::Val(v) => v.clone(),
+                Slot::Cell(c) => c.borrow().clone(),
+            }),
+            Expr::Capture(i) => Ok(f
+                .env
+                .get(*i)
+                .map(|c| c.borrow().clone())
+                .unwrap_or_default()),
+            Expr::Global(g) => Ok(self.globals[*g].clone()),
+            Expr::This => Ok(f.this.clone()),
+            Expr::Required(x) => match self.eval(x, f)? {
+                Value::Null => Err(RuntimeError::with_params(
+                    ErrorCode::UnknownField,
+                    vec!["null".into()],
+                )),
+                v => Ok(v),
+            },
+            Expr::SuperThis => match &f.this {
+                Value::Null => Err(RuntimeError::with_params(
+                    ErrorCode::ImpossibleCast,
+                    vec!["null".into(), "?".into()],
+                )),
+                v => Ok(v.clone()),
+            },
+            Expr::ThisField(n) => {
+                let this = f.this.clone();
+                self.get_field_direct(&this, n)
+            }
+            Expr::Static(c, n) => self.get_static(*c, n, f.class),
+            Expr::FuncValue(i) => Ok(self.named_value(*i)),
+            Expr::SystemValue(n) => Ok(self
+                .system_values
+                .entry(n)
+                .or_insert_with(|| Value::Function(Rc::new(Function::system(n))))
+                .clone()),
+            Expr::ClassValue(c) => Ok(Value::Class(self.classes[*c].clone())),
+            Expr::ThisClass(c) => Ok(match &f.this {
+                Value::Instance(i) => Value::Class(i.class.clone()),
+                _ => Value::Class(self.classes[*c].clone()),
+            }),
+            Expr::BuiltinClass(b) => Ok(Value::Class(self.ctx.classes.get(*b))),
+            Expr::MethodValue(c, n, is_static) => {
+                if *is_static {
+                    Ok(self.method_value(*c, n, None, 2))
+                } else {
+                    let this = f.this.clone();
+                    Ok(self.method_value(*c, n, Some(this), 0))
+                }
+            }
+            Expr::Closure(func, caps) => {
+                let env: Vec<Cell> = caps
+                    .iter()
+                    .map(|c| match c {
+                        CapSrc::Slot(s) => match &f.slots[*s] {
+                            Slot::Cell(c) => c.clone(),
+                            Slot::Val(v) => {
+                                let c = Rc::new(RefCell::new(v.clone()));
+                                f.slots[*s] = Slot::Cell(c.clone());
+                                c
+                            }
+                        },
+                        CapSrc::Capture(i) => f
+                            .env
+                            .get(*i)
+                            .cloned()
+                            .unwrap_or_else(|| Rc::new(RefCell::new(Value::Null))),
+                    })
+                    .collect();
+                let payload = FnPayload::Closure {
+                    func: *func,
+                    env: Rc::new(env),
+                    this: f.this.clone(),
+                    class: f.class,
+                };
+                Ok(self.new_function(FunctionName::Anonymous, None, payload))
+            }
+            Expr::Array(items) => {
+                let mut vs = Vec::with_capacity(items.len());
+                for x in items {
+                    vs.push(self.eval(x, f)?);
+                }
+                let ram = self.ctx.ram.clone();
+                Ok(Value::Array(Array::from_vec(&ram, vs)?))
+            }
+            Expr::Map(entries) => {
+                let ram = self.ctx.ram.clone();
+                let m = Map::new(&ram)?;
+                for (k, v) in entries {
+                    let k = self.eval(k, f)?;
+                    let v = self.eval(v, f)?;
+                    m.insert(k, v)?;
+                }
+                Ok(Value::Map(m))
+            }
+            Expr::Set(items) => {
+                let ram = self.ctx.ram.clone();
+                let s = Set::new(&ram)?;
+                for it in items {
+                    match it {
+                        SetElem::Value(x) => {
+                            let v = self.eval(x, f)?;
+                            s.insert(v)?;
+                        }
+                        SetElem::Range(a, b) => {
+                            let a = self.eval(a, f)?;
+                            let b = self.eval(b, f)?;
+                            let a = longint(&mut self.ctx, &a)?;
+                            let b = longint(&mut self.ctx, &b)?;
+                            self.ctx.charge(1)?;
+                            if a <= b {
+                                for i in a..=b {
+                                    self.ctx.charge(1)?;
+                                    s.insert(Value::Int(i))?;
+                                }
+                            } else {
+                                let mut i = a;
+                                while i >= b {
+                                    self.ctx.charge(1)?;
+                                    s.insert(Value::Int(i))?;
+                                    i -= 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(Value::Set(s))
+            }
+            Expr::Interval {
+                lower,
+                upper,
+                left_closed,
+                right_closed,
+                kind,
+            } => {
+                let lo = match lower {
+                    Some(x) => Some(self.eval(x, f)?),
+                    None => None,
+                };
+                let hi = match upper {
+                    Some(x) => Some(self.eval(x, f)?),
+                    None => None,
+                };
+                if lower.is_none() && upper.is_none() && *left_closed && *right_closed {
+                    return Ok(Value::Interval(Rc::new(Interval::empty_real())));
+                }
+                let int = match kind {
+                    IntervalKind::Int => true,
+                    IntervalKind::Real => false,
+                    IntervalKind::Dynamic => {
+                        lo.as_ref().is_none_or(|v| matches!(v, Value::Int(_)))
+                            && hi.as_ref().is_none_or(|v| matches!(v, Value::Int(_)))
+                            && (lo.is_some() || hi.is_some())
+                    }
+                };
+                let iv = if int {
+                    let a = match &lo {
+                        Some(v) => longint(&mut self.ctx, v)?,
+                        None => i64::MIN,
+                    };
+                    let b = match &hi {
+                        Some(v) => longint(&mut self.ctx, v)?,
+                        None => i64::MAX,
+                    };
+                    Interval::int(a, b, *left_closed, *right_closed)?
+                } else {
+                    let a = match &lo {
+                        Some(v) => real(&mut self.ctx, v)?,
+                        None => f64::NEG_INFINITY,
+                    };
+                    let b = match &hi {
+                        Some(v) => real(&mut self.ctx, v)?,
+                        None => f64::INFINITY,
+                    };
+                    Interval::real(a, b, *left_closed, *right_closed)?
+                };
+                Ok(Value::Interval(Rc::new(iv)))
+            }
+            Expr::Object(fields) => {
+                let ram = self.ctx.ram.clone();
+                let o = Object::new(&ram)?;
+                for (k, x) in fields {
+                    let v = self.eval(x, f)?;
+                    self.ctx.charge(1)?;
+                    o.set(LStr::from(k.as_str()), v)?;
+                }
+                Ok(Value::Object(o))
+            }
+            Expr::Unary(op, x) => {
+                let v = self.eval(x, f)?;
+                match op {
+                    UnOp::Neg => operators::neg(&mut self.ctx, &v),
+                    UnOp::Not => Ok(operators::not(&v)),
+                    UnOp::BitNot => operators::bit_not(&mut self.ctx, &v),
+                }
+            }
+            Expr::Binary(op, a, b) => {
+                let a = self.eval(a, f)?;
+                let b = self.eval(b, f)?;
+                self.binary(*op, &a, &b)
+            }
+            Expr::And(a, b) => {
+                let a = self.eval(a, f)?;
+                if !truthy(&a) {
+                    return Ok(Value::Bool(false));
+                }
+                let b = self.eval(b, f)?;
+                Ok(Value::Bool(truthy(&b)))
+            }
+            Expr::Or(a, b) => {
+                let a = self.eval(a, f)?;
+                if truthy(&a) {
+                    return Ok(Value::Bool(true));
+                }
+                let b = self.eval(b, f)?;
+                Ok(Value::Bool(truthy(&b)))
+            }
+            Expr::Coalesce(a, b) => {
+                let a = self.eval(a, f)?;
+                if !a.is_null() {
+                    return Ok(a);
+                }
+                self.eval(b, f)
+            }
+            Expr::Elvis(a, b) => {
+                let a = self.eval(a, f)?;
+                if truthy(&a) {
+                    return Ok(a);
+                }
+                self.eval(b, f)
+            }
+            Expr::Ternary(c, a, b) => {
+                let c = self.eval(c, f)?;
+                if truthy(&c) {
+                    self.eval(a, f)
+                } else {
+                    self.eval(b, f)
+                }
+            }
+            Expr::Charge(x, n) => {
+                let v = self.eval(x, f)?;
+                self.ctx.charge(*n)?;
+                Ok(v)
+            }
+            Expr::Assign(p, v) => self.assign(p, v, f),
+            Expr::Compound(op, p, v) => self.compound(*op, p, v, f),
+            Expr::CoalesceAssign(p, v) => self.coalesce_assign(p, v, f),
+            Expr::IncDec { place, inc, prefix } => self.incdec(place, *inc, *prefix, f),
+            Expr::Call(callee, args) => self.call(callee, args, f),
+            Expr::Index(o, k, _optional, check) => {
+                // Oracle: `a?[i]` on null still indexes (and logs VALUE_IS_NOT_AN_ARRAY).
+                let o = self.eval(o, f)?;
+                let k = self.eval(k, f)?;
+                let v = self.index_get(&o, &k, f.class)?;
+                if !check.is_none() {
+                    return self.read_cast(v, check);
+                }
+                Ok(v)
+            }
+            Expr::Slice(o, s, e, k, optional) => {
+                let o = self.eval(o, f)?;
+                if *optional && o.is_null() {
+                    return Ok(Value::Null);
+                }
+                let s = match s {
+                    Some(x) => self.eval(x, f)?,
+                    None => Value::Null,
+                };
+                let e = match e {
+                    Some(x) => self.eval(x, f)?,
+                    None => Value::Null,
+                };
+                let k = match k {
+                    Some(x) => self.eval(x, f)?,
+                    None => Value::Null,
+                };
+                access::slice(self, &o, &s, &e, &k)
+            }
+            Expr::Member(o, n, optional) => {
+                let o = self.eval(o, f)?;
+                if *optional && o.is_null() {
+                    return Ok(Value::Null);
+                }
+                self.get_member(&o, n, f.class)
+            }
+            Expr::Cast(x, conv) => {
+                let v = self.eval(x, f)?;
+                self.convert(v, conv)
+            }
+            Expr::CheckElem(x, conv) => {
+                let v = self.eval(x, f)?;
+                self.convert_elem(v, conv)
+            }
+            Expr::NonNull(x, conv) => {
+                let v = self.eval(x, f)?;
+                if v.is_null() && !conv.is_none() {
+                    let t = match conv {
+                        Conv::Int(_) => "integer",
+                        _ => "real",
+                    };
+                    return Err(RuntimeError::with_params(
+                        ErrorCode::ImpossibleCast,
+                        vec!["null".into(), t.into()],
+                    ));
+                }
+                Ok(v)
+            }
+            Expr::IsNullFalse => Ok(Value::Bool(false)),
+            Expr::Template(parts) => {
+                let mut acc = Value::from("");
+                for (i, p) in parts.iter().enumerate() {
+                    let v = self.eval(p, f)?;
+                    acc = if i == 0 {
+                        v
+                    } else {
+                        operators::add(self, &acc, &v)?
+                    };
+                }
+                Ok(acc)
+            }
+            Expr::Match(s, arms) => {
+                let s = self.eval(s, f)?;
+                for (pats, value) in arms {
+                    match pats {
+                        None => return self.eval(value, f),
+                        Some(ps) => {
+                            for p in ps {
+                                let pv = self.eval(p, f)?;
+                                if operators::loose_eq(&mut self.ctx, &s, &pv)? {
+                                    return self.eval(value, f);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(Value::Null)
+            }
+            Expr::Left(x) => self.eval(x, f),
+        }
+    }
+
+    fn binary(&mut self, op: BinOp, a: &Value, b: &Value) -> R<Value> {
+        let ctx = &mut self.ctx;
+        Ok(match op {
+            BinOp::Add => return operators::add(self, a, b),
+            BinOp::Sub => operators::sub(ctx, a, b)?,
+            BinOp::Mul => operators::mul(ctx, a, b)?,
+            BinOp::Div => operators::div(ctx, a, b)?,
+            BinOp::IntDiv => operators::intdiv(ctx, a, b)?,
+            BinOp::Mod => operators::rem(ctx, a, b)?,
+            BinOp::Pow => operators::pow(ctx, a, b)?,
+            BinOp::BitAnd => operators::bit_op(ctx, BitOp::And, a, b)?,
+            BinOp::BitOr => operators::bit_op(ctx, BitOp::Or, a, b)?,
+            BinOp::BitXor => operators::bit_op(ctx, BitOp::Xor, a, b)?,
+            BinOp::Shl => operators::bit_op(ctx, BitOp::Shl, a, b)?,
+            BinOp::Shr => operators::bit_op(ctx, BitOp::Shr, a, b)?,
+            BinOp::UShr => operators::bit_op(ctx, BitOp::UShr, a, b)?,
+            BinOp::Lt => Value::Bool(operators::lt(ctx, a, b)?),
+            BinOp::Le => Value::Bool(operators::le(ctx, a, b)?),
+            BinOp::Gt => Value::Bool(operators::gt(ctx, a, b)?),
+            BinOp::Ge => Value::Bool(operators::ge(ctx, a, b)?),
+            BinOp::Eq => Value::Bool(operators::strict_eq(ctx, a, b)?),
+            BinOp::Ne => Value::Bool(!operators::strict_eq(ctx, a, b)?),
+            BinOp::Xor => operators::xor(a, b),
+            BinOp::In => Value::Bool(operators::contains(self, a, b)?),
+            BinOp::NotIn => Value::Bool(!operators::contains(self, a, b)?),
+            BinOp::Instanceof => Value::Bool(operators::instance_of(self, a, b)?),
+        })
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Fields and members
+
+    fn field_index(&self, inst: &Instance, name: &str) -> Option<usize> {
+        inst.class.field_index(name)
+    }
+
+    fn get_field_direct(&mut self, this: &Value, name: &str) -> R<Value> {
+        match this {
+            Value::Instance(i) => match self.field_index(i, name) {
+                Some(k) => Ok(i.get(k).unwrap_or_default()),
+                None => Ok(Value::Null),
+            },
+            _ => Ok(Value::Null),
+        }
+    }
+
+    fn field_conv(&self, inst: &Instance, name: &str) -> Conv {
+        let Some(ci) = Self::class_idx(&inst.class) else {
+            return Conv::None;
+        };
+        for c in self.chain(ci) {
+            if let Some(f) = self.prog.classes[c].fields.iter().find(|f| f.name == name) {
+                return f.conv.clone();
+            }
+        }
+        Conv::None
+    }
+
+    fn set_field_direct(&mut self, this: &Value, name: &str, v: Value) -> R<Value> {
+        match this {
+            Value::Instance(i) => match self.field_index(i, name) {
+                Some(k) => {
+                    let conv = self.field_conv(i, name);
+                    let v = self.convert(v, &conv)?;
+                    i.set(k, v.clone());
+                    Ok(v)
+                }
+                None => Ok(Value::Null),
+            },
+            _ => Ok(Value::Null),
+        }
+    }
+
+    fn get_static(&mut self, c: ClassIdx, name: &str, from: Option<ClassIdx>) -> R<Value> {
+        match self.static_field(c, name) {
+            Some((dc, j)) => {
+                let vis = self.prog.classes[dc].static_fields[j].visibility;
+                if !self.visible(dc, vis, from) {
+                    let code = if vis == Visibility::Private {
+                        ErrorCode::PrivateStaticField
+                    } else {
+                        ErrorCode::ProtectedStaticField
+                    };
+                    let cname = Value::from(self.prog.classes[c].name.as_str());
+                    log_error(self, code, &[cname, Value::from(name)])?;
+                    return Ok(Value::Null);
+                }
+                Ok(self.classes[dc].statics.borrow()[j].clone())
+            }
+            None => Ok(Value::Null),
+        }
+    }
+
+    fn set_static(&mut self, c: ClassIdx, name: &str, v: Value) -> R<Value> {
+        match self.static_field(c, name) {
+            Some((dc, j)) => {
+                let conv = self.prog.classes[dc].static_fields[j].conv.clone();
+                let v = self.convert(v, &conv)?;
+                self.classes[dc].statics.borrow_mut()[j] = v.clone();
+                Ok(v)
+            }
+            None => Ok(Value::Null),
+        }
+    }
+
+    /// Visibility of a member declared in `decl` from code of class `from`.
+    fn visible(&self, decl: ClassIdx, vis: Visibility, from: Option<ClassIdx>) -> bool {
+        match vis {
+            Visibility::Public => true,
+            Visibility::Private => from == Some(decl),
+            Visibility::Protected => from.is_some_and(|f| self.chain(f).contains(&decl)),
+        }
+    }
+
+    fn get_member(&mut self, o: &Value, name: &str, from: Option<ClassIdx>) -> R<Value> {
+        if name == "class" {
+            return Ok(Value::Class(self.ctx.classes.class_of(o)));
+        }
+        match o {
+            Value::Instance(inst) => {
+                let Some(ci) = Self::class_idx(&inst.class) else {
+                    return Ok(Value::Null);
+                };
+                // Field lookup (most derived declaration).
+                for c in self.chain(ci) {
+                    if let Some(fd) = self.prog.classes[c].fields.iter().find(|x| x.name == name) {
+                        if !self.visible(c, fd.visibility, from) {
+                            let code = if fd.visibility == Visibility::Private {
+                                ErrorCode::PrivateField
+                            } else {
+                                ErrorCode::ProtectedField
+                            };
+                            let cname = Value::from(&*inst.class.name);
+                            log_error(self, code, &[cname, Value::from(name)])?;
+                            return Ok(Value::Null);
+                        }
+                        let k = self.field_index(inst, name).unwrap_or(0);
+                        return Ok(inst.get(k).unwrap_or_default());
+                    }
+                }
+                if self.has_method(ci, name, false) {
+                    return Ok(self.method_value(ci, name, Some(o.clone()), 0));
+                }
+                log_error(
+                    self,
+                    ErrorCode::UnknownField,
+                    &[o.clone(), Value::from(name)],
+                )?;
+                Ok(Value::Null)
+            }
+            Value::Object(obj) => access::object_get(self, obj, &LStr::from(name)),
+            Value::Class(c) => self.class_member(c, name, from),
+            _ => {
+                // v5: a method of a built-in value read as a value is not supported; log.
+                log_error(
+                    self,
+                    ErrorCode::UnknownField,
+                    &[o.clone(), Value::from(name)],
+                )?;
+                Ok(Value::Null)
+            }
+        }
+    }
+
+    fn class_member(&mut self, c: &Rc<ClassDef>, name: &str, from: Option<ClassIdx>) -> R<Value> {
+        let ram = self.ctx.ram.clone();
+        let names = |list: Vec<String>| -> R<Value> {
+            let vs = list.into_iter().map(|s| Value::from(s.as_str())).collect();
+            Ok(Value::Array(Array::from_vec(&ram, vs)?))
+        };
+        match name {
+            "name" => return Ok(Value::from(&*c.name)),
+            "super" => {
+                return Ok(match &c.parent {
+                    Some(p) if c.builtin.is_none() || p.builtin.is_some() => {
+                        Value::Class(p.clone())
+                    }
+                    _ => Value::Null,
+                });
+            }
+            "fields" => return names(c.fields.iter().map(|f| f.name.to_string()).collect()),
+            "staticFields" => {
+                return names(c.static_fields.iter().map(|f| f.name.to_string()).collect());
+            }
+            "methods" | "staticMethods" if Self::class_idx(c).is_some() => {
+                let ci = Self::class_idx(c).unwrap_or(0);
+                let mut chain = self.chain(ci);
+                chain.reverse();
+                let mut out = Vec::new();
+                for k in chain {
+                    let list = if name == "methods" {
+                        &self.prog.classes[k].methods
+                    } else {
+                        &self.prog.classes[k].static_methods
+                    };
+                    out.extend(list.iter().map(|m| m.name.clone()));
+                }
+                return names(out);
+            }
+            "methods" => return names(c.methods.iter().map(|m| m.to_string()).collect()),
+            "staticMethods" => {
+                return names(c.static_methods.iter().map(|m| m.to_string()).collect());
+            }
+            _ => {}
+        }
+        if let Some(b) = c.builtin {
+            match (b, name) {
+                (BuiltinClass::Integer, "MIN_VALUE") => return Ok(Value::Int(i64::MIN)),
+                (BuiltinClass::Integer, "MAX_VALUE") => return Ok(Value::Int(i64::MAX)),
+                (BuiltinClass::Real, "MIN_VALUE") => return Ok(Value::Real(f64::from_bits(1))),
+                (BuiltinClass::Real, "MAX_VALUE") => return Ok(Value::Real(f64::MAX)),
+                (BuiltinClass::Math, "PI") => return Ok(Value::Real(std::f64::consts::PI)),
+                (BuiltinClass::Math, "E") => return Ok(Value::Real(std::f64::consts::E)),
+                (BuiltinClass::Math, "Infinity") => return Ok(Value::Real(f64::INFINITY)),
+                _ => {}
+            }
+            if self.ctx.v(5)
+                && let Some(def) = stdlib::lookup_static(b.name(), name, 5)
+            {
+                return Ok(Value::Function(Rc::new(Function::system(def.name))));
+            }
+            log_error(
+                self,
+                ErrorCode::UnknownField,
+                &[Value::Class(c.clone()), Value::from(name)],
+            )?;
+            return Ok(Value::Null);
+        }
+        let Some(ci) = Self::class_idx(c) else {
+            return Ok(Value::Null);
+        };
+        if let Some((dc, j)) = self.static_field(ci, name) {
+            let fd = &self.prog.classes[dc].static_fields[j];
+            if !self.visible(dc, fd.visibility, from) {
+                let code = if fd.visibility == Visibility::Private {
+                    ErrorCode::PrivateStaticField
+                } else {
+                    ErrorCode::ProtectedStaticField
+                };
+                log_error(self, code, &[Value::from(&*c.name), Value::from(name)])?;
+                return Ok(Value::Null);
+            }
+            return Ok(self.classes[dc].statics.borrow()[j].clone());
+        }
+        if self.has_method(ci, name, true) {
+            return Ok(self.method_value(ci, name, None, 2));
+        }
+        if self.has_method(ci, name, false) {
+            return Ok(self.method_value(ci, name, None, 1));
+        }
+        log_error(
+            self,
+            ErrorCode::UnknownField,
+            &[Value::Class(c.clone()), Value::from(name)],
+        )?;
+        Ok(Value::Null)
+    }
+
+    fn set_member(&mut self, o: &Value, name: &str, v: Value, from: Option<ClassIdx>) -> R<Value> {
+        match o {
+            Value::Instance(inst) => {
+                let Some(ci) = Self::class_idx(&inst.class) else {
+                    return Ok(Value::Null);
+                };
+                for c in self.chain(ci) {
+                    if let Some(fd) = self.prog.classes[c].fields.iter().find(|x| x.name == name) {
+                        if fd.is_final && !(self.in_ctor && from == Some(c)) {
+                            log_error(
+                                self,
+                                ErrorCode::CannotAssignFinalField,
+                                &[Value::from(&*inst.class.name), Value::from(name)],
+                            )?;
+                            return Ok(Value::Null);
+                        }
+                        if !self.visible(c, fd.visibility, from) {
+                            let code = if fd.visibility == Visibility::Private {
+                                ErrorCode::PrivateField
+                            } else {
+                                ErrorCode::ProtectedField
+                            };
+                            log_error(
+                                self,
+                                code,
+                                &[Value::from(&*inst.class.name), Value::from(name)],
+                            )?;
+                            return Ok(Value::Null);
+                        }
+                        let conv = fd.conv.clone();
+                        let null = v.is_null();
+                        let container =
+                            matches!(conv, Conv::Array(..) | Conv::Map(..) | Conv::Set(..));
+                        let v = match self.convert(v, &conv) {
+                            Ok(v) => v,
+                            Err(e)
+                                if e.code == ErrorCode::ImpossibleCast && !null && !container =>
+                            {
+                                let params: Vec<Value> =
+                                    e.params.iter().map(|p| Value::from(p.as_str())).collect();
+                                log_error(self, ErrorCode::ImpossibleCast, &params)?;
+                                return Ok(Value::Null);
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        let k = self.field_index(inst, name).unwrap_or(0);
+                        inst.set(k, v.clone());
+                        return Ok(v);
+                    }
+                }
+                log_error(
+                    self,
+                    ErrorCode::UnknownField,
+                    &[o.clone(), Value::from(name)],
+                )?;
+                Ok(Value::Null)
+            }
+            Value::Object(obj) => access::object_set(self, obj, LStr::from(name), v),
+            Value::Class(c) => {
+                let Some(ci) = Self::class_idx(c) else {
+                    return Ok(Value::Null);
+                };
+                match self.static_field(ci, name) {
+                    Some((dc, j)) => {
+                        let fd = &self.prog.classes[dc].static_fields[j];
+                        if fd.is_final {
+                            return Err(RuntimeError::new(ErrorCode::CannotAssignFinalField));
+                        }
+                        if self.ctx.v(5) && !self.visible(dc, fd.visibility, from) {
+                            let code = if fd.visibility == Visibility::Private {
+                                ErrorCode::PrivateStaticField
+                            } else {
+                                ErrorCode::ProtectedStaticField
+                            };
+                            log_error(self, code, &[Value::from(&*c.name), Value::from(name)])?;
+                            return Ok(Value::Null);
+                        }
+                        self.set_static(ci, name, v)
+                    }
+                    None => {
+                        log_error(
+                            self,
+                            ErrorCode::UnknownField,
+                            &[o.clone(), Value::from(name)],
+                        )?;
+                        Ok(Value::Null)
+                    }
+                }
+            }
+            _ => {
+                log_error(
+                    self,
+                    ErrorCode::UnknownField,
+                    &[o.clone(), Value::from(name)],
+                )?;
+                Ok(Value::Null)
+            }
+        }
+    }
+
+    fn index_get(&mut self, o: &Value, k: &Value, from: Option<ClassIdx>) -> R<Value> {
+        match o {
+            // Dynamic `[]` on instances and class values: `C(1)`.
+            Value::Instance(_) | Value::Class(_) => {
+                self.ctx.charge(1)?;
+                let name = render::to_lstr(self, k)?.to_string_lossy();
+                self.get_member(o, &name, from)
+            }
+            // Oracle: a missing key reads null even in v5 strict mode (`m[k] ?? d` works);
+            // only compound assignments fail with MAP_KEY_NOT_FOUND.
+            Value::Map(m) => {
+                self.ctx.charge_unchecked(2);
+                Ok(m.get(k).unwrap_or_default())
+            }
+            Value::Interval(iv) => {
+                // Spec §7.4 (Open): indexing an interval reads its i-th element.
+                let n = longint(&mut self.ctx, k)?;
+                match iv.bounds {
+                    Bounds::Int(..) => Ok(iv
+                        .first_int()
+                        .map_or(Value::Null, |f0| Value::Int(f0.wrapping_add(n)))),
+                    Bounds::Real(a, _) => Ok(Value::Real(a + n as f64)),
+                }
+            }
+            _ => access::index_get(self, o, k),
+        }
+    }
+
+    fn index_set(&mut self, o: &Value, k: &Value, v: Value, from: Option<ClassIdx>) -> R<Value> {
+        match o {
+            Value::Array(a) => access::array_set(self, a, k, v),
+            Value::Map(m) => access::map_set(self, m, k.clone(), v),
+            // Oracle: `o[k] = v` only pays the field creation (`test['a'] = 8` costs 2).
+            Value::Object(obj) => {
+                let name = render::to_lstr(self, k)?;
+                access::object_set(self, obj, name, v)
+            }
+            // Oracle: writes through `[]` on instances and class values are not charged
+            // (only reads are).
+            Value::Instance(_) | Value::Class(_) => {
+                let name = render::to_lstr(self, k)?.to_string_lossy();
+                self.set_member(o, &name, v, from)
+            }
+            _ => {
+                log_error(self, ErrorCode::ValueIsNotAnArray, std::slice::from_ref(o))?;
+                Ok(Value::Null)
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Calls
+
+    fn eval_args(&mut self, args: &[Expr], f: &mut Frame) -> R<Vec<Value>> {
+        let mut out = Vec::with_capacity(args.len());
+        for a in args {
+            out.push(self.eval(a, f)?);
+        }
+        Ok(out)
+    }
+
+    fn call(&mut self, callee: &Callee, args: &[Expr], f: &mut Frame) -> R<Value> {
+        match callee {
+            Callee::User(func) => {
+                let args = self.eval_args(args, f)?;
+                self.invoke(*func, args, Value::Null, None, Rc::new(Vec::new()), true)
+            }
+            Callee::System(def) => {
+                let args = self.eval_args(args, f)?;
+                self.call_system(def, &args)
+            }
+            Callee::Namespace(def) => {
+                let args = self.eval_args(args, f)?;
+                self.call_system(def, &args)
+            }
+            Callee::External(i) => {
+                let args = self.eval_args(args, f)?;
+                let imp = self.externals[*i].imp.clone();
+                imp(self, &args)
+            }
+            Callee::Value(x) => {
+                let v = self.eval(x, f)?;
+                let args = self.eval_args(args, f)?;
+                self.call_value(&v, args)
+            }
+            Callee::Method(o, name, resolved, optional) => {
+                let o = self.eval(o, f)?;
+                if *optional && o.is_null() {
+                    return Ok(Value::Null);
+                }
+                let args = self.eval_args(args, f)?;
+                self.static_method = *resolved;
+                self.call_method(&o, name, args, f.class)
+            }
+            Callee::ThisMethod(c, name) => {
+                let args = self.eval_args(args, f)?;
+                let n = args.len();
+                // Instance method on `this` (virtual), else static.
+                if let Value::Instance(inst) = &f.this
+                    && let Some(ci) = Self::class_idx(&inst.class)
+                    && let Some((dc, m)) = self.find_method(ci, name, n, false)
+                {
+                    let this = f.this.clone();
+                    return self.invoke(m.func, args, this, Some(dc), Rc::new(Vec::new()), true);
+                }
+                if let Some((dc, m)) = self.find_method(*c, name, n, true) {
+                    return self.invoke(
+                        m.func,
+                        args,
+                        Value::Null,
+                        Some(dc),
+                        Rc::new(Vec::new()),
+                        true,
+                    );
+                }
+                if let Some((dc, m)) = self.find_method(*c, name, n, false) {
+                    let this = f.this.clone();
+                    return self.invoke(m.func, args, this, Some(dc), Rc::new(Vec::new()), true);
+                }
+                Ok(Value::Null)
+            }
+            Callee::SuperMethod(c, name) => {
+                let args = self.eval_args(args, f)?;
+                let Some(p) = self.prog.classes[*c].parent else {
+                    return Ok(Value::Null);
+                };
+                let is_static = !matches!(f.this, Value::Instance(_));
+                match self.find_method(p, name, args.len(), is_static) {
+                    Some((dc, m)) => {
+                        let this = f.this.clone();
+                        self.invoke(m.func, args, this, Some(dc), Rc::new(Vec::new()), true)
+                    }
+                    None if (name == "keys" || name == "values") && args.is_empty() => {
+                        let this = f.this.clone();
+                        self.call_method(&this, name, args, f.class)
+                    }
+                    None => {
+                        let pname = Value::from(self.prog.classes[p].name.as_str());
+                        let sig = method_sig(name, args.len());
+                        log_error(
+                            self,
+                            ErrorCode::UnknownMethod,
+                            &[pname, Value::from(sig.as_str())],
+                        )?;
+                        Ok(Value::Null)
+                    }
+                }
+            }
+            Callee::Static(c, name) => {
+                let args = self.eval_args(args, f)?;
+                self.call_static(*c, name, args, f.class)
+            }
+            Callee::ThisClassStatic(c, name) => {
+                let args = self.eval_args(args, f)?;
+                let ci = match &f.this {
+                    Value::Instance(i) => Self::class_idx(&i.class).unwrap_or(*c),
+                    _ => *c,
+                };
+                self.call_static(ci, name, args, f.class)
+            }
+            Callee::Index(o, k) => {
+                let o = self.eval(o, f)?;
+                let k = self.eval(k, f)?;
+                let args = self.eval_args(args, f)?;
+                self.call_index(&o, &k, args, f.class)
+            }
+            Callee::SuperCtor(c) => {
+                let args = self.eval_args(args, f)?;
+                let Some(p) = self.prog.classes[*c].parent else {
+                    return Ok(Value::Null);
+                };
+                let this = f.this.clone();
+                self.run_constructor(p, &this, args)?;
+                Ok(Value::Null)
+            }
+            Callee::New(c) => {
+                let args = self.eval_args(args, f)?;
+                self.construct(*c, args)
+            }
+            Callee::NewBuiltin(b) => {
+                let args = self.eval_args(args, f)?;
+                let _ = args;
+                self.construct_builtin(*b)
+            }
+        }
+    }
+
+    /// `o[name](args)`: method lookup by name and argument count on objects and instances
+    /// (`C(1)`), falling back to a field holding a function.
+    fn call_index(
+        &mut self,
+        o: &Value,
+        k: &Value,
+        args: Vec<Value>,
+        from: Option<ClassIdx>,
+    ) -> R<Value> {
+        match o {
+            Value::Instance(inst) => {
+                self.ctx.charge(1)?;
+                let name = render::to_lstr(self, k)?.to_string_lossy();
+                let n = args.len();
+                let ci = Self::class_idx(&inst.class).unwrap_or(0);
+                if let Some((dc, m)) = self.find_method(ci, &name, n, false) {
+                    return self.invoke(
+                        m.func,
+                        args,
+                        o.clone(),
+                        Some(dc),
+                        Rc::new(Vec::new()),
+                        true,
+                    );
+                }
+                if self.field_index(inst, &name).is_some() {
+                    let v = self.get_member(o, &name, from)?;
+                    if v.is_null() {
+                        return Ok(Value::Null);
+                    }
+                    return self.call_value(&v, args);
+                }
+                let sig = method_sig(&name, n);
+                log_error(
+                    self,
+                    ErrorCode::UnknownMethod,
+                    &[Value::from(&*inst.class.name), Value::from(sig.as_str())],
+                )?;
+                Ok(Value::Null)
+            }
+            Value::Object(obj) => {
+                self.ctx.charge(1)?;
+                let name = render::to_lstr(self, k)?;
+                match obj.get(&name) {
+                    Some(v) => self.call_value(&v, args),
+                    None => {
+                        let sig = method_sig(&name.to_string_lossy(), args.len());
+                        log_error(
+                            self,
+                            ErrorCode::UnknownMethod,
+                            &[Value::from("Object"), Value::from(sig.as_str())],
+                        )?;
+                        Ok(Value::Null)
+                    }
+                }
+            }
+            _ => {
+                let _ = from;
+                let v = self.index_get(o, k, from)?;
+                self.call_value(&v, args)
+            }
+        }
+    }
+
+    fn call_system(&mut self, def: &FnDef, args: &[Value]) -> R<Value> {
+        match def.imp {
+            Some(imp) => imp(self, args),
+            None => Ok(Value::Null),
+        }
+    }
+
+    fn call_static(
+        &mut self,
+        c: ClassIdx,
+        name: &str,
+        args: Vec<Value>,
+        from: Option<ClassIdx>,
+    ) -> R<Value> {
+        let n = args.len();
+        if let Some((dc, m)) = self.find_method(c, name, n, true) {
+            if !self.visible(dc, m.visibility, from) {
+                let code = if m.visibility == Visibility::Private {
+                    ErrorCode::PrivateMethod
+                } else {
+                    ErrorCode::ProtectedMethod
+                };
+                let cname = Value::from(self.prog.classes[c].name.as_str());
+                log_error(self, code, &[cname, Value::from(name)])?;
+                return Ok(Value::Null);
+            }
+            return self.invoke(
+                m.func,
+                args,
+                Value::Null,
+                Some(dc),
+                Rc::new(Vec::new()),
+                true,
+            );
+        }
+        if let Some((dc, j)) = self.static_field(c, name) {
+            // Oracle: calling a static field's function through the class costs `C(1)`.
+            self.ctx.charge(1)?;
+            let v = self.classes[dc].statics.borrow()[j].clone();
+            return self.call_value(&v, args);
+        }
+        let cname = Value::from(self.prog.classes[c].name.as_str());
+        let sig = method_sig(name, n);
+        log_error(
+            self,
+            ErrorCode::UnknownStaticMethod,
+            &[cname, Value::from(sig.as_str())],
+        )?;
+        Ok(Value::Null)
+    }
+
+    fn call_method(
+        &mut self,
+        o: &Value,
+        name: &str,
+        args: Vec<Value>,
+        from: Option<ClassIdx>,
+    ) -> R<Value> {
+        let n = args.len();
+        match o {
+            Value::Instance(inst) => {
+                let Some(ci) = Self::class_idx(&inst.class) else {
+                    return Ok(Value::Null);
+                };
+                if let Some((dc, m)) = self.find_method(ci, name, n, false) {
+                    if !self.visible(dc, m.visibility, from) {
+                        let code = if m.visibility == Visibility::Private {
+                            ErrorCode::PrivateMethod
+                        } else {
+                            ErrorCode::ProtectedMethod
+                        };
+                        let cname = Value::from(self.prog.classes[dc].name.as_str());
+                        log_error(self, code, &[cname, Value::from(name)])?;
+                        return Ok(Value::Null);
+                    }
+                    return self.invoke(
+                        m.func,
+                        args,
+                        o.clone(),
+                        Some(dc),
+                        Rc::new(Vec::new()),
+                        true,
+                    );
+                }
+                if let Some(k) = self.field_index(inst, name) {
+                    let v = inst.get(k).unwrap_or_default();
+                    return self.call_value(&v, args);
+                }
+                if (name == "keys" || name == "values") && n == 0 {
+                    let fields = inst.class.all_fields();
+                    self.ctx.charge(1 + fields.len() as i64)?;
+                    let vs = if name == "keys" {
+                        fields.iter().map(|f| Value::from(&*f.name)).collect()
+                    } else {
+                        inst.values()
+                    };
+                    let ram = self.ctx.ram.clone();
+                    return Ok(Value::Array(Array::from_vec(&ram, vs)?));
+                }
+                if self.has_method(ci, name, false) {
+                    let cname = Value::from(&*inst.class.name);
+                    let sig = method_sig(name, n);
+                    log_error(
+                        self,
+                        ErrorCode::UnknownMethod,
+                        &[cname, Value::from(sig.as_str())],
+                    )?;
+                    return Ok(Value::Null);
+                }
+                log_error(
+                    self,
+                    ErrorCode::UnknownField,
+                    &[o.clone(), Value::from(name)],
+                )?;
+                Ok(Value::Null)
+            }
+            Value::Object(obj)
+                if (name == "keys" || name == "values")
+                    && n == 0
+                    && !obj.has(&LStr::from(name)) =>
+            {
+                let fields = obj.fields();
+                self.ctx.charge(1 + fields.len() as i64)?;
+                let vs = fields
+                    .into_iter()
+                    .map(|(k, f)| {
+                        if name == "keys" {
+                            Value::Str(k)
+                        } else {
+                            f.value
+                        }
+                    })
+                    .collect();
+                let ram = self.ctx.ram.clone();
+                Ok(Value::Array(Array::from_vec(&ram, vs)?))
+            }
+            Value::Object(obj) => match obj.get(&LStr::from(name)) {
+                Some(v) => self.call_value(&v, args),
+                None => {
+                    log_error(
+                        self,
+                        ErrorCode::UnknownField,
+                        &[Value::from("Object"), Value::from(name)],
+                    )?;
+                    Ok(Value::Null)
+                }
+            },
+            Value::Class(c) => {
+                if let Some(ci) = Self::class_idx(c) {
+                    self.ctx.charge(1)?;
+                    return self.call_static(ci, name, args, from);
+                }
+                // v5 namespace call through a built-in class value.
+                if let Some(b) = c.builtin
+                    && self.ctx.v(5)
+                    && let Some(def) = stdlib::lookup_static(b.name(), name, 5)
+                {
+                    self.ctx.charge(def.cost - 1)?;
+                    return self.call_system(def, &args);
+                }
+                log_error(
+                    self,
+                    ErrorCode::UnknownStaticMethod,
+                    &[o.clone(), Value::from(name)],
+                )?;
+                Ok(Value::Null)
+            }
+            _ => {
+                if self.ctx.v(5)
+                    && let Some(r) = Receiver::of(o)
+                    && let Some(def) = stdlib::lookup_method(r, name, 5)
+                {
+                    if !std::mem::take(&mut self.static_method) {
+                        self.ctx.charge(def.cost - 1)?;
+                    }
+                    let mut full = Vec::with_capacity(n + 1);
+                    full.push(o.clone());
+                    full.extend(args);
+                    return self.call_system(def, &full);
+                }
+                log_error(
+                    self,
+                    ErrorCode::UnknownField,
+                    &[o.clone(), Value::from(name)],
+                )?;
+                Ok(Value::Null)
+            }
+        }
+    }
+
+    /// Calls a function value (semantics §6.5.3).
+    pub(crate) fn call_value(&mut self, v: &Value, args: Vec<Value>) -> R<Value> {
+        match v {
+            Value::Function(func) => {
+                if let FunctionName::System(name) = func.name {
+                    return stdlib::call_value(self, name, &args);
+                }
+                let Some(payload) = func
+                    .payload
+                    .as_ref()
+                    .and_then(|p| p.downcast_ref::<FnPayload>())
+                else {
+                    return Ok(Value::Null);
+                };
+                match payload {
+                    FnPayload::Closure {
+                        func: fi,
+                        env,
+                        this,
+                        class,
+                    } => {
+                        let (fi, env, this, class) = (*fi, env.clone(), this.clone(), *class);
+                        self.invoke(fi, args, this, class, env, false)
+                    }
+                    FnPayload::Bound { class, name } => {
+                        let receiver = func.receiver.clone().unwrap_or_default();
+                        let ci = match &receiver {
+                            Value::Instance(i) => Self::class_idx(&i.class).unwrap_or(*class),
+                            _ => *class,
+                        };
+                        let name = name.clone();
+                        match self.find_method_loose(ci, &name, args.len(), false) {
+                            Some((dc, m)) => {
+                                let mut args = args;
+                                args.truncate(m.max);
+                                self.invoke(
+                                    m.func,
+                                    args,
+                                    receiver,
+                                    Some(dc),
+                                    Rc::new(Vec::new()),
+                                    false,
+                                )
+                            }
+                            None => Ok(Value::Null),
+                        }
+                    }
+                    FnPayload::Unbound { class, name } => {
+                        let mut args = args;
+                        if args.is_empty() {
+                            return Ok(Value::Null);
+                        }
+                        let receiver = args.remove(0);
+                        let (class, name) = (*class, name.clone());
+                        let ci = match &receiver {
+                            Value::Instance(i) => Self::class_idx(&i.class).unwrap_or(class),
+                            _ => class,
+                        };
+                        match self.find_method(ci, &name, args.len(), false) {
+                            Some((dc, m)) => self.invoke(
+                                m.func,
+                                args,
+                                receiver,
+                                Some(dc),
+                                Rc::new(Vec::new()),
+                                false,
+                            ),
+                            None => {
+                                let sig = method_sig(&name, args.len());
+                                log_error(
+                                    self,
+                                    ErrorCode::UnknownMethod,
+                                    &[v.clone(), Value::from(sig.as_str())],
+                                )?;
+                                Ok(Value::Null)
+                            }
+                        }
+                    }
+                    FnPayload::Static { class, name } => {
+                        let (class, name) = (*class, name.clone());
+                        match self.find_method_loose(class, &name, args.len(), true) {
+                            Some((dc, m)) => {
+                                let mut args = args;
+                                args.truncate(m.max);
+                                self.invoke(
+                                    m.func,
+                                    args,
+                                    Value::Null,
+                                    Some(dc),
+                                    Rc::new(Vec::new()),
+                                    false,
+                                )
+                            }
+                            None => Ok(Value::Null),
+                        }
+                    }
+                }
+            }
+            Value::Class(c) => match Self::class_idx(c) {
+                Some(ci) => self.construct(ci, args),
+                None => match c.builtin {
+                    Some(b) => self.construct_builtin(b),
+                    None => Ok(Value::Null),
+                },
+            },
+            other => {
+                log_error(
+                    self,
+                    ErrorCode::CanNotExecuteValue,
+                    std::slice::from_ref(other),
+                )?;
+                Ok(Value::Null)
+            }
+        }
+    }
+
+    /// Invokes a function body. `direct`: called by name (typed arguments converted; missing
+    /// arguments get their default expressions).
+    fn invoke(
+        &mut self,
+        fi: FuncIdx,
+        args: Vec<Value>,
+        this: Value,
+        class: Option<ClassIdx>,
+        env: Rc<Vec<Cell>>,
+        direct: bool,
+    ) -> R<Value> {
+        let prog = self.prog;
+        let func = &prog.funcs[fi];
+        if self.depth >= self.max_depth {
+            return Err(RuntimeError::new(ErrorCode::Stackoverflow));
+        }
+        let mut frame = Frame::new(func.slots, env, this, class);
+        let mut args = args.into_iter();
+        for p in &func.params {
+            let v = match args.next() {
+                Some(v) => {
+                    let v = if direct {
+                        self.convert(v, &p.conv)?
+                    } else {
+                        self.cast_arg(v, &p.conv)?
+                    };
+                    if p.copy {
+                        // `@p`: shallow copy of the argument (semantics §2.10.3).
+                        self.charge(1)?;
+                        operators::clone_value(&mut self.ctx, &v, 1)?
+                    } else {
+                        v
+                    }
+                }
+                None => match &p.default {
+                    Some((d, cost)) if func.kind != FuncKind::Lambda => {
+                        if p.boxed {
+                            self.charge(1)?;
+                            // Oracle: a method's captured default costs one more.
+                            if func.kind == FuncKind::Method {
+                                self.charge(1)?;
+                            }
+                        }
+                        let v = self.eval(d, &mut frame)?;
+                        if direct {
+                            self.charge(*cost)?;
+                        }
+                        let v = self.convert(v, &p.conv)?;
+                        if p.boxed {
+                            frame.slots[p.slot] = Slot::Cell(Rc::new(RefCell::new(v)));
+                        } else {
+                            frame.slots[p.slot] = Slot::Val(v);
+                        }
+                        continue;
+                    }
+                    _ => self.type_default(&p.conv, false)?,
+                },
+            };
+            if p.boxed {
+                self.charge(1)?;
+                frame.slots[p.slot] = Slot::Cell(Rc::new(RefCell::new(v)));
+            } else {
+                frame.slots[p.slot] = Slot::Val(v);
+            }
+        }
+        if matches!(func.kind, FuncKind::Named | FuncKind::Lambda) {
+            self.charge(1)?;
+        }
+        self.depth += 1;
+        let ctor = std::mem::take(&mut self.pending_ctor);
+        let saved_ctor = std::mem::replace(&mut self.in_ctor, ctor);
+        // Deep LeekScript recursion: grow the native stack on demand (bounded by the
+        // `max_depth` limit, after which STACKOVERFLOW is raised).
+        let r = stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
+            self.exec_block(&func.body, &mut frame)
+        });
+        self.in_ctor = saved_ctor;
+        self.depth -= 1;
+        match r? {
+            Flow::Return(v) => self.convert(v, &func.ret),
+            _ => {
+                let d = func.ret_default.clone();
+                match &func.ret {
+                    Conv::Array(false, _) | Conv::Map(false, ..) | Conv::Set(false, _) => {
+                        let conv = func.ret.clone();
+                        self.type_default(&conv, false)
+                    }
+                    _ => Ok(d),
+                }
+            }
+        }
+    }
+
+    /// Argument cast for calls through a value (semantics §6.5.3: a Java cast).
+    fn cast_arg(&mut self, v: Value, conv: &Conv) -> R<Value> {
+        match (conv, &v) {
+            (Conv::None, _) => Ok(v),
+            (Conv::Int(_), Value::Int(_)) | (Conv::Real(_), Value::Real(_)) => Ok(v),
+            (Conv::Int(_) | Conv::Real(_) | Conv::Bool(_) | Conv::Big(_), _) => {
+                self.convert(v, conv)
+            }
+            _ => self.convert(v, conv),
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Construction
+
+    fn construct_builtin(&mut self, b: BuiltinClass) -> R<Value> {
+        let ram = self.ctx.ram.clone();
+        Ok(match b {
+            BuiltinClass::Null => Value::Null,
+            BuiltinClass::Boolean => Value::Bool(false),
+            BuiltinClass::Integer => Value::Int(0),
+            BuiltinClass::Real | BuiltinClass::Number => Value::Real(0.0),
+            BuiltinClass::String => Value::from(""),
+            BuiltinClass::Array => Value::Array(Array::new(&ram)?),
+            BuiltinClass::Map => Value::Map(Map::new(&ram)?),
+            BuiltinClass::Set => Value::Set(Set::new(&ram)?),
+            BuiltinClass::Object => Value::Object(Object::new(&ram)?),
+            BuiltinClass::BigInteger => leekscript_runtime::bigops::make(&mut self.ctx, 0.into())?,
+            BuiltinClass::Interval => Value::Interval(Rc::new(Interval::empty_real())),
+            other => {
+                let cv = Value::Class(self.ctx.classes.get(other));
+                log_error(self, ErrorCode::UnknownConstructor, &[cv, Value::Int(0)])?;
+                Value::Null
+            }
+        })
+    }
+
+    /// `new C(args)` (semantics §6.8).
+    fn construct(&mut self, c: ClassIdx, args: Vec<Value>) -> R<Value> {
+        self.charge(1)?;
+        let def = self.classes[c].clone();
+        let n_fields = def.field_count();
+        let ram = self.ctx.ram.clone();
+        let inst = Instance::new(&ram, def.clone(), vec![Value::Null; n_fields])?;
+        let this = Value::Instance(inst.clone());
+        // Field initialisation, root class first.
+        let mut chain = self.chain(c);
+        chain.reverse();
+        let mut index = 0;
+        let prog = self.prog;
+        for k in chain {
+            for fd in &prog.classes[k].fields {
+                let v = match &fd.init {
+                    Some(e) => {
+                        let mut frame = Frame::new(0, Rc::new(Vec::new()), this.clone(), Some(k));
+                        let v = self.eval(e, &mut frame)?;
+                        self.convert(v, &fd.init_conv)?
+                    }
+                    None => {
+                        if fd.default.is_null() && self.ctx.v(5) {
+                            self.type_default(&fd.conv, false)?
+                        } else {
+                            fd.default.clone()
+                        }
+                    }
+                };
+                inst.set(index, v);
+                index += 1;
+            }
+        }
+        self.run_constructor(c, &this, args)?;
+        Ok(this)
+    }
+
+    /// Selects and runs the constructor of `c` for `args` on `this` (arity `n`, `n-1`, … 0).
+    fn run_constructor(&mut self, c: ClassIdx, this: &Value, args: Vec<Value>) -> R<()> {
+        let n = args.len();
+        for k in (0..=n).rev() {
+            for dc in self.chain(c) {
+                let found = self.prog.classes[dc]
+                    .constructors
+                    .iter()
+                    .find(|m| m.min <= k && k <= m.max)
+                    .cloned();
+                if let Some(m) = found {
+                    let mut args = args;
+                    args.truncate(k);
+                    self.ctor_body(dc, &m, this, args)?;
+                    return Ok(());
+                }
+                if !self.prog.classes[dc].constructors.is_empty() {
+                    break;
+                }
+            }
+        }
+        // Implicit 0-ary constructor: the parent's 0-ary constructor.
+        if let Some(p) = self.prog.classes[c].parent {
+            self.run_constructor(p, this, Vec::new())?;
+        }
+        Ok(())
+    }
+
+    fn ctor_body(&mut self, dc: ClassIdx, m: &MethodDef, this: &Value, args: Vec<Value>) -> R<()> {
+        let func = &self.prog.funcs[m.func];
+        // v5 skips the implicit parent call when the body calls `super(…)`.
+        let explicit_super = func
+            .body
+            .iter()
+            .any(|s| matches!(s, Stmt::Expr(Expr::Call(Callee::SuperCtor(_), _), _)));
+        if let Some(p) = self.prog.classes[dc].parent
+            && !(self.ctx.v(5) && explicit_super)
+        {
+            self.run_constructor(p, this, Vec::new())?;
+        }
+        self.pending_ctor = true;
+        self.invoke(
+            m.func,
+            args,
+            this.clone(),
+            Some(dc),
+            Rc::new(Vec::new()),
+            true,
+        )?;
+        Ok(())
+    }
+}
+
+fn method_sig(name: &str, n: usize) -> String {
+    let xs = vec!["x"; n];
+    format!("{name}({})", xs.join(", "))
+}
+
+/// The foreach iteration loop (semantics §6.3).
+fn foreach_steps(
+    vm: &mut Vm<'_>,
+    key: Option<&Place>,
+    value: &Place,
+    c: Value,
+    body: &[Stmt],
+    f: &mut Frame,
+) -> R<Flow> {
+    let step = |vm: &mut Vm<'_>, k: Value, v: Value, f: &mut Frame| -> R<Option<Flow>> {
+        vm.ctx.charge(1)?;
+        if let Some(kp) = key {
+            vm.write_simple(kp, f, k)?;
+        }
+        vm.write_simple(value, f, v)?;
+        match vm.exec_block(body, f)? {
+            Flow::Break => Ok(Some(Flow::Normal)),
+            Flow::Return(v) => Ok(Some(Flow::Return(v))),
+            _ => Ok(None),
+        }
+    };
+    match c {
+        Value::Array(a) => {
+            let mut i = 0usize;
+            while i < a.len() {
+                let v = a.get(i).unwrap_or_default();
+                if let Some(fl) = step(vm, Value::Int(i as i64), v, f)? {
+                    return Ok(fl);
+                }
+                i += 1;
+            }
+        }
+        Value::Map(m) => {
+            let mut cur = MapCursor::new(m);
+            while let Some((k, v)) = cur.next_entry()? {
+                if let Some(fl) = step(vm, k, v, f)? {
+                    return Ok(fl);
+                }
+            }
+        }
+        Value::Set(s) => {
+            let mut cur = SetCursor::new(s);
+            let mut i = 0i64;
+            while let Some(v) = cur.next_value()? {
+                if let Some(fl) = step(vm, Value::Int(i), v, f)? {
+                    return Ok(fl);
+                }
+                i += 1;
+            }
+        }
+        Value::Interval(iv) => match iv.bounds {
+            Bounds::Int(..) => {
+                let (Some(mut x), Some(last)) = (iv.first_int(), iv.last_int()) else {
+                    return Ok(Flow::Normal);
+                };
+                let unbounded = !iv.is_right_bounded();
+                let mut k = 0i64;
+                while unbounded || x <= last {
+                    if let Some(fl) = step(vm, Value::Int(k), Value::Int(x), f)? {
+                        return Ok(fl);
+                    }
+                    x = x.wrapping_add(1);
+                    k += 1;
+                }
+            }
+            Bounds::Real(a, b) => {
+                let mut x = if iv.left_closed { a } else { a + 1.0 };
+                let mut k = 0i64;
+                loop {
+                    let ok = if iv.right_closed { x <= b } else { x < b };
+                    if !ok {
+                        break;
+                    }
+                    if let Some(fl) = step(vm, Value::Int(k), Value::Real(x), f)? {
+                        return Ok(fl);
+                    }
+                    x += 1.0;
+                    k += 1;
+                }
+            }
+        },
+        _ => {}
+    }
+    Ok(Flow::Normal)
+}
+
+impl Host for Vm<'_> {
+    fn ctx(&mut self) -> &mut Ctx {
+        &mut self.ctx
+    }
+
+    fn call(&mut self, f: &Value, args: &[Value]) -> Result<Value, RuntimeError> {
+        self.call_value(f, args.to_vec())
+    }
+
+    fn call_string_method(&mut self, instance: &Value) -> Result<Option<Value>, RuntimeError> {
+        let Value::Instance(inst) = instance else {
+            return Ok(None);
+        };
+        let Some(ci) = Self::class_idx(&inst.class) else {
+            return Ok(None);
+        };
+        match self.find_method(ci, "string", 0, false) {
+            Some((dc, m)) => {
+                let v = self.invoke(
+                    m.func,
+                    Vec::new(),
+                    instance.clone(),
+                    Some(dc),
+                    Rc::new(Vec::new()),
+                    true,
+                )?;
+                Ok(Some(v))
+            }
+            None => Ok(None),
+        }
+    }
+}
+
+/// Cast check of a value read from a typed container (a Java cast: null passes).
+fn check_kind(v: &Value, conv: &Conv) -> R<()> {
+    let ok = match (conv, v) {
+        (_, Value::Null) => true,
+        (Conv::Int(_), Value::Int(_))
+        | (Conv::Real(_), Value::Real(_))
+        | (Conv::Bool(_), Value::Bool(_))
+        | (Conv::Str(_), Value::Str(_))
+        | (Conv::Big(_), Value::Big(_)) => true,
+        (Conv::Int(_) | Conv::Real(_) | Conv::Bool(_) | Conv::Str(_) | Conv::Big(_), _) => false,
+        _ => true,
+    };
+    if ok {
+        Ok(())
+    } else {
+        let to = match conv {
+            Conv::Int(_) => "integer",
+            Conv::Real(_) => "real",
+            Conv::Bool(_) => "boolean",
+            Conv::Str(_) => "string",
+            _ => "big_integer",
+        };
+        Err(fatal_cast(v, to))
+    }
+}
+
+fn conv_nullable(c: &Conv) -> bool {
+    match c {
+        Conv::None | Conv::Null => true,
+        Conv::Int(n)
+        | Conv::Real(n)
+        | Conv::Bool(n)
+        | Conv::Big(n)
+        | Conv::Str(n)
+        | Conv::Array(n, _)
+        | Conv::Map(n, ..)
+        | Conv::Set(n, _)
+        | Conv::Interval(n)
+        | Conv::Object(n)
+        | Conv::Function(n)
+        | Conv::ClassValue(n)
+        | Conv::Instance(n, _) => *n,
+    }
+}
+
+fn conv_name(c: &Conv, classes: &[Class]) -> Option<String> {
+    Some(match c {
+        Conv::None | Conv::Null => return None,
+        Conv::Int(_) => "integer".into(),
+        Conv::Real(_) => "real".into(),
+        Conv::Bool(_) => "boolean".into(),
+        Conv::Big(_) => "big_integer".into(),
+        Conv::Str(_) => "string".into(),
+        Conv::Array(..) => "Array".into(),
+        Conv::Map(..) => "Map".into(),
+        Conv::Set(..) => "Set".into(),
+        Conv::Interval(_) => "Interval".into(),
+        Conv::Object(_) => "Object".into(),
+        Conv::Function(_) => "Function".into(),
+        Conv::ClassValue(_) => "Class".into(),
+        Conv::Instance(_, k) => classes[*k].name.clone(),
+    })
+}

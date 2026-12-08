@@ -4,7 +4,7 @@
 //! target. Spec §3 (Open): HotSpot intrinsics may differ from fdlibm by ≤ 1 ulp.
 
 use num_bigint::{BigInt, BigUint};
-use num_traits::{Signed, ToPrimitive, Zero};
+use num_traits::{Signed, Zero};
 
 use crate::bigops::{self, MAX_BIG_BITS};
 use crate::ctx::Host;
@@ -68,13 +68,13 @@ fn java_max(a: f64, b: f64) -> f64 {
 fn min_max(h: &mut dyn Host, args: &[Value], is_min: bool) -> Result<Value, RuntimeError> {
     match (arg(args, 0), arg(args, 1)) {
         (Value::Int(a), Value::Int(b)) => Ok(Value::Int(if is_min { a.min(b) } else { a.max(b) })),
-        (Value::Big(a), Value::Big(b)) => {
-            let pick_a = if is_min {
-                a.value <= b.value
-            } else {
-                a.value >= b.value
-            };
-            Ok(Value::Big(if pick_a { a } else { b }))
+        // Oracle: with a big operand, both are converted (`C(4)` per non-big operand) and the
+        // result is a new big integer (`C(4)`): `max(5L, 3L)` costs 4 more than its literals.
+        (x, y) if matches!(x, Value::Big(_)) || matches!(y, Value::Big(_)) => {
+            let a = crate::convert::to_big(h.ctx(), &x)?;
+            let b = crate::convert::to_big(h.ctx(), &y)?;
+            let pick_a = if is_min { a <= b } else { a >= b };
+            bigops::make(h.ctx(), if pick_a { a } else { b })
         }
         _ => r2(h, args, if is_min { java_min } else { java_max }),
     }
@@ -272,12 +272,10 @@ pub fn round(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
 
 /// `pow(base, exp)`: two big integers → exact power, otherwise `Math.pow` on reals.
 pub fn pow(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
-    if let (Value::Big(b), Value::Big(e)) = (arg(args, 0), arg(args, 1)) {
-        if e.value.is_negative() {
-            return bigops::make(h.ctx(), BigInt::zero());
-        }
-        let e = e.value.to_u32().unwrap_or(u32::MAX).min(i32::MAX as u32);
-        return bigops::pow(h.ctx(), &b.value, e);
+    // Oracle: with a big operand, `pow` is the `**` operator (`pow(2L, 10)` is `1024`).
+    let (x, y) = (arg(args, 0), arg(args, 1));
+    if matches!(x, Value::Big(_)) || matches!(y, Value::Big(_)) {
+        return crate::operators::pow(h.ctx(), &x, &y);
     }
     r2(h, args, java_pow)
 }
@@ -566,6 +564,8 @@ pub fn to_fixed(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError>
             } else {
                 format!("{i}.{}", zeros(digits))
             };
+            // Oracle: integers pay the decimal formatting too (`toFixed(1, 2)` costs 41).
+            h.ctx().charge(s.len() as i64 / 3)?;
             Ok(Value::from(s.as_str()))
         }
         Value::Big(b) => {
@@ -574,6 +574,7 @@ pub fn to_fixed(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError>
             } else {
                 format!("{}.{}", b.value, zeros(digits))
             };
+            h.ctx().charge(s.len() as i64 / 3)?;
             Ok(Value::from(s.as_str()))
         }
         _ => {

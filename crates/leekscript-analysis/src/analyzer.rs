@@ -1,0 +1,3642 @@
+//! The analysis walk: scopes, resolution, types and diagnostics (spec syntax §7, §9).
+
+use std::collections::HashMap;
+
+use leekscript_runtime::stdlib::{self, Lookup};
+use leekscript_syntax::ast::*;
+use leekscript_syntax::{Diagnostic, ErrorCode, Severity, Span};
+
+use crate::signatures;
+use crate::types::{ArithOp, Cast, ClassRef, FnType, Type, arith_result, numeric_castable};
+use crate::*;
+
+/// Program-level names (main block): built-in classes, user classes, functions, globals.
+#[derive(Debug, Clone, Copy)]
+enum ProgName {
+    Builtin(&'static str),
+    Class(ClassId),
+    Function(FuncId),
+    Global(GlobalId),
+}
+
+struct Scope {
+    vars: Vec<(String, VarId)>,
+}
+
+#[derive(Clone)]
+struct FCtx {
+    func: FuncId,
+    /// Index of this function's first scope in `scopes`.
+    scope_base: usize,
+    kind: FuncKind,
+}
+
+/// Class context of the code being analysed.
+#[derive(Clone, Copy)]
+struct ClassCtx {
+    class: ClassId,
+    is_static: bool,
+    in_constructor: bool,
+}
+
+/// Language constants known to the analysis (stdlib §14.2).
+const CONSTANTS: &[&str] = &[
+    "PI",
+    "E",
+    "Infinity",
+    "NaN",
+    "SORT_ASC",
+    "SORT_DESC",
+    "COLOR_RED",
+    "COLOR_GREEN",
+    "COLOR_BLUE",
+    "TYPE_NULL",
+    "TYPE_NUMBER",
+    "TYPE_BOOLEAN",
+    "TYPE_STRING",
+    "TYPE_ARRAY",
+    "TYPE_FUNCTION",
+    "TYPE_CLASS",
+    "TYPE_OBJECT",
+    "TYPE_MAP",
+    "TYPE_SET",
+    "TYPE_INTERVAL",
+    "INSTRUCTIONS_LIMIT",
+    "OPERATIONS_LIMIT",
+    "CELL_EMPTY",
+    "CELL_PLAYER",
+    "CELL_OBSTACLE",
+];
+
+pub(crate) struct Analyzer<'s> {
+    src: &'s str,
+    version: u32,
+    strict: bool,
+    pre: Vec<Diagnostic>,
+    diags: Vec<Diagnostic>,
+    out: Analysis,
+    scopes: Vec<Scope>,
+    fstack: Vec<FCtx>,
+    class_ctx: Option<ClassCtx>,
+    prog: HashMap<String, ProgName>,
+    /// Globals declared (executed) so far in the main block, for nothing but bookkeeping.
+    deprecated_vars: Vec<VarId>,
+    deprecated_globals: Vec<GlobalId>,
+    /// Annotations of the variables (by id) for `@unused`.
+    unused_ok_vars: Vec<VarId>,
+    unused_ok_globals: Vec<GlobalId>,
+    /// Expected return type stack (`None` = no check).
+    ret_stack: Vec<Option<Type>>,
+    /// Types returned by the named function being analysed (v5 inference).
+    returned: Vec<Vec<Type>>,
+    /// The member expression being analysed is the callee of a call.
+    method_callee: bool,
+    /// The static field being checked is called (`A.f()`).
+    static_call_access: bool,
+    /// Functions sharing a name (v5 overloading).
+    overloads: HashMap<String, Vec<FuncId>>,
+    /// Inside a v5 `@tailrec` function / nothing else needed.
+    externals: &'s dyn Fn(&str) -> Option<(usize, usize)>,
+}
+
+fn no_externals(_: &str) -> Option<(usize, usize)> {
+    None
+}
+
+impl<'s> Analyzer<'s> {
+    pub(crate) fn new(src: &'s str, version: u32, strict: bool) -> Self {
+        Analyzer {
+            src,
+            version,
+            strict,
+            pre: Vec::new(),
+            diags: Vec::new(),
+            out: Analysis::default(),
+            scopes: Vec::new(),
+            fstack: Vec::new(),
+            class_ctx: None,
+            prog: HashMap::new(),
+            deprecated_vars: Vec::new(),
+            deprecated_globals: Vec::new(),
+            unused_ok_vars: Vec::new(),
+            unused_ok_globals: Vec::new(),
+            ret_stack: Vec::new(),
+            returned: Vec::new(),
+            method_callee: false,
+            overloads: HashMap::new(),
+            static_call_access: false,
+            externals: &no_externals,
+        }
+    }
+
+    /// Sets the resolver of external (host) functions: name → (min, max) arity.
+    pub(crate) fn with_externals(mut self, f: &'s dyn Fn(&str) -> Option<(usize, usize)>) -> Self {
+        self.externals = f;
+        self
+    }
+
+    fn v5(&self) -> bool {
+        self.version >= 5
+    }
+
+    fn text(&self, span: Span) -> String {
+        self.src
+            .get(span.range())
+            .map(str::to_string)
+            .unwrap_or_default()
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Diagnostics
+
+    fn pre_err(&mut self, code: ErrorCode, span: Span, params: Vec<String>) {
+        self.pre
+            .push(Diagnostic::error(code, span).with_params(params));
+    }
+
+    fn pre_warn(&mut self, code: ErrorCode, span: Span, params: Vec<String>) {
+        self.pre
+            .push(Diagnostic::warning(code, span).with_params(params));
+    }
+
+    fn err(&mut self, code: ErrorCode, span: Span, params: Vec<String>) {
+        self.diags
+            .push(Diagnostic::error(code, span).with_params(params));
+    }
+
+    fn warn(&mut self, code: ErrorCode, span: Span, params: Vec<String>) {
+        self.diags
+            .push(Diagnostic::warning(code, span).with_params(params));
+    }
+
+    fn diag(&mut self, error: bool, code: ErrorCode, span: Span, params: Vec<String>) {
+        self.diags.push(Diagnostic {
+            code,
+            severity: if error {
+                Severity::Error
+            } else {
+                Severity::Warning
+            },
+            span,
+            params,
+        });
+    }
+
+    fn ty(&self, t: &Type) -> String {
+        t.display(&self.out)
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Entry
+
+    pub(crate) fn run(mut self, program: &Program) -> Analysis {
+        self.out.strict_container_elements = self.strict && self.v5();
+        // Main function.
+        self.new_func(FuncKind::Main, String::new(), None);
+        self.register(program);
+        self.fstack.push(FCtx {
+            func: 0,
+            scope_base: 0,
+            kind: FuncKind::Main,
+        });
+        self.scopes.push(Scope { vars: Vec::new() });
+        self.ret_stack.push(None);
+        // Classes, then functions, then the main body (spec syntax §7.2).
+        let top = top_level(&program.statements);
+        for s in &top {
+            if let StmtKind::Class(c) = &s.kind {
+                self.analyze_class(c);
+            }
+        }
+        for s in &top {
+            if let StmtKind::Function(f) = &s.kind {
+                self.analyze_function(f);
+            }
+        }
+        self.stmts(&program.statements);
+        self.end_scope();
+        // Unused globals and functions (strict, end of the main block).
+        if self.strict {
+            for g in 0..self.out.globals.len() {
+                let info = &self.out.globals[g];
+                if info.uses == 0
+                    && !info.name.starts_with('_')
+                    && !self.unused_ok_globals.contains(&g)
+                {
+                    let name = info.name.clone();
+                    self.warn(ErrorCode::UnusedVariable, Span::default(), vec![name]);
+                }
+            }
+            for f in 1..self.out.funcs.len() {
+                let info = &self.out.funcs[f];
+                if info.kind == FuncKind::Named
+                    && info.uses == 0
+                    && !info.name.starts_with('_')
+                    && !info.annotations.iter().any(|a| a == "unused")
+                {
+                    let name = info.name.clone();
+                    self.warn(ErrorCode::UnusedFunction, Span::default(), vec![name]);
+                }
+            }
+        }
+        let mut diagnostics = self.pre;
+        diagnostics.extend(self.diags);
+        self.out.diagnostics = diagnostics;
+        self.out
+    }
+
+    fn new_func(&mut self, kind: FuncKind, name: String, parent: Option<FuncId>) -> FuncId {
+        self.out.funcs.push(FuncInfo {
+            kind,
+            name,
+            parent,
+            params: Vec::new(),
+            slots: 0,
+            captures: Vec::new(),
+            ret: Type::Any,
+            ret_declared: false,
+            min_args: 0,
+            max_args: 0,
+            annotations: Vec::new(),
+            uses: 0,
+        });
+        self.out.funcs.len() - 1
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Registration (hoisting)
+
+    fn register(&mut self, program: &Program) {
+        let top = top_level(&program.statements);
+        // Built-in classes.
+        for &b in types::BUILTIN_CLASSES {
+            if types::is_builtin_class(b, self.version) {
+                self.prog.insert(b.to_string(), ProgName::Builtin(b));
+            }
+        }
+        // User classes.
+        for s in &top {
+            if let StmtKind::Class(c) = &s.kind {
+                let id = self.out.classes.len();
+                let init_func = self.out.funcs.len();
+                self.new_func(FuncKind::Method(id), "<init>".into(), None);
+                let static_init_func =
+                    self.new_func(FuncKind::StaticMethod(id), "<static>".into(), None);
+                self.out.classes.push(ClassInfo {
+                    name: c.name.name.clone(),
+                    parent: None,
+                    builtin_parent: None,
+                    fields: Vec::new(),
+                    static_fields: Vec::new(),
+                    methods: Vec::new(),
+                    static_methods: Vec::new(),
+                    constructors: Vec::new(),
+                    init_func,
+                    static_init_func,
+                });
+                self.out.class_names.insert(c.name.name.clone(), id);
+                self.prog.insert(c.name.name.clone(), ProgName::Class(id));
+            }
+        }
+        // Functions.
+        for s in &top {
+            if let StmtKind::Function(f) = &s.kind {
+                let id = self.new_func(FuncKind::Named, f.name.name.clone(), None);
+                self.out.func_nodes.insert(NodeId::of(&**f), id);
+                let (min, max) = arity(&f.params);
+                let info = &mut self.out.funcs[id];
+                info.min_args = min;
+                info.max_args = max;
+                info.annotations = f.annotations.iter().map(|a| a.name.name.clone()).collect();
+                if !self.out.function_names.contains_key(&f.name.name) {
+                    self.out.function_names.insert(f.name.name.clone(), id);
+                }
+                self.overloads
+                    .entry(f.name.name.clone())
+                    .or_default()
+                    .push(id);
+                self.prog
+                    .insert(f.name.name.clone(), ProgName::Function(id));
+            }
+        }
+        // v5 module variables (`export var x`) behave like globals.
+        for st in &program.statements {
+            if let StmtKind::Export(ExportDecl::Decl(inner)) = &st.kind
+                && let StmtKind::Var(v) = &inner.kind
+            {
+                let declared = match &v.kind {
+                    DeclKind::Typed(t) => Some(self.type_of_expr(t)),
+                    DeclKind::Var(_) => None,
+                };
+                for item in &v.items {
+                    let id = self.out.globals.len();
+                    self.out.globals.push(GlobalInfo {
+                        name: item.name.name.clone(),
+                        declared: declared.clone(),
+                        ty: declared.clone().unwrap_or(Type::Any),
+                        uses: 0,
+                    });
+                    self.unused_ok_globals.push(id);
+                    self.out.global_decls.insert(NodeId::of(item), id);
+                    self.prog
+                        .insert(item.name.name.clone(), ProgName::Global(id));
+                }
+            }
+        }
+        // Globals.
+        for s in &top {
+            if let StmtKind::Global(g) = &s.kind {
+                for item in &g.items {
+                    if self.prog_global(&item.name.name).is_some() {
+                        // Duplicate: reported by the parser's first pass.
+                        let id = self.prog_global(&item.name.name).unwrap_or(0);
+                        self.out.global_decls.insert(NodeId::of(item), id);
+                        continue;
+                    }
+                    let id = self.out.globals.len();
+                    self.out.globals.push(GlobalInfo {
+                        name: item.name.name.clone(),
+                        declared: None,
+                        ty: Type::Any,
+                        uses: 0,
+                    });
+                    if g.annotations.iter().any(|a| a.name.name == "deprecated") {
+                        self.deprecated_globals.push(id);
+                    }
+                    if g.annotations.iter().any(|a| a.name.name == "unused") {
+                        self.unused_ok_globals.push(id);
+                    }
+                    self.out.global_decls.insert(NodeId::of(item), id);
+                    self.prog
+                        .insert(item.name.name.clone(), ProgName::Global(id));
+                }
+            }
+        }
+        // Class parents, then members (types may refer to any class).
+        for s in &top {
+            if let StmtKind::Class(c) = &s.kind {
+                let id = self.out.class_names[&c.name.name];
+                if let Some(p) = &c.extends {
+                    match self.prog.get(&p.name).copied() {
+                        Some(ProgName::Class(pid)) => {
+                            // Cycle check (spec syntax §7.7 rule 2).
+                            let mut cur = Some(pid);
+                            let mut cycle = false;
+                            let mut guard = 0;
+                            while let Some(x) = cur {
+                                if x == id {
+                                    cycle = true;
+                                    break;
+                                }
+                                guard += 1;
+                                if guard > 100 {
+                                    break;
+                                }
+                                cur = self.out.classes[x].parent;
+                            }
+                            if cycle {
+                                self.pre_err(ErrorCode::ExtendsLoop, p.span, vec![]);
+                            } else {
+                                self.out.classes[id].parent = Some(pid);
+                            }
+                        }
+                        Some(ProgName::Builtin(b)) => {
+                            self.out.classes[id].builtin_parent = Some(b.to_string());
+                        }
+                        _ => {
+                            self.pre_err(
+                                ErrorCode::UnknownVariableOrFunction,
+                                p.span,
+                                vec![p.name.clone()],
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        for s in &top {
+            if let StmtKind::Class(c) = &s.kind {
+                let id = self.out.class_names[&c.name.name];
+                self.register_members(c, id);
+            }
+        }
+        // Function signatures (types may refer to classes).
+        for s in &top {
+            if let StmtKind::Function(f) = &s.kind {
+                let id = self.out.func_nodes[&NodeId::of(&**f)];
+                let ret = match &f.ret {
+                    Some(ReturnSpec::Type(t)) => Some(self.type_of_expr(t)),
+                    Some(ReturnSpec::Guard { .. }) => Some(Type::Bool),
+                    None => None,
+                };
+                if let Some(r) = ret {
+                    self.out.funcs[id].ret = r;
+                    self.out.funcs[id].ret_declared = true;
+                }
+            }
+            if let StmtKind::Global(g) = &s.kind
+                && let Some(t) = &g.ty
+            {
+                let ty = self.type_of_expr(t);
+                for item in &g.items {
+                    if let Some(&id) = self.out.global_decls.get(&NodeId::of(item)) {
+                        self.out.globals[id].declared = Some(ty.clone());
+                        self.out.globals[id].ty = ty.clone();
+                    }
+                }
+            }
+        }
+    }
+
+    fn prog_global(&self, name: &str) -> Option<GlobalId> {
+        match self.prog.get(name) {
+            Some(ProgName::Global(g)) => Some(*g),
+            _ => None,
+        }
+    }
+
+    fn register_members(&mut self, c: &ClassDecl, id: ClassId) {
+        let v4 = self.version >= 4;
+        let mut ctor_ranges: Vec<(usize, usize)> = Vec::new();
+        for (i, m) in c.members.iter().enumerate() {
+            let access = m.access.map_or(Access::Public, |a| a.0);
+            let is_static = m.static_span.is_some();
+            let is_final = m.final_span.is_some();
+            match &m.kind {
+                MemberKind::Field { ty, name, .. } => {
+                    let declared = ty.as_ref().map(|t| self.type_of_expr(t));
+                    let info = FieldInfo {
+                        name: name.name.clone(),
+                        declared,
+                        access,
+                        is_final,
+                        member: i,
+                    };
+                    let cls = &self.out.classes[id];
+                    let exists = if is_static {
+                        cls.static_fields.iter().any(|f| f.name == name.name)
+                            || cls.static_methods.iter().any(|f| f.name == name.name)
+                    } else {
+                        cls.fields.iter().any(|f| f.name == name.name)
+                            || cls.methods.iter().any(|f| f.name == name.name)
+                    };
+                    if exists {
+                        self.pre_err(
+                            ErrorCode::FieldAlreadyExists,
+                            name.span,
+                            vec![name.name.clone()],
+                        );
+                        continue;
+                    }
+                    if is_static {
+                        self.out.classes[id].static_fields.push(info);
+                    } else {
+                        self.out.classes[id].fields.push(info);
+                    }
+                }
+                MemberKind::Method {
+                    ret, name, params, ..
+                } => {
+                    let kind = if is_static {
+                        FuncKind::StaticMethod(id)
+                    } else {
+                        FuncKind::Method(id)
+                    };
+                    let f = self.new_func(kind, name.name.clone(), None);
+                    self.out.func_nodes.insert(NodeId::of(m), f);
+                    let (min, max) = arity(params);
+                    self.out.funcs[f].min_args = min;
+                    self.out.funcs[f].max_args = max;
+                    self.out.funcs[f].annotations =
+                        m.annotations.iter().map(|a| a.name.name.clone()).collect();
+                    if let Some(r) = ret {
+                        let t = self.type_of_expr(r);
+                        self.out.funcs[f].ret = t;
+                        self.out.funcs[f].ret_declared = true;
+                    }
+                    // Duplicates (spec syntax §9.3 rule 2).
+                    let cls = &self.out.classes[id];
+                    let other_kind = if is_static {
+                        &cls.methods
+                    } else {
+                        &cls.static_methods
+                    };
+                    let same_kind = if is_static {
+                        &cls.static_methods
+                    } else {
+                        &cls.methods
+                    };
+                    if other_kind.iter().any(|x| x.name == name.name) {
+                        self.pre_err(ErrorCode::DuplicatedMethod, name.span, vec![]);
+                    } else if same_kind
+                        .iter()
+                        .any(|x| x.name == name.name && x.min <= max && min <= x.max)
+                    {
+                        if v4 {
+                            self.pre_err(ErrorCode::DuplicatedMethod, name.span, vec![]);
+                        } else {
+                            self.pre_warn(ErrorCode::DuplicatedMethod, name.span, vec![]);
+                        }
+                    }
+                    let info = MethodInfo {
+                        name: name.name.clone(),
+                        access,
+                        func: f,
+                        min,
+                        max,
+                        member: i,
+                    };
+                    if is_static {
+                        self.out.classes[id].static_methods.push(info);
+                    } else {
+                        self.out.classes[id].methods.push(info);
+                    }
+                }
+                MemberKind::Constructor { params, .. } => {
+                    let f = self.new_func(FuncKind::Constructor(id), "constructor".into(), None);
+                    self.out.func_nodes.insert(NodeId::of(m), f);
+                    let (min, max) = arity(params);
+                    self.out.funcs[f].min_args = min;
+                    self.out.funcs[f].max_args = max;
+                    self.out.funcs[f].ret = Type::Void;
+                    if ctor_ranges.iter().any(|&(a, b)| a <= max && min <= b) {
+                        if v4 {
+                            self.pre_err(ErrorCode::DuplicatedConstructor, c.name.span, vec![]);
+                        } else {
+                            self.pre_warn(ErrorCode::DuplicatedConstructor, c.name.span, vec![]);
+                        }
+                    }
+                    ctor_ranges.push((min, max));
+                    self.out.classes[id].constructors.push(MethodInfo {
+                        name: "constructor".into(),
+                        access,
+                        func: f,
+                        min,
+                        max,
+                        member: i,
+                    });
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Types
+
+    pub(crate) fn type_of_expr(&mut self, t: &TypeExpr) -> Type {
+        match &t.kind {
+            TypeKind::Null => Type::Null,
+            TypeKind::Named(n) => self.named_type(n),
+            TypeKind::Array(e) => Type::Array(Box::new(
+                e.as_ref().map_or(Type::Any, |e| self.type_of_expr(e)),
+            )),
+            TypeKind::Set(e) => Type::Set(Box::new(
+                e.as_ref().map_or(Type::Any, |e| self.type_of_expr(e)),
+            )),
+            TypeKind::Map(kv) => match kv {
+                Some((k, v)) => {
+                    let k = self.type_of_expr(k);
+                    let v = self.type_of_expr(v);
+                    Type::Map(Box::new(k), Box::new(v))
+                }
+                None => Type::any_map(),
+            },
+            TypeKind::Function {
+                explicit,
+                params,
+                ret,
+            } => {
+                if !explicit {
+                    return Type::any_function();
+                }
+                let params: Vec<Type> = params.iter().map(|p| self.type_of_expr(p)).collect();
+                let ret = ret.as_ref().map_or(Type::Any, |r| self.type_of_expr(r));
+                Type::Function(Box::new(FnType {
+                    min: params.len(),
+                    max: params.len(),
+                    params,
+                    ret,
+                }))
+            }
+            TypeKind::Generic { name, .. } => self.named_type(name),
+            TypeKind::Nullable(inner) => self.type_of_expr(inner).nullable(),
+            TypeKind::Union(ms) => {
+                let ms = ms.iter().map(|m| self.type_of_expr(m)).collect();
+                Type::union(ms)
+            }
+        }
+    }
+
+    fn named_type(&self, n: &str) -> Type {
+        match n {
+            "any" => Type::Any,
+            "void" => Type::Void,
+            "boolean" | "Boolean" => Type::Bool,
+            "integer" | "Integer" => Type::Int,
+            "real" | "Real" => Type::Real,
+            "string" | "String" => Type::Str,
+            "big_integer" | "BigInteger" => Type::Big,
+            "Null" => Type::Null,
+            "Number" => Type::union(vec![Type::Int, Type::Real]),
+            "Object" => Type::Object,
+            "Class" => Type::ClassValue(None),
+            "Array" => Type::any_array(),
+            "Map" => Type::any_map(),
+            "Set" => Type::Set(Box::new(Type::Any)),
+            "Interval" => Type::Interval(Box::new(Type::Any)),
+            "Function" => Type::any_function(),
+            other => match self.out.class_names.get(other) {
+                Some(&c) => Type::Instance(c),
+                None => Type::Any,
+            },
+        }
+    }
+
+    fn set_type<T>(&mut self, node: &T, t: Type) -> Type {
+        self.out.types.insert(NodeId::of(node), t.clone());
+        t
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Scopes and variables
+
+    fn cur_func(&self) -> FuncId {
+        self.fstack.last().map_or(0, |f| f.func)
+    }
+
+    fn begin_scope(&mut self) {
+        self.scopes.push(Scope { vars: Vec::new() });
+    }
+
+    fn end_scope(&mut self) {
+        let Some(scope) = self.scopes.pop() else {
+            return;
+        };
+        if self.strict {
+            for (name, v) in scope.vars {
+                let info = &self.out.vars[v];
+                if info.uses == 0 && !name.starts_with('_') && !self.unused_ok_vars.contains(&v) {
+                    self.warn(ErrorCode::UnusedVariable, Span::default(), vec![name]);
+                }
+            }
+        }
+    }
+
+    /// Whether a local of that name is visible for a redeclaration test (spec syntax §7.4
+    /// rule 2): the scope chain, stopping after a named function's own scopes.
+    fn local_exists(&self, name: &str) -> bool {
+        for (fi, f) in self.fstack.iter().enumerate().rev() {
+            let end = self
+                .fstack
+                .get(fi + 1)
+                .map_or(self.scopes.len(), |n| n.scope_base);
+            for s in self.scopes[f.scope_base..end].iter().rev() {
+                if s.vars.iter().any(|(n, _)| n == name) {
+                    return true;
+                }
+            }
+            if f.kind == FuncKind::Named {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Declares a local. Checks name availability (spec syntax §7.6 rule 5).
+    fn declare(
+        &mut self,
+        name: &Ident,
+        kind: VarKind,
+        declared: Option<Type>,
+        check: bool,
+        foreach: bool,
+    ) -> VarId {
+        if check {
+            let program_name = matches!(
+                self.prog.get(&name.name),
+                Some(ProgName::Global(_) | ProgName::Function(_))
+            );
+            let class_name = matches!(
+                self.prog.get(&name.name),
+                Some(ProgName::Class(_) | ProgName::Builtin(_))
+            ) && !matches!(self.prog.get(&name.name), Some(ProgName::Builtin(_)))
+                // Class names live in the main block, invisible from named functions.
+                && !self.fstack.iter().any(|f| f.kind == FuncKind::Named);
+            // Oracle (v5): a foreach variable may shadow a function but not a global.
+            let global = matches!(self.prog.get(&name.name), Some(ProgName::Global(_)));
+            let taken = if self.v5() {
+                self.local_exists(&name.name) || class_name || (foreach && global)
+            } else {
+                program_name || class_name || self.local_exists(&name.name)
+            };
+            if taken {
+                self.pre_err(
+                    ErrorCode::VariableNameUnavailable,
+                    name.span,
+                    vec![name.name.clone()],
+                );
+            }
+        }
+        let func = self.cur_func();
+        let slot = self.out.funcs[func].slots;
+        self.out.funcs[func].slots += 1;
+        let ty = declared.clone().unwrap_or(Type::Any);
+        self.out.vars.push(VarInfo {
+            name: name.name.clone(),
+            func,
+            slot,
+            kind,
+            captured: false,
+            declared,
+            ty,
+            uses: 0,
+        });
+        let id = self.out.vars.len() - 1;
+        if let Some(s) = self.scopes.last_mut() {
+            s.vars.push((name.name.clone(), id));
+        }
+        id
+    }
+
+    /// Records that the current function uses variable `v` (captures across functions).
+    fn use_var(&mut self, v: VarId) {
+        let owner = self.out.vars[v].func;
+        let cur = self.cur_func();
+        if owner == cur {
+            return;
+        }
+        self.out.vars[v].captured = true;
+        for f in self.fstack.iter().rev() {
+            if f.func == owner {
+                break;
+            }
+            let caps = &mut self.out.funcs[f.func].captures;
+            if !caps.contains(&v) {
+                caps.push(v);
+            }
+        }
+    }
+
+    /// Looks a name up (spec syntax §7.3). Does not report unknown names.
+    fn lookup(&mut self, name: &str) -> Binding {
+        // Locals: walk functions down to the first boundary (named function / method).
+        let mut boundary_reached = false;
+        let mut in_main_chain = false;
+        for fi in (0..self.fstack.len()).rev() {
+            let f = self.fstack[fi].clone();
+            let end = self
+                .fstack
+                .get(fi + 1)
+                .map_or(self.scopes.len(), |n| n.scope_base);
+            let found = self.scopes[f.scope_base..end]
+                .iter()
+                .rev()
+                .find_map(|s| s.vars.iter().rev().find(|(n, _)| n == name).map(|x| x.1));
+            if let Some(v) = found {
+                return Binding::Local(v);
+            }
+            match f.kind {
+                FuncKind::Main => {
+                    in_main_chain = true;
+                    break;
+                }
+                FuncKind::Lambda | FuncKind::Anonymous => {}
+                _ => {
+                    boundary_reached = true;
+                    break;
+                }
+            }
+        }
+        let _ = (boundary_reached, in_main_chain);
+        if self.v5()
+            && let Some(b) = self.lookup_member(name)
+        {
+            return b;
+        }
+        if let Some(p) = self.prog.get(name).copied() {
+            return match p {
+                ProgName::Builtin(b) => Binding::BuiltinClass(b.to_string()),
+                ProgName::Class(c) => Binding::Class(c),
+                ProgName::Function(f) => Binding::Function(f),
+                ProgName::Global(g) => Binding::Global(g),
+            };
+        }
+        if !self.v5()
+            && let Some(b) = self.lookup_member(name)
+        {
+            return b;
+        }
+        if CONSTANTS.contains(&name) {
+            return Binding::Constant(name.to_string());
+        }
+        if stdlib::FUNCTIONS.iter().any(|d| d.name == name) || (self.externals)(name).is_some() {
+            return Binding::System(name.to_string());
+        }
+        Binding::Unknown
+    }
+
+    fn lookup_member(&self, name: &str) -> Option<Binding> {
+        let ctx = self.class_ctx?;
+        let chain = self.out.class_chain(ctx.class);
+        if !ctx.is_static {
+            for &c in &chain {
+                if self.out.classes[c].fields.iter().any(|f| f.name == name) {
+                    return Some(Binding::Field(c, name.to_string()));
+                }
+            }
+            for &c in &chain {
+                if self.out.classes[c].methods.iter().any(|f| f.name == name) {
+                    return Some(Binding::Method(c, name.to_string()));
+                }
+            }
+        }
+        for &c in &chain {
+            if self.out.classes[c]
+                .static_fields
+                .iter()
+                .any(|f| f.name == name)
+            {
+                return Some(Binding::StaticField(c, name.to_string()));
+            }
+        }
+        for &c in &chain {
+            if self.out.classes[c]
+                .static_methods
+                .iter()
+                .any(|f| f.name == name)
+            {
+                return Some(Binding::StaticMethod(c, name.to_string()));
+            }
+        }
+        None
+    }
+
+    fn field_info(
+        &self,
+        class: ClassId,
+        name: &str,
+        is_static: bool,
+    ) -> Option<(ClassId, FieldInfo)> {
+        for c in self.out.class_chain(class) {
+            let list = if is_static {
+                &self.out.classes[c].static_fields
+            } else {
+                &self.out.classes[c].fields
+            };
+            if let Some(f) = list.iter().find(|f| f.name == name) {
+                return Some((c, f.clone()));
+            }
+        }
+        None
+    }
+
+    fn method_info(
+        &self,
+        class: ClassId,
+        name: &str,
+        is_static: bool,
+    ) -> Vec<(ClassId, MethodInfo)> {
+        let mut out = Vec::new();
+        for c in self.out.class_chain(class) {
+            let list = if is_static {
+                &self.out.classes[c].static_methods
+            } else {
+                &self.out.classes[c].methods
+            };
+            for m in list.iter().filter(|m| m.name == name) {
+                out.push((c, m.clone()));
+            }
+        }
+        out
+    }
+
+    fn binding_type(&mut self, b: &Binding) -> Type {
+        match b {
+            Binding::Local(v) => self.out.vars[*v].ty.clone(),
+            Binding::Global(g) => self.out.globals[*g].ty.clone(),
+            Binding::Function(f) => {
+                let info = &self.out.funcs[*f];
+                Type::Function(Box::new(FnType {
+                    params: vec![Type::Any; info.max_args],
+                    min: info.min_args,
+                    max: info.max_args,
+                    ret: info.ret.clone(),
+                }))
+            }
+            Binding::System(name) => {
+                let (min, max) = stdlib::FUNCTIONS
+                    .iter()
+                    .find(|d| d.name == name)
+                    .map_or((0, 0), |d| (d.min_args, d.max_args));
+                Type::Function(Box::new(FnType {
+                    params: vec![Type::Any; max],
+                    min,
+                    max,
+                    ret: Type::Any,
+                }))
+            }
+            Binding::Class(c) => Type::ClassValue(Some(ClassRef::User(*c))),
+            Binding::BuiltinClass(_) => Type::ClassValue(None),
+            Binding::Constant(n) => match n.as_str() {
+                "PI" | "E" | "Infinity" | "NaN" => Type::Real,
+                _ => Type::Int,
+            },
+            Binding::Field(c, n) => self
+                .field_info(*c, n, false)
+                .and_then(|f| f.1.declared)
+                .unwrap_or(Type::Any),
+            Binding::StaticField(c, n) => self
+                .field_info(*c, n, true)
+                .and_then(|f| f.1.declared)
+                .unwrap_or(Type::Any),
+            Binding::Method(..) | Binding::StaticMethod(..) => Type::any_function(),
+            Binding::This => match self.class_ctx {
+                Some(c) => Type::Instance(c.class),
+                None => Type::Any,
+            },
+            Binding::ThisClass(c) => Type::ClassValue(Some(ClassRef::User(*c))),
+            Binding::Super(c) => match self.out.classes[*c].parent {
+                Some(p) => Type::ClassValue(Some(ClassRef::User(p))),
+                None => Type::Any,
+            },
+            Binding::Unknown => Type::Any,
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Classes and functions
+
+    fn analyze_class(&mut self, c: &ClassDecl) {
+        let id = self.out.class_names[&c.name.name];
+        // PRIVATE_CONSTRUCTOR: a user parent whose 0-ary constructor is private.
+        if let Some(p) = self.out.classes[id].parent {
+            let private = self.out.classes[p]
+                .constructors
+                .iter()
+                .any(|k| k.min == 0 && k.access == Access::Private);
+            if private {
+                let pname = self.out.classes[p].name.clone();
+                self.diag(
+                    self.strict,
+                    ErrorCode::PrivateConstructor,
+                    c.name.span,
+                    vec![pname],
+                );
+            }
+        }
+        // Overrides (spec syntax §9.3 rule 6, 7).
+        for m in &self.out.classes[id].methods.clone() {
+            let mut parent_method = None;
+            if let Some(p) = self.out.classes[id].parent {
+                for pc in self.out.class_chain(p) {
+                    if let Some(pm) = self.out.classes[pc]
+                        .methods
+                        .iter()
+                        .find(|x| x.name == m.name && x.min <= m.max && m.min <= x.max)
+                    {
+                        parent_method = Some(pm.clone());
+                        break;
+                    }
+                }
+            }
+            let member = &c.members[m.member];
+            let name_span = match &member.kind {
+                MemberKind::Method { name, .. } => name.span,
+                _ => member.span,
+            };
+            match parent_method {
+                Some(pm) => {
+                    let rank = |a: Access| match a {
+                        Access::Public => 0,
+                        Access::Protected => 1,
+                        Access::Private => 2,
+                    };
+                    if rank(m.access) > rank(pm.access) {
+                        let lvl = |a: Access| match a {
+                            Access::Public => "public",
+                            Access::Protected => "protected",
+                            Access::Private => "private",
+                        };
+                        self.diag(
+                            self.v5(),
+                            ErrorCode::OverriddenMethodNarrowerVisibility,
+                            name_span,
+                            vec![m.name.clone(), lvl(m.access).into(), lvl(pm.access).into()],
+                        );
+                    }
+                }
+                None => {
+                    if member.annotations.iter().any(|a| a.name.name == "override") {
+                        self.err(
+                            ErrorCode::AnnotationOverrideNoParent,
+                            name_span,
+                            vec![m.name.clone()],
+                        );
+                    }
+                }
+            }
+        }
+        for member in &c.members {
+            for a in &member.annotations {
+                if a.name.name == "todo" {
+                    let name = member_name(member);
+                    self.warn(ErrorCode::AnnotationTodo, a.name.span, vec![name]);
+                }
+            }
+        }
+        // Members in order.
+        for (i, member) in c.members.iter().enumerate() {
+            let is_static = member.static_span.is_some();
+            match &member.kind {
+                MemberKind::Field { ty, name, init } => {
+                    let func = if is_static {
+                        self.out.classes[id].static_init_func
+                    } else {
+                        self.out.classes[id].init_func
+                    };
+                    self.enter_class_func(id, func, is_static, false);
+                    if let Some(init) = init {
+                        let t = self.expr(init);
+                        if let Some(ty) = ty {
+                            let declared = self.type_of_expr(ty);
+                            let cast = declared.accepts(&t, &self.out);
+                            if cast > Cast::Upcast && cast != Cast::Equals {
+                                let incompatible = cast == Cast::Incompatible;
+                                let code = if incompatible {
+                                    ErrorCode::AssignmentIncompatibleType
+                                } else {
+                                    ErrorCode::DangerousConversionVariable
+                                };
+                                let params = vec![
+                                    self.text(init.span),
+                                    self.ty(&t),
+                                    name.name.clone(),
+                                    self.ty(&declared),
+                                ];
+                                self.diag(self.strict && incompatible, code, init.span, params);
+                            }
+                        }
+                    }
+                    self.leave_class_func();
+                }
+                MemberKind::Method {
+                    params,
+                    body,
+                    guard,
+                    ..
+                } => {
+                    let func = self.out.func_nodes[&NodeId::of(member)];
+                    self.enter_class_func(id, func, is_static, false);
+                    self.params(params, true);
+                    if let Some((p, _)) = guard {
+                        let _ = p;
+                    }
+                    let ret = if self.out.funcs[func].ret_declared {
+                        Some(self.out.funcs[func].ret.clone())
+                    } else {
+                        None
+                    };
+                    self.ret_stack.push(ret);
+                    self.stmts(&body.statements);
+                    self.ret_stack.pop();
+                    if self.v5()
+                        && member.annotations.iter().any(|a| a.name.name == "tailrec")
+                        && let MemberKind::Method { name, .. } = &member.kind
+                    {
+                        let mname = name.name.clone();
+                        self.check_tailrec(&body.statements, &|_| false, Some(&mname));
+                    }
+                    self.leave_class_func();
+                }
+                MemberKind::Constructor { params, body } => {
+                    let func = self.out.func_nodes[&NodeId::of(member)];
+                    self.enter_class_func(id, func, false, true);
+                    self.params(params, true);
+                    self.ret_stack.push(Some(Type::Void));
+                    self.stmts(&body.statements);
+                    self.ret_stack.pop();
+                    self.leave_class_func();
+                }
+            }
+            let _ = i;
+        }
+    }
+
+    fn enter_class_func(&mut self, class: ClassId, func: FuncId, is_static: bool, ctor: bool) {
+        self.class_ctx = Some(ClassCtx {
+            class,
+            is_static,
+            in_constructor: ctor,
+        });
+        let kind = self.out.funcs[func].kind;
+        self.fstack.push(FCtx {
+            func,
+            scope_base: self.scopes.len(),
+            kind,
+        });
+        self.begin_scope();
+    }
+
+    fn leave_class_func(&mut self) {
+        self.end_scope();
+        self.fstack.pop();
+        self.class_ctx = None;
+    }
+
+    fn params(&mut self, params: &[Param], method: bool) {
+        let func = self.cur_func();
+        let mut seen: Vec<String> = Vec::new();
+        let mut had_default = false;
+        let mut prev_span = None;
+        for p in params {
+            if seen.contains(&p.name.name) {
+                if method {
+                    self.pre_err(
+                        ErrorCode::DuplicatedArgument,
+                        p.name.span,
+                        vec![p.name.name.clone()],
+                    );
+                } else {
+                    self.pre_err(
+                        ErrorCode::ParameterNameUnavailable,
+                        p.name.span,
+                        vec![p.name.name.clone()],
+                    );
+                }
+            }
+            if p.default.is_none() && had_default {
+                if method {
+                    let span = prev_span.unwrap_or(p.span);
+                    self.pre_err(ErrorCode::DefaultArgumentNotEnd, span, vec![]);
+                } else {
+                    self.pre_err(ErrorCode::DefaultArgumentNotEnd, p.name.span, vec![]);
+                }
+            }
+            if p.default.is_some() {
+                had_default = true;
+            }
+            prev_span = Some(p.span);
+            seen.push(p.name.name.clone());
+            let declared = p.ty.as_ref().map(|t| self.type_of_expr(t));
+            if let Some(d) = &p.default {
+                let t = self.expr(d);
+                if let Some(pt) = &declared
+                    && !matches!(d.kind, ExprKind::Null)
+                    && pt.accepts(&t, &self.out) == Cast::Incompatible
+                {
+                    let params = vec![
+                        self.text(d.span),
+                        self.ty(&t),
+                        p.name.name.clone(),
+                        self.ty(pt),
+                    ];
+                    self.warn(ErrorCode::AssignmentIncompatibleType, d.span, params);
+                }
+            }
+            let v = self.declare(&p.name, VarKind::Param, declared, false, false);
+            self.out.decls.insert(NodeId::of(p), v);
+            self.out.funcs[func].params.push(v);
+        }
+    }
+
+    fn analyze_function(&mut self, f: &FunctionDecl) {
+        let id = self.out.func_nodes[&NodeId::of(f)];
+        for a in &f.annotations {
+            if a.name.name == "todo" {
+                self.warn(
+                    ErrorCode::AnnotationTodo,
+                    a.name.span,
+                    vec![f.name.name.clone()],
+                );
+            }
+        }
+        self.fstack.push(FCtx {
+            func: id,
+            scope_base: self.scopes.len(),
+            kind: FuncKind::Named,
+        });
+        self.begin_scope();
+        self.params(&f.params, false);
+        let ret = if self.out.funcs[id].ret_declared {
+            Some(self.out.funcs[id].ret.clone())
+        } else {
+            None
+        };
+        self.ret_stack.push(ret);
+        self.returned.push(Vec::new());
+        self.stmts(&f.body.statements);
+        let returned = self.returned.pop().unwrap_or_default();
+        self.ret_stack.pop();
+        self.end_scope();
+        self.fstack.pop();
+        if self.v5() && f.annotations.iter().any(|a| a.name.name == "tailrec") {
+            self.check_tailrec(
+                &f.body.statements,
+                &|b| matches!(b, Some(Binding::Function(x)) if *x == id),
+                None,
+            );
+        }
+        // v5 infers the return type of an untyped function from its `return`s.
+        if self.v5() && !self.out.funcs[id].ret_declared {
+            let mut ts = returned;
+            let ends_with_return = matches!(
+                f.body.statements.last().map(|s| &s.kind),
+                Some(StmtKind::Return(r)) if !r.optional
+            );
+            if !ends_with_return {
+                ts.push(Type::Null);
+            }
+            self.out.funcs[id].ret = Type::union(ts);
+        }
+    }
+
+    /// `@tailrec` (v5): every self-call must be the direct value of a `return`
+    /// (`ANNOTATION_TAILREC_NOT_TAIL` at the first offending call).
+    fn check_tailrec(
+        &mut self,
+        body: &[Stmt],
+        is_self: &dyn Fn(Option<&Binding>) -> bool,
+        method: Option<&str>,
+    ) {
+        let mut bad: Option<Span> = None;
+        let bindings = &self.out.bindings;
+        visit_stmts(body, &mut |e, tail| {
+            if let ExprKind::Call { callee, .. } = &e.kind {
+                let self_call = match &callee.kind {
+                    ExprKind::Ident(n) => {
+                        is_self(bindings.get(&NodeId::of(&**callee)))
+                            || method.is_some_and(|m| m == n)
+                    }
+                    ExprKind::Member { object, name, .. } => {
+                        matches!(object.kind, ExprKind::This)
+                            && method.is_some_and(|m| m == name.name)
+                    }
+                    _ => false,
+                };
+                if self_call && !tail && bad.is_none() {
+                    bad = Some(e.span);
+                }
+            }
+        });
+        if let Some(span) = bad {
+            self.err(ErrorCode::AnnotationTailrecNotTail, span, vec![]);
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Statements
+
+    fn stmts(&mut self, stmts: &[Stmt]) {
+        for s in stmts {
+            self.stmt(s);
+        }
+    }
+
+    fn body(&mut self, b: &Body) {
+        self.begin_scope();
+        match b {
+            Body::Block(block) => self.stmts(&block.statements),
+            Body::Single(s) => self.stmt(s),
+            Body::Empty(_) => {}
+        }
+        self.end_scope();
+    }
+
+    fn cond(&mut self, e: &Expr) {
+        self.expr(e);
+    }
+
+    fn stmt(&mut self, s: &Stmt) {
+        match &s.kind {
+            StmtKind::Empty
+            | StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Include(_)
+            | StmtKind::Import(_)
+            | StmtKind::Package(_)
+            | StmtKind::Depends(_) => {}
+            StmtKind::Expr(e) => {
+                self.expr(e);
+                // @nodiscard / @pure on a discarded call.
+                if let ExprKind::Call { callee, .. } = &e.kind
+                    && let Some(Binding::Function(f)) =
+                        self.out.bindings.get(&NodeId::of(&**callee))
+                {
+                    let info = &self.out.funcs[*f];
+                    if info
+                        .annotations
+                        .iter()
+                        .any(|a| a == "nodiscard" || a == "pure")
+                    {
+                        let name = info.name.clone();
+                        self.warn(ErrorCode::AnnotationNodiscard, e.span, vec![name]);
+                    }
+                }
+            }
+            StmtKind::Var(v) => self.var_decl(v),
+            StmtKind::Global(g) => self.global_decl(g),
+            StmtKind::Return(r) => self.return_stmt(r, s.span),
+            StmtKind::If(i) => self.if_stmt(i),
+            StmtKind::While(w) => {
+                self.cond(&w.cond);
+                self.body(&w.body);
+            }
+            StmtKind::DoWhile(d) => {
+                self.body(&d.body);
+                self.cond(&d.cond);
+            }
+            StmtKind::For(f) => {
+                self.expr(&f.init);
+                self.begin_scope();
+                self.for_binding(&f.binding, None);
+                self.cond(&f.cond);
+                self.expr(&f.incr);
+                self.body(&f.body);
+                self.end_scope();
+            }
+            StmtKind::ForIn(f) => {
+                let t = self.expr(&f.iterable);
+                self.foreach_checks(f, &t);
+                self.begin_scope();
+                let (kt, vt) = element_types(&t);
+                if let Some(k) = &f.key {
+                    self.for_binding(k, Some(kt));
+                }
+                self.for_binding(&f.value, Some(vt));
+                self.body(&f.body);
+                self.end_scope();
+            }
+            StmtKind::ForIt(f) => {
+                let t = self.expr(&f.iterable);
+                self.begin_scope();
+                let it = Ident {
+                    name: "it".into(),
+                    span: f.for_span,
+                };
+                let (_, vt) = element_types(&t);
+                let v = self.declare(&it, VarKind::Loop, None, true, true);
+                self.out.vars[v].ty = vt;
+                self.out.vars[v].uses += 1;
+                self.out.it_vars.insert(NodeId::of(f), v);
+                self.body(&f.body);
+                self.end_scope();
+            }
+            StmtKind::Switch(sw) => {
+                self.expr(&sw.subject);
+                for clause in &sw.clauses {
+                    for l in &clause.labels {
+                        if let SwitchLabel::Case(e) = l {
+                            self.expr(e);
+                        }
+                    }
+                    self.begin_scope();
+                    self.stmts(&clause.body);
+                    self.end_scope();
+                }
+            }
+            StmtKind::Block(b) => {
+                self.begin_scope();
+                self.stmts(&b.statements);
+                self.end_scope();
+            }
+            StmtKind::Function(f) => {
+                // Top-level functions are analysed before the main body; nested ones (an
+                // error already reported by the parser) are analysed in place.
+                if !self.out.func_nodes.contains_key(&NodeId::of(&**f)) {
+                    let id = self.new_func(FuncKind::Named, f.name.name.clone(), None);
+                    self.out.func_nodes.insert(NodeId::of(&**f), id);
+                    let (min, max) = arity(&f.params);
+                    self.out.funcs[id].min_args = min;
+                    self.out.funcs[id].max_args = max;
+                    let saved_class = self.class_ctx.take();
+                    self.analyze_function(f);
+                    self.class_ctx = saved_class;
+                }
+            }
+            StmtKind::Class(_) => {}
+            StmtKind::Export(e) => match e {
+                ExportDecl::Decl(inner) => {
+                    if let StmtKind::Var(v) = &inner.kind
+                        && v.items
+                            .iter()
+                            .all(|i| self.out.global_decls.contains_key(&NodeId::of(i)))
+                    {
+                        for item in &v.items {
+                            if let Some(init) = &item.init {
+                                self.expr(init);
+                            }
+                        }
+                    } else {
+                        self.stmt(inner);
+                    }
+                }
+                ExportDecl::From { .. } => {}
+            },
+        }
+    }
+
+    fn foreach_checks(&mut self, f: &ForInStmt, t: &Type) {
+        let it = t.iterable();
+        let text = self.text(f.iterable.span);
+        if f.key.is_none() {
+            if self.strict && it != Some(true) && !t.is_any() {
+                self.warn(
+                    ErrorCode::MayNotBeIterable,
+                    f.iterable.span,
+                    vec![text, self.ty(t)],
+                );
+            } else if it == Some(false) {
+                self.warn(ErrorCode::NotIterable, f.iterable.span, vec![self.ty(t)]);
+            }
+        } else {
+            if it == Some(false) {
+                self.diag(
+                    self.strict,
+                    ErrorCode::NotIterable,
+                    f.iterable.span,
+                    vec![self.ty(t)],
+                );
+            }
+            if self.strict && it != Some(true) && !t.is_any() {
+                self.warn(
+                    ErrorCode::MayNotBeIterable,
+                    f.iterable.span,
+                    vec![text, self.ty(t)],
+                );
+            }
+        }
+    }
+
+    fn for_binding(&mut self, b: &ForBinding, elem: Option<Type>) {
+        if let Some(r) = b.reference {
+            let _ = r;
+        }
+        match &b.decl {
+            ForDecl::None => {
+                let binding = self.lookup(&b.name.name);
+                match &binding {
+                    Binding::Local(v) => {
+                        let v = *v;
+                        self.use_var(v);
+                    }
+                    Binding::Global(_) => {}
+                    Binding::Field(..) | Binding::StaticField(..) => {
+                        self.pre_err(
+                            ErrorCode::VariableNameExpected,
+                            b.name.span,
+                            vec![b.name.name.clone()],
+                        );
+                    }
+                    _ => {
+                        self.pre_err(
+                            ErrorCode::UnknownVariableOrFunction,
+                            b.name.span,
+                            vec![b.name.name.clone()],
+                        );
+                    }
+                }
+                self.out.bindings.insert(NodeId::of(b), binding);
+            }
+            ForDecl::Var(_) | ForDecl::Typed(_) => {
+                let declared = match &b.decl {
+                    ForDecl::Typed(t) => Some(self.type_of_expr(t)),
+                    _ => None,
+                };
+                if let (Some(d), Some(e)) = (&declared, &elem)
+                    && d.accepts(e, &self.out) == Cast::Incompatible
+                {
+                    let params = vec![self.ty(e), self.ty(d)];
+                    self.warn(ErrorCode::IncompatibleType, b.name.span, params);
+                }
+                let foreach = elem.is_some();
+                let v = self.declare(&b.name, VarKind::Loop, declared.clone(), true, foreach);
+                if declared.is_none()
+                    && self.strict
+                    && let Some(e) = elem
+                {
+                    self.out.vars[v].ty = e;
+                }
+                // Loop variables count as used (their declaration is a use).
+                self.out.vars[v].uses += 1;
+                self.out.decls.insert(NodeId::of(b), v);
+            }
+        }
+    }
+
+    fn var_decl(&mut self, v: &VarDecl) {
+        let declared = match &v.kind {
+            DeclKind::Typed(t) => Some(self.type_of_expr(t)),
+            DeclKind::Var(_) => None,
+        };
+        let deprecated = v.annotations.iter().any(|a| a.name.name == "deprecated");
+        let unused = v.annotations.iter().any(|a| a.name.name == "unused");
+        for item in &v.items {
+            for a in &v.annotations {
+                if a.name.name == "todo" {
+                    self.warn(
+                        ErrorCode::AnnotationTodo,
+                        a.name.span,
+                        vec![item.name.name.clone()],
+                    );
+                }
+            }
+            // A lambda initialiser can refer to the variable itself (spec semantics §6.6.3).
+            let is_fn = item
+                .init
+                .as_ref()
+                .is_some_and(|e| matches!(e.kind, ExprKind::Lambda(_) | ExprKind::Function(_)));
+            let mut var = None;
+            if is_fn {
+                var = Some(self.declare(&item.name, VarKind::Local, declared.clone(), true, false));
+            }
+            let init_t = item.init.as_ref().map(|e| self.expr(e));
+            let id = match var {
+                Some(id) => id,
+                None => self.declare(&item.name, VarKind::Local, declared.clone(), true, false),
+            };
+            if deprecated {
+                self.deprecated_vars.push(id);
+            }
+            if unused {
+                self.unused_ok_vars.push(id);
+            }
+            self.out.decls.insert(NodeId::of(item), id);
+            if let (Some(init), Some(t)) = (&item.init, &init_t) {
+                if let Some(d) = &declared {
+                    self.check_decl_cast(d, t, init, &item.name.name);
+                } else if self.strict {
+                    self.out.vars[id].ty = t.clone();
+                }
+            }
+        }
+    }
+
+    fn check_decl_cast(&mut self, d: &Type, t: &Type, init: &Expr, name: &str) {
+        let cast = d.accepts(t, &self.out);
+        if cast == Cast::Incompatible {
+            let params = vec![
+                self.text(init.span),
+                self.ty(t),
+                name.to_string(),
+                self.ty(d),
+            ];
+            self.err(ErrorCode::AssignmentIncompatibleType, init.span, params);
+        } else if self.strict && (cast == Cast::SafeDowncast || cast == Cast::UnsafeDowncast) {
+            let params = vec![
+                self.text(init.span),
+                self.ty(t),
+                name.to_string(),
+                self.ty(d),
+            ];
+            self.warn(ErrorCode::DangerousConversionVariable, init.span, params);
+        }
+    }
+
+    fn global_decl(&mut self, g: &GlobalDecl) {
+        for item in &g.items {
+            for a in &g.annotations {
+                if a.name.name == "todo" {
+                    self.warn(
+                        ErrorCode::AnnotationTodo,
+                        a.name.span,
+                        vec![item.name.name.clone()],
+                    );
+                }
+            }
+            let id = self.out.global_decls.get(&NodeId::of(item)).copied();
+            if let Some(init) = &item.init {
+                let t = self.expr(init);
+                if let Some(id) = id {
+                    if let Some(d) = self.out.globals[id].declared.clone() {
+                        self.check_decl_cast(&d, &t, init, "global");
+                    } else if self.strict {
+                        self.out.globals[id].ty = t;
+                    }
+                }
+            }
+        }
+    }
+
+    fn return_stmt(&mut self, r: &ReturnStmt, span: Span) {
+        let t = match &r.value {
+            Some(e) => self.expr(e),
+            None => Type::Void,
+        };
+        if let Some(top) = self.returned.last_mut() {
+            top.push(if t == Type::Void {
+                Type::Null
+            } else {
+                t.clone()
+            });
+        }
+        let expected = self.ret_stack.last().cloned().flatten();
+        let Some(expected) = expected else {
+            return;
+        };
+        // Oracle: `return? e` keeps null in the checked type (`=> big_integer { return? x }`
+        // with `x: integer?` warns DANGEROUS_CONVERSION).
+        if r.value.is_none() && expected == Type::Void {
+            return;
+        }
+        let cast = expected.accepts(&t, &self.out);
+        let params = vec![self.ty(&t), self.ty(&expected)];
+        if cast == Cast::Incompatible {
+            self.diag(self.strict, ErrorCode::IncompatibleType, span, params);
+        } else if self.strict && (cast == Cast::SafeDowncast || cast == Cast::UnsafeDowncast) {
+            self.warn(ErrorCode::DangerousConversion, span, params);
+        }
+    }
+
+    fn if_stmt(&mut self, i: &IfStmt) {
+        self.cond(&i.cond);
+        self.body(&i.then_body);
+        if let Some(e) = &i.else_branch {
+            match &e.kind {
+                ElseKind::If(inner) => self.if_stmt(inner),
+                ElseKind::Else(b) => self.body(b),
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Expressions
+
+    fn expr(&mut self, e: &Expr) -> Type {
+        let t = self.expr_inner(e);
+        self.set_type(e, t)
+    }
+
+    fn ident(&mut self, e: &Expr, name: &str) -> Type {
+        let b = self.lookup(name);
+        match &b {
+            Binding::Unknown => {
+                self.pre_err(
+                    ErrorCode::UnknownVariableOrFunction,
+                    e.span,
+                    vec![name.to_string()],
+                );
+            }
+            Binding::Local(v) => {
+                let v = *v;
+                self.use_var(v);
+                self.out.vars[v].uses += 1;
+                if self.deprecated_vars.contains(&v) {
+                    self.pre_warn(
+                        ErrorCode::AnnotationDeprecatedCall,
+                        e.span,
+                        vec![name.into()],
+                    );
+                }
+            }
+            Binding::Global(g) => {
+                let g = *g;
+                self.out.globals[g].uses += 1;
+                if self.deprecated_globals.contains(&g) {
+                    self.pre_warn(
+                        ErrorCode::AnnotationDeprecatedCall,
+                        e.span,
+                        vec![name.into()],
+                    );
+                }
+            }
+            Binding::Function(f) => {
+                let f = *f;
+                // A self-reference inside the function does not count as a use.
+                if self.cur_func() != f {
+                    self.out.funcs[f].uses += 1;
+                }
+                if self.out.funcs[f]
+                    .annotations
+                    .iter()
+                    .any(|a| a == "deprecated")
+                {
+                    self.pre_warn(
+                        ErrorCode::AnnotationDeprecatedCall,
+                        e.span,
+                        vec![name.into()],
+                    );
+                }
+            }
+            Binding::System(n) if n == "fileRead" => {
+                // Used as a value (calls are handled by `call`).
+                self.pre_err(ErrorCode::FilePathExpected, e.span, vec![]);
+            }
+            _ => {}
+        }
+        let t = self.binding_type(&b);
+        self.out.bindings.insert(NodeId::of(e), b);
+        t
+    }
+
+    fn expr_inner(&mut self, e: &Expr) -> Type {
+        match &e.kind {
+            ExprKind::Error => Type::Any,
+            ExprKind::Number(n) => match n.value {
+                NumberValue::Integer(_) => Type::Int,
+                NumberValue::Real(_) => Type::Real,
+                NumberValue::BigInteger(_) => Type::Big,
+            },
+            ExprKind::String(_) => Type::Str,
+            ExprKind::Template(parts) => {
+                for p in parts {
+                    if let TemplatePart::Expr(x) = p {
+                        self.expr(x);
+                    }
+                }
+                Type::Str
+            }
+            ExprKind::Bool(_) => Type::Bool,
+            ExprKind::Null => Type::Null,
+            ExprKind::Ident(name) => self.ident(e, name),
+            ExprKind::This => {
+                let b = match self.class_ctx {
+                    Some(c) if !c.is_static => Binding::This,
+                    _ => {
+                        self.pre_err(
+                            ErrorCode::UnknownVariableOrFunction,
+                            e.span,
+                            vec!["this".into()],
+                        );
+                        Binding::Unknown
+                    }
+                };
+                let t = self.binding_type(&b);
+                self.out.bindings.insert(NodeId::of(e), b);
+                t
+            }
+            ExprKind::Class => {
+                let b = match self.class_ctx {
+                    Some(c) => Binding::ThisClass(c.class),
+                    None => {
+                        self.pre_err(
+                            ErrorCode::UnknownVariableOrFunction,
+                            e.span,
+                            vec!["class".into()],
+                        );
+                        Binding::Unknown
+                    }
+                };
+                let t = self.binding_type(&b);
+                self.out.bindings.insert(NodeId::of(e), b);
+                t
+            }
+            ExprKind::Super => {
+                let b = match self.class_ctx {
+                    Some(c) => Binding::Super(c.class),
+                    None => Binding::Unknown,
+                };
+                let t = self.binding_type(&b);
+                self.out.bindings.insert(NodeId::of(e), b);
+                t
+            }
+            ExprKind::Array(items) => {
+                let ts: Vec<Type> = items.iter().map(|x| self.expr(x)).collect();
+                Type::Array(Box::new(if ts.is_empty() {
+                    Type::Empty
+                } else {
+                    Type::union(ts)
+                }))
+            }
+            ExprKind::Map(entries) => {
+                let mut ks = Vec::new();
+                let mut vs = Vec::new();
+                for en in entries {
+                    ks.push(self.expr(&en.key));
+                    vs.push(self.expr(&en.value));
+                }
+                if ks.is_empty() {
+                    Type::Map(Box::new(Type::Empty), Box::new(Type::Empty))
+                } else {
+                    Type::Map(Box::new(Type::union(ks)), Box::new(Type::union(vs)))
+                }
+            }
+            ExprKind::Set(items) => {
+                let mut ts = Vec::new();
+                for it in items {
+                    match it {
+                        SetItem::Value(x) => ts.push(self.expr(x)),
+                        SetItem::Range(a, b) => {
+                            self.expr(a);
+                            self.expr(b);
+                            ts.push(Type::Int);
+                        }
+                    }
+                }
+                Type::Set(Box::new(if ts.is_empty() {
+                    Type::Empty
+                } else {
+                    Type::union(ts)
+                }))
+            }
+            ExprKind::Interval(i) => self.interval(e, i),
+            ExprKind::Object(fields) => {
+                for f in fields {
+                    self.expr(&f.value);
+                }
+                Type::Object
+            }
+            ExprKind::Paren(inner) => self.expr(inner),
+            ExprKind::Unary {
+                op,
+                operand,
+                op_span,
+            } => self.unary(e, *op, *op_span, operand),
+            ExprKind::Postfix {
+                op,
+                operand,
+                op_span,
+            } => self.postfix(e, *op, *op_span, operand),
+            ExprKind::Binary {
+                op,
+                op_span,
+                left,
+                right,
+            } => self.binary(e, *op, *op_span, left, right),
+            ExprKind::Ternary {
+                cond,
+                then,
+                otherwise,
+            } => {
+                self.cond(cond);
+                let a = self.expr(then);
+                let b = self.expr(otherwise);
+                let a = if a == Type::Void { Type::Null } else { a };
+                let b = if b == Type::Void { Type::Null } else { b };
+                Type::union(vec![a, b])
+            }
+            ExprKind::Cast { expr, ty } => {
+                let t = self.expr(expr);
+                let target = self.type_of_expr(ty);
+                let cast = target.accepts(&t, &self.out);
+                if cast == Cast::Equals {
+                    let params = vec![self.text(expr.span), self.ty(&target)];
+                    self.warn(ErrorCode::UselessCast, e.span, params);
+                } else if cast == Cast::Incompatible {
+                    let params = vec![self.text(expr.span), self.ty(&t), self.ty(&target)];
+                    self.err(ErrorCode::ImpossibleCastValues, e.span, params);
+                }
+                target
+            }
+            ExprKind::Call { callee, args } => self.call(e, callee, args),
+            ExprKind::Index {
+                target,
+                index,
+                optional,
+            } => {
+                let ct = self.expr(target);
+                let kt = self.expr(index);
+                self.index_checks(target, &ct, Some((index, &kt)));
+                let mut t = index_result(&ct, self.strict);
+                if *optional {
+                    t = t.nullable();
+                }
+                t
+            }
+            ExprKind::Slice {
+                target,
+                start,
+                end,
+                step,
+                optional,
+                ..
+            } => {
+                let ct = self.expr(target);
+                let st = start.as_ref().map(|s| (s, self.expr(s)));
+                if let Some(x) = end {
+                    self.expr(x);
+                }
+                if let Some(x) = step {
+                    self.expr(x);
+                }
+                self.index_checks(target, &ct, st.as_ref().map(|(s, t)| (&***s, t)));
+                let t = match ct {
+                    Type::Str => Type::Str,
+                    Type::Array(_) => ct.clone(),
+                    Type::Interval(_) => Type::Array(Box::new(Type::Real)),
+                    _ => Type::Any,
+                };
+                if *optional { t.nullable() } else { t }
+            }
+            ExprKind::Member {
+                object,
+                name,
+                optional,
+            } => {
+                let t = self.member(e, object, name);
+                if *optional { t.nullable() } else { t }
+            }
+            ExprKind::Function(f) => self.function_expr(e, f),
+            ExprKind::Lambda(l) => self.lambda(e, l),
+            ExprKind::Match(m) => {
+                self.expr(&m.subject);
+                let mut ts = Vec::new();
+                for arm in &m.arms {
+                    if let Some(ps) = &arm.patterns {
+                        for p in ps {
+                            self.expr(p);
+                        }
+                    }
+                    ts.push(self.expr(&arm.value));
+                }
+                Type::union(ts)
+            }
+        }
+    }
+
+    fn interval(&mut self, e: &Expr, i: &IntervalLit) -> Type {
+        let lt = i.lower.as_ref().map(|x| self.expr(x));
+        let ut = i.upper.as_ref().map(|x| self.expr(x));
+        // INTERVAL_INFINITE_CLOSED (spec syntax §9.5 rule 26).
+        let both_absent = i.lower.is_none() && i.upper.is_none();
+        let empty_literal = both_absent && i.lower_closed && i.upper_closed;
+        if !empty_literal {
+            if i.lower_closed && infinite_bound(i.lower.as_deref(), false) {
+                let p = i
+                    .lower
+                    .as_ref()
+                    .map_or_else(|| "∞".to_string(), |x| self.text(x.span));
+                self.err(ErrorCode::IntervalInfiniteClosed, e.span, vec![p]);
+            }
+            if i.upper_closed && infinite_bound(i.upper.as_deref(), true) {
+                let p = i
+                    .upper
+                    .as_ref()
+                    .map_or_else(|| "∞".to_string(), |x| self.text(x.span));
+                self.err(ErrorCode::IntervalInfiniteClosed, e.span, vec![p]);
+            }
+        }
+        if both_absent {
+            return if empty_literal {
+                Type::Interval(Box::new(Type::Empty))
+            } else {
+                Type::Interval(Box::new(Type::Real))
+            };
+        }
+        // Infinite literal bounds count as absent (oracle: `]-∞..5]` is an integer interval).
+        let lt = if infinite_bound(i.lower.as_deref(), false) {
+            None
+        } else {
+            lt
+        };
+        let ut = if infinite_bound(i.upper.as_deref(), true) {
+            None
+        } else {
+            ut
+        };
+        let is_real = |t: &Option<Type>| matches!(t, Some(Type::Real));
+        let is_int = |t: &Option<Type>| matches!(t, Some(Type::Int));
+        if is_real(&lt) || is_real(&ut) || i.lower.is_none() && i.upper.is_none() {
+            Type::Interval(Box::new(Type::Real))
+        } else if is_int(&lt) || is_int(&ut) {
+            Type::Interval(Box::new(Type::Int))
+        } else {
+            Type::Interval(Box::new(Type::Any))
+        }
+    }
+
+    fn index_checks(&mut self, target: &Expr, ct: &Type, key: Option<(&Expr, &Type)>) {
+        let indexable = |t: &Type| -> Option<bool> {
+            match t {
+                Type::Any => None,
+                Type::Str
+                | Type::Array(_)
+                | Type::Map(..)
+                | Type::Object
+                | Type::Instance(_)
+                | Type::ClassValue(_) => Some(true),
+                _ => Some(false),
+            }
+        };
+        let members = ct.members();
+        let flags: Vec<Option<bool>> = members.iter().map(indexable).collect();
+        let all = flags.iter().all(|f| *f == Some(true));
+        let none = flags.iter().all(|f| *f == Some(false));
+        let text = self.text(target.span);
+        if self.strict && !all && !ct.is_any() {
+            self.warn(
+                ErrorCode::MayNotBeIndexable,
+                target.span,
+                vec![text, self.ty(ct)],
+            );
+        } else if none && !ct.is_any() {
+            self.warn(
+                ErrorCode::NotIndexable,
+                target.span,
+                vec![text, self.ty(ct)],
+            );
+        }
+        if let Some((k, kt)) = key {
+            let expected = match ct {
+                Type::Array(_) | Type::Str | Type::Interval(_) => Some(Type::Int),
+                Type::Map(kk, _) => Some((**kk).clone()),
+                Type::Object | Type::Instance(_) | Type::ClassValue(_) => Some(Type::Str),
+                Type::Any | Type::Union(_) => None,
+                _ => Some(Type::Void),
+            };
+            if let Some(exp) = expected
+                && exp != Type::Empty
+            {
+                let cast = exp.accepts(kt, &self.out);
+                if cast == Cast::Incompatible {
+                    let params = vec![self.ty(kt), self.ty(&exp)];
+                    self.warn(ErrorCode::IncompatibleType, k.span, params);
+                } else if self.strict && cast == Cast::UnsafeDowncast {
+                    let params = vec![self.ty(kt), self.ty(&exp)];
+                    self.warn(ErrorCode::DangerousConversion, k.span, params);
+                }
+            }
+        }
+    }
+
+    fn function_expr(&mut self, e: &Expr, f: &FunctionExpr) -> Type {
+        let parent = self.cur_func();
+        let id = self.new_func(FuncKind::Anonymous, String::new(), Some(parent));
+        self.out.func_nodes.insert(NodeId::of(f), id);
+        let (min, max) = arity(&f.params);
+        self.out.funcs[id].min_args = min;
+        self.out.funcs[id].max_args = max;
+        let ret = f.ret.as_ref().map(|r| self.type_of_expr(r));
+        if let Some(r) = &ret {
+            self.out.funcs[id].ret = r.clone();
+            self.out.funcs[id].ret_declared = true;
+        }
+        self.fstack.push(FCtx {
+            func: id,
+            scope_base: self.scopes.len(),
+            kind: FuncKind::Anonymous,
+        });
+        self.begin_scope();
+        self.params(&f.params, false);
+        self.ret_stack.push(ret.clone());
+        self.returned.push(Vec::new());
+        self.stmts(&f.body.statements);
+        self.returned.pop();
+        self.ret_stack.pop();
+        self.end_scope();
+        self.fstack.pop();
+        let _ = e;
+        let params = self.out.funcs[id]
+            .params
+            .iter()
+            .map(|v| self.out.vars[*v].ty.clone())
+            .collect();
+        Type::Function(Box::new(FnType {
+            params,
+            min,
+            max,
+            ret: ret.unwrap_or(Type::Any),
+        }))
+    }
+
+    fn lambda(&mut self, e: &Expr, l: &LambdaExpr) -> Type {
+        let parent = self.cur_func();
+        let id = self.new_func(FuncKind::Lambda, String::new(), Some(parent));
+        self.out.func_nodes.insert(NodeId::of(l), id);
+        let n = l.params.len();
+        self.out.funcs[id].min_args = n;
+        self.out.funcs[id].max_args = n;
+        let ret = l.ret.as_ref().map(|r| self.type_of_expr(r));
+        if let Some(r) = &ret {
+            self.out.funcs[id].ret = r.clone();
+            self.out.funcs[id].ret_declared = true;
+        }
+        self.fstack.push(FCtx {
+            func: id,
+            scope_base: self.scopes.len(),
+            kind: FuncKind::Lambda,
+        });
+        self.begin_scope();
+        let mut seen: Vec<&str> = Vec::new();
+        let mut ptypes = Vec::new();
+        for p in &l.params {
+            if seen.contains(&p.name.name.as_str()) {
+                self.pre_err(
+                    ErrorCode::ParameterNameUnavailable,
+                    p.name.span,
+                    vec![p.name.name.clone()],
+                );
+            }
+            seen.push(&p.name.name);
+            let declared = p.ty.as_ref().map(|t| self.type_of_expr(t));
+            ptypes.push(declared.clone().unwrap_or(Type::Any));
+            let v = self.declare(&p.name, VarKind::Param, declared, false, false);
+            // Lambda parameters are never reported unused.
+            self.out.vars[v].uses += 1;
+            self.out.decls.insert(NodeId::of(p), v);
+            self.out.funcs[id].params.push(v);
+        }
+        self.ret_stack
+            .push(ret.clone().or(Some(Type::Any)).filter(|_| ret.is_some()));
+        self.returned.push(Vec::new());
+        let body_t = match &l.body {
+            LambdaBody::Expr(x) => self.expr(x),
+            LambdaBody::Block(b) => {
+                self.stmts(&b.statements);
+                Type::Any
+            }
+        };
+        self.returned.pop();
+        self.ret_stack.pop();
+        self.end_scope();
+        self.fstack.pop();
+        let _ = e;
+        // Oracle: calling a lambda yields `any` unless its return type is declared
+        // (`Array<integer> a = (=> [1, 2])()` checks the content).
+        let _ = body_t;
+        let ret_t = ret.unwrap_or(Type::Any);
+        Type::Function(Box::new(FnType {
+            params: ptypes,
+            min: n,
+            max: n,
+            ret: ret_t,
+        }))
+    }
+
+    fn unary(&mut self, e: &Expr, op: UnaryOp, op_span: Span, operand: &Expr) -> Type {
+        match op {
+            UnaryOp::New => {
+                let t = self.expr(operand);
+                match (&operand.kind, &t) {
+                    (ExprKind::Ident(_), Type::ClassValue(Some(ClassRef::User(c)))) => {
+                        let c = *c;
+                        self.constructor_checks(c, 0, operand.span);
+                        Type::Instance(c)
+                    }
+                    (ExprKind::Call { .. }, _) => t,
+                    (_, Type::ClassValue(Some(ClassRef::User(c)))) => Type::Instance(*c),
+                    _ => Type::Any,
+                }
+            }
+            UnaryOp::Ref => {
+                self.pre_warn(ErrorCode::ReferenceDeprecated, op_span, vec![]);
+                self.expr(operand);
+                Type::Any
+            }
+            UnaryOp::Not | UnaryOp::NotKeyword => {
+                self.expr(operand);
+                Type::Bool
+            }
+            UnaryOp::Neg => {
+                let t = self.expr(operand);
+                match t {
+                    Type::Int | Type::Real | Type::Big => t,
+                    Type::Bool | Type::Null => Type::Int,
+                    _ => Type::Any,
+                }
+            }
+            UnaryOp::BitNot => {
+                let t = self.expr(operand);
+                if t == Type::Big { Type::Big } else { Type::Int }
+            }
+            UnaryOp::PreInc | UnaryOp::PreDec => {
+                let t = self.expr(operand);
+                self.incdec_checks(
+                    e,
+                    op_span,
+                    operand,
+                    &t,
+                    if op == UnaryOp::PreInc { "++" } else { "--" },
+                );
+                t
+            }
+        }
+    }
+
+    fn postfix(&mut self, e: &Expr, op: PostfixOp, op_span: Span, operand: &Expr) -> Type {
+        let t = self.expr(operand);
+        match op {
+            PostfixOp::NonNull => {
+                if !t.can_be_null() && !matches!(operand.kind, ExprKind::Error) {
+                    let params = vec![self.text(operand.span), self.ty(&t)];
+                    self.warn(ErrorCode::UselessNonNullAssertion, e.span, params);
+                }
+                t.without_null()
+            }
+            PostfixOp::Inc | PostfixOp::Dec => {
+                self.incdec_checks(
+                    e,
+                    op_span,
+                    operand,
+                    &t,
+                    if op == PostfixOp::Inc { "++" } else { "--" },
+                );
+                t
+            }
+        }
+    }
+
+    fn incdec_checks(&mut self, e: &Expr, _op_span: Span, operand: &Expr, t: &Type, op: &str) {
+        let target = strip_non_null(operand);
+        if self.is_function_name(target) {
+            self.pre_err(ErrorCode::CannotRedefineFunction, e.span, vec![]);
+            return;
+        }
+        match self.final_target(target) {
+            Some(true) => {
+                self.err(ErrorCode::CannotAssignFinalField, e.span, vec![]);
+                return;
+            }
+            Some(false) => {
+                self.err(ErrorCode::CannotAssignFinalValue, e.span, vec![]);
+                return;
+            }
+            None => {}
+        }
+        if !self.is_lvalue(target) {
+            self.err(ErrorCode::CantAssignValue, e.span, vec![]);
+            return;
+        }
+        let num = Type::union(vec![Type::Int, Type::Real]);
+        if num.accepts(t, &self.out) == Cast::Incompatible {
+            let params = vec![op.to_string(), self.text(operand.span), self.ty(t)];
+            self.diag(
+                self.strict,
+                ErrorCode::UnaryOperatorIncompatibleType,
+                e.span,
+                params,
+            );
+        }
+    }
+
+    fn is_function_name(&self, target: &Expr) -> bool {
+        matches!(
+            self.out.bindings.get(&NodeId::of(target)),
+            Some(Binding::Function(_) | Binding::System(_))
+        )
+    }
+
+    /// For an increment target: `Some(true)` → final field (member access or static),
+    /// `Some(false)` → other final value, `None` → not final.
+    fn final_target(&self, target: &Expr) -> Option<bool> {
+        match &target.kind {
+            ExprKind::Ident(_) => match self.out.bindings.get(&NodeId::of(target)) {
+                Some(Binding::StaticField(c, n)) => self
+                    .field_info(*c, n, true)
+                    .filter(|f| f.1.is_final)
+                    .map(|_| true),
+                Some(Binding::Field(c, n)) => self
+                    .field_info(*c, n, false)
+                    .filter(|f| f.1.is_final)
+                    .map(|_| false),
+                _ => None,
+            },
+            ExprKind::Member { object, name, .. } => {
+                self.member_final(object, &name.name).then_some(true)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `object.name` designates a final field (statically known).
+    fn member_final(&self, object: &Expr, name: &str) -> bool {
+        let ot = self
+            .out
+            .types
+            .get(&NodeId::of(object))
+            .cloned()
+            .unwrap_or(Type::Any);
+        match ot {
+            Type::Instance(c) => self
+                .field_info(c, name, false)
+                .is_some_and(|f| f.1.is_final),
+            Type::ClassValue(Some(ClassRef::User(c))) => {
+                self.field_info(c, name, true).is_some_and(|f| f.1.is_final)
+                    || self.builtin_final(object, name)
+            }
+            _ => self.builtin_final(object, name),
+        }
+    }
+
+    /// Final static fields of built-in classes (`Integer.MAX_VALUE`, v5 `Math.PI`, …).
+    fn builtin_final(&self, object: &Expr, name: &str) -> bool {
+        let reflection = matches!(
+            name,
+            "name" | "fields" | "staticFields" | "methods" | "staticMethods" | "super"
+        );
+        match self.out.bindings.get(&NodeId::of(object)) {
+            Some(Binding::Class(_) | Binding::BuiltinClass(_)) if reflection => true,
+            Some(Binding::BuiltinClass(b)) => matches!(
+                (b.as_str(), name),
+                ("Integer" | "Real", "MIN_VALUE" | "MAX_VALUE") | ("Math", "PI" | "E" | "Infinity")
+            ),
+            _ => false,
+        }
+    }
+
+    fn is_lvalue(&self, target: &Expr) -> bool {
+        match &target.kind {
+            ExprKind::Ident(_) => matches!(
+                self.out.bindings.get(&NodeId::of(target)),
+                Some(
+                    Binding::Local(_)
+                        | Binding::Global(_)
+                        | Binding::Field(..)
+                        | Binding::StaticField(..)
+                        | Binding::Unknown
+                ) | None
+            ),
+            ExprKind::Index { optional, .. } => !optional,
+            ExprKind::Member {
+                optional,
+                object,
+                name,
+            } => {
+                let method_ref = match self.out.bindings.get(&NodeId::of(&**object)) {
+                    Some(Binding::Class(c)) => {
+                        self.field_info(*c, &name.name, true).is_none()
+                            && (!self.method_info(*c, &name.name, true).is_empty()
+                                || !self.method_info(*c, &name.name, false).is_empty())
+                    }
+                    _ => false,
+                };
+                !optional && !matches!(object.kind, ExprKind::Error) && !method_ref
+            }
+            ExprKind::Postfix {
+                op: PostfixOp::NonNull,
+                operand,
+                ..
+            } => self.is_lvalue(operand),
+            _ => false,
+        }
+    }
+
+    fn target_declared_type(&self, target: &Expr) -> Option<Type> {
+        let inferred = |declared: &Option<Type>, ty: &Type| -> Option<Type> {
+            match declared {
+                Some(d) => Some(d.clone()),
+                // Strict mode: an untyped variable has its initialiser's type.
+                None if self.strict && !ty.is_any() => Some(ty.clone()),
+                None => None,
+            }
+        };
+        match &target.kind {
+            ExprKind::Ident(_) => match self.out.bindings.get(&NodeId::of(target))? {
+                Binding::Local(v) => inferred(&self.out.vars[*v].declared, &self.out.vars[*v].ty),
+                Binding::Global(g) => {
+                    inferred(&self.out.globals[*g].declared, &self.out.globals[*g].ty)
+                }
+                Binding::Field(c, n) => self.field_info(*c, n, false)?.1.declared,
+                Binding::StaticField(c, n) => self.field_info(*c, n, true)?.1.declared,
+                _ => None,
+            },
+            ExprKind::Member { object, name, .. } => {
+                let ot = self.out.types.get(&NodeId::of(&**object)).cloned()?;
+                match ot {
+                    Type::Instance(c) => self.field_info(c, &name.name, false)?.1.declared,
+                    Type::ClassValue(Some(ClassRef::User(c))) => {
+                        self.field_info(c, &name.name, true)?.1.declared
+                    }
+                    _ => None,
+                }
+            }
+            ExprKind::Index { target: t, .. } => {
+                let ct = self.out.types.get(&NodeId::of(&**t)).cloned()?;
+                match ct {
+                    Type::Array(e) if *e != Type::Any => Some(*e),
+                    Type::Map(_, v) if *v != Type::Any => Some(*v),
+                    // Strict: an element of `null` accepts nothing.
+                    Type::Null if self.strict => Some(Type::Void),
+                    _ => None,
+                }
+            }
+            ExprKind::Postfix {
+                op: PostfixOp::NonNull,
+                operand,
+                ..
+            } => self.target_declared_type(operand),
+            _ => None,
+        }
+    }
+
+    fn binary(&mut self, e: &Expr, op: BinaryOp, op_span: Span, left: &Expr, right: &Expr) -> Type {
+        use BinaryOp::*;
+        if op.is_assignment() {
+            return self.assignment(e, op, left, right);
+        }
+        let lt = self.expr(left);
+        let rt = self.expr(right);
+        match op {
+            StrictEq | StrictNe | Eq | Ne | Is | IsNot => {
+                if matches!(op, StrictEq | StrictNe) {
+                    self.warn(ErrorCode::TripleEqualsDeprecated, op_span, vec![]);
+                }
+                if lt.accepts(&rt, &self.out) == Cast::Incompatible {
+                    let code = if matches!(op, StrictEq | Eq | Is) {
+                        ErrorCode::ComparisonAlwaysFalse
+                    } else {
+                        ErrorCode::ComparisonAlwaysTrue
+                    };
+                    let params = vec![self.ty(&lt), self.ty(&rt)];
+                    self.warn(code, e.span, params);
+                }
+                Type::Bool
+            }
+            Lt | Le | Gt | Ge => {
+                self.unknown_operator(e, op_span, &lt, &rt);
+                Type::Bool
+            }
+            Sub | Mul | Div | Pow | Mod | BitAnd | BitOr | BitXor | Shl | Shr | UShr => {
+                self.unknown_operator(e, op_span, &lt, &rt);
+                let aop = match op {
+                    Sub => ArithOp::Sub,
+                    Mul => ArithOp::Mul,
+                    Div => ArithOp::Div,
+                    Pow => ArithOp::Pow,
+                    Mod => ArithOp::Mod,
+                    Shl | Shr | UShr => ArithOp::Shift,
+                    _ => ArithOp::IntLike,
+                };
+                arith_result(aop, &lt, &rt)
+            }
+            Add => arith_result(ArithOp::Add, &lt, &rt),
+            IntDiv => arith_result(ArithOp::IntLike, &lt, &rt),
+            And | Or | Xor | In | NotIn => Type::Bool,
+            Instanceof => Type::Bool,
+            Coalesce => {
+                if !lt.can_be_null() {
+                    lt
+                } else if lt == Type::Null {
+                    rt
+                } else if let Type::Union(_) = lt {
+                    Type::union(vec![lt.without_null(), rt])
+                } else {
+                    Type::union(vec![lt, rt])
+                }
+            }
+            Elvis => Type::Any,
+            UnmappedShl3 => lt,
+            _ => Type::Any,
+        }
+    }
+
+    fn unknown_operator(&mut self, e: &Expr, op_span: Span, lt: &Type, rt: &Type) {
+        if !numeric_castable(lt, &self.out) || !numeric_castable(rt, &self.out) {
+            let params = vec![self.text(op_span), self.ty(lt), self.ty(rt)];
+            self.warn(ErrorCode::UnknownOperator, e.span, params);
+        }
+    }
+
+    fn assignment(&mut self, e: &Expr, op: BinaryOp, left: &Expr, right: &Expr) -> Type {
+        use BinaryOp::*;
+        let lt = self.expr(left);
+        let rt = self.expr(right);
+        let target = strip_non_null(left);
+        if self.is_function_name(target) {
+            self.pre_err(ErrorCode::CannotRedefineFunction, e.span, vec![]);
+            return lt;
+        }
+        // Final members.
+        let in_ctor = self.class_ctx.is_some_and(|c| c.in_constructor);
+        let final_err = match &target.kind {
+            ExprKind::Ident(_) => match self.out.bindings.get(&NodeId::of(target)) {
+                Some(Binding::StaticField(c, n)) => {
+                    self.field_info(*c, n, true).is_some_and(|f| f.1.is_final)
+                }
+                Some(Binding::Field(c, n)) => {
+                    !in_ctor && self.field_info(*c, n, false).is_some_and(|f| f.1.is_final)
+                }
+                _ => false,
+            },
+            ExprKind::Member { object, name, .. } => {
+                let ot = self
+                    .out
+                    .types
+                    .get(&NodeId::of(&**object))
+                    .cloned()
+                    .unwrap_or(Type::Any);
+                match ot {
+                    Type::Instance(c) => {
+                        let is_this = matches!(object.kind, ExprKind::This);
+                        self.field_info(c, &name.name, false)
+                            .is_some_and(|f| f.1.is_final)
+                            && !(in_ctor && is_this)
+                    }
+                    Type::ClassValue(Some(ClassRef::User(c))) => {
+                        self.field_info(c, &name.name, true)
+                            .is_some_and(|f| f.1.is_final)
+                            || self.builtin_final(object, &name.name)
+                    }
+                    _ => self.builtin_final(object, &name.name),
+                }
+            }
+            _ => false,
+        };
+        if final_err {
+            self.err(ErrorCode::CannotAssignFinalField, e.span, vec![]);
+            return lt;
+        }
+        if !self.is_lvalue(target) {
+            self.err(ErrorCode::CantAssignValue, e.span, vec![]);
+            return lt;
+        }
+        let value_t = match op {
+            Assign => rt.clone(),
+            AddAssign => arith_result(ArithOp::Add, &lt, &rt),
+            SubAssign => arith_result(ArithOp::Sub, &lt, &rt),
+            MulAssign => arith_result(ArithOp::Mul, &lt, &rt),
+            DivAssign => Type::Real,
+            PowAssign => arith_result(ArithOp::Pow, &lt, &rt),
+            CoalesceAssign => Type::union(vec![lt.clone(), rt.clone()]),
+            _ => Type::Any,
+        };
+        let checked = matches!(
+            op,
+            Assign | AddAssign | SubAssign | MulAssign | DivAssign | PowAssign | CoalesceAssign
+        );
+        if checked && let Some(d) = self.target_declared_type(target) {
+            let cast = d.accepts(&value_t, &self.out);
+            let params = || {
+                vec![
+                    self.text(right.span),
+                    self.ty(&value_t),
+                    self.text(left.span),
+                    self.ty(&d),
+                ]
+            };
+            if cast == Cast::Incompatible {
+                let p = params();
+                self.diag(
+                    self.strict,
+                    ErrorCode::AssignmentIncompatibleType,
+                    e.span,
+                    p,
+                );
+            } else if self.strict && (cast == Cast::SafeDowncast || cast == Cast::UnsafeDowncast) {
+                let p = params();
+                self.warn(ErrorCode::DangerousConversionVariable, e.span, p);
+            }
+        }
+        match op {
+            Assign => {
+                let d = self.target_declared_type(target).unwrap_or(lt.clone());
+                if !rt.can_be_null() {
+                    d.without_null()
+                } else {
+                    d
+                }
+            }
+            AddAssign | SubAssign | MulAssign | PowAssign => value_t,
+            CoalesceAssign => lt,
+            _ => Type::Any,
+        }
+    }
+
+    fn member(&mut self, e: &Expr, object: &Expr, name: &Ident) -> Type {
+        let as_callee = std::mem::take(&mut self.method_callee);
+        let ot = self.expr(object);
+        let member = name.name.as_str();
+        if member == "class" {
+            return match ot {
+                Type::Instance(c) => Type::ClassValue(Some(ClassRef::User(c))),
+                _ => Type::ClassValue(None),
+            };
+        }
+        let obj_text = self.text(object.span);
+        if as_callee
+            && let Type::Instance(c) = ot
+            && !self.method_info(c, member, false).is_empty()
+        {
+            return Type::any_function();
+        }
+        // `super.x`: a member of `this` seen from the parent class.
+        if let ExprKind::Super = object.kind {
+            if let Some(Binding::Super(c)) = self.out.bindings.get(&NodeId::of(object)).cloned()
+                && let Some(p) = self.out.classes[c].parent
+            {
+                if let Some((_, f)) = self.field_info(p, member, false) {
+                    return f.declared.unwrap_or(Type::Any);
+                }
+                if !self.method_info(p, member, false).is_empty() {
+                    return Type::any_function();
+                }
+            }
+            return Type::Any;
+        }
+        match &ot {
+            Type::Instance(c) => {
+                let c = *c;
+                if let Some((decl, f)) = self.field_info(c, member, false) {
+                    self.check_field_access(e, c, decl, &f, false);
+                    return f.declared.unwrap_or(Type::Any);
+                }
+                if !self.method_info(c, member, false).is_empty() {
+                    return Type::any_function();
+                }
+                if self.field_info(c, member, true).is_some()
+                    || !self.method_info(c, member, true).is_empty()
+                {
+                    return Type::Any;
+                }
+                let cname = self.out.classes[c].name.clone();
+                let params = vec![member.to_string(), obj_text, cname];
+                self.diag(
+                    self.strict,
+                    ErrorCode::ClassMemberDoesNotExist,
+                    name.span,
+                    params.clone(),
+                );
+                self.diag(
+                    self.strict,
+                    ErrorCode::ClassMemberDoesNotExist,
+                    name.span,
+                    params,
+                );
+                Type::Any
+            }
+            Type::ClassValue(Some(ClassRef::User(c))) => {
+                let c = *c;
+                if let Some((decl, f)) = self.field_info(c, member, true) {
+                    // Calling a static field's value: the visibility error is an error.
+                    self.static_call_access = as_callee;
+                    self.check_field_access(e, c, decl, &f, true);
+                    self.static_call_access = false;
+                    return f.declared.unwrap_or(Type::Any);
+                }
+                if !self.method_info(c, member, true).is_empty() {
+                    return Type::any_function();
+                }
+                match member {
+                    "name" => return Type::Str,
+                    "super" => return Type::ClassValue(None),
+                    "fields" | "staticFields" | "methods" | "staticMethods" => {
+                        return Type::Array(Box::new(Type::Str));
+                    }
+                    _ => {}
+                }
+                if !self.method_info(c, member, false).is_empty() {
+                    return Type::any_function();
+                }
+                let cname = self.out.classes[c].name.clone();
+                self.err(
+                    ErrorCode::ClassStaticMemberDoesNotExist,
+                    name.span,
+                    vec![cname, member.to_string()],
+                );
+                Type::Any
+            }
+            Type::Any | Type::Object | Type::ClassValue(_) | Type::Union(_) => {
+                if ot.is_any() && self.strict {
+                    let params = vec![member.to_string(), obj_text, self.ty(&ot)];
+                    self.warn(ErrorCode::FieldMayNotExist, name.span, params);
+                }
+                Type::Any
+            }
+            Type::Map(..) | Type::Array(_) | Type::Set(_) | Type::Str | Type::Interval(_)
+                if self.v5() =>
+            {
+                Type::any_function()
+            }
+            Type::Int | Type::Real | Type::Big if self.v5() => Type::any_function(),
+            _ => {
+                let params = vec![member.to_string(), obj_text, self.ty(&ot)];
+                self.diag(
+                    self.strict,
+                    ErrorCode::ClassMemberDoesNotExist,
+                    name.span,
+                    params,
+                );
+                Type::Any
+            }
+        }
+    }
+
+    /// Visibility check of a statically resolved field access (spec syntax §9.5 rules 13–14).
+    fn check_field_access(
+        &mut self,
+        e: &Expr,
+        _recv: ClassId,
+        decl: ClassId,
+        f: &FieldInfo,
+        is_static: bool,
+    ) {
+        if f.access == Access::Public {
+            return;
+        }
+        let from = self.class_ctx.map(|c| c.class);
+        let allowed = match from {
+            Some(cur) => {
+                // Declaring class or one of its ancestors.
+                let ancestors = self.out.class_chain(decl);
+                if ancestors.contains(&cur) {
+                    true
+                } else if self.out.class_chain(cur).contains(&decl) {
+                    // Descendant: only private refused.
+                    f.access != Access::Private
+                } else {
+                    false
+                }
+            }
+            None => false,
+        };
+        if allowed {
+            return;
+        }
+        let cname = self.out.classes[decl].name.clone();
+        let params = vec![cname, f.name.clone()];
+        if is_static {
+            let code = if f.access == Access::Private {
+                ErrorCode::PrivateStaticField
+            } else {
+                ErrorCode::ProtectedStaticField
+            };
+            self.diag(
+                self.strict || self.v5() || self.static_call_access,
+                code,
+                e.span,
+                params,
+            );
+        } else {
+            let code = if f.access == Access::Private {
+                ErrorCode::PrivateField
+            } else {
+                ErrorCode::ProtectedField
+            };
+            self.err(code, e.span, params);
+        }
+    }
+
+    fn constructor_checks(&mut self, c: ClassId, n: usize, span: Span) {
+        // Spec syntax §9.5 rule 22.
+        let ctors = self.out.classes[c].constructors.clone();
+        let own = !ctors.is_empty();
+        let inherited = if ctors.is_empty() {
+            // Constructors are inherited.
+            let mut found = Vec::new();
+            for pc in self.out.class_chain(c).into_iter().skip(1) {
+                if !self.out.classes[pc].constructors.is_empty() {
+                    found = self.out.classes[pc].constructors.clone();
+                    break;
+                }
+            }
+            found
+        } else {
+            ctors
+        };
+        let cname = self.out.classes[c].name.clone();
+        if inherited.is_empty() {
+            if n > 0 {
+                // Implicit 0-ary constructor only; extra arguments are dropped at run time.
+            }
+            return;
+        }
+        let matching: Vec<&MethodInfo> = inherited
+            .iter()
+            .filter(|k| k.min <= n && n <= k.max)
+            .collect();
+        let Some(k) = matching.first() else {
+            if n == 0 {
+                return;
+            }
+            // Arity fallback n-1… at run time; statically an error only when nothing fits.
+            if inherited.iter().any(|k| k.min <= n) {
+                return;
+            }
+            self.err(ErrorCode::UnknownConstructor, span, vec![cname]);
+            return;
+        };
+        let from = self.class_ctx.map(|x| x.class);
+        if !own {
+            return;
+        }
+        match k.access {
+            Access::Private if from != Some(c) => {
+                self.err(ErrorCode::PrivateConstructor, span, vec![cname]);
+            }
+            Access::Protected if !from.is_some_and(|f| self.out.class_chain(f).contains(&c)) => {
+                self.err(ErrorCode::ProtectedConstructor, span, vec![cname]);
+            }
+            _ => {}
+        }
+    }
+
+    fn call(&mut self, e: &Expr, callee: &Expr, args: &[Expr]) -> Type {
+        let n = args.len();
+        // Super constructor call.
+        if let ExprKind::Super = callee.kind {
+            self.expr(callee);
+            let arg_ts: Vec<Type> = args.iter().map(|a| self.expr(a)).collect();
+            let _ = arg_ts;
+            match self.class_ctx {
+                Some(c) if c.is_static => {
+                    self.err(ErrorCode::SuperNotAvailableParent, callee.span, vec![]);
+                }
+                Some(c) if !c.in_constructor => {
+                    self.warn(ErrorCode::SuperNotAvailableParent, callee.span, vec![]);
+                }
+                Some(c) => {
+                    if let Some(p) = self.out.classes[c.class].parent {
+                        self.constructor_checks(p, n, callee.span);
+                    }
+                }
+                None => {}
+            }
+            if self
+                .fstack
+                .last()
+                .is_some_and(|f| matches!(f.kind, FuncKind::Lambda | FuncKind::Anonymous))
+            {
+                self.warn(ErrorCode::SuperNotAvailableParent, callee.span, vec![]);
+            }
+            return Type::Void;
+        }
+        let ct = match &callee.kind {
+            ExprKind::Ident(name) => {
+                // `fileRead` called by name is fine.
+                let b = self.lookup(name);
+                if let Binding::System(s) = &b
+                    && s == "fileRead"
+                {
+                    self.out.bindings.insert(NodeId::of(callee), b.clone());
+                    let t = self.binding_type(&b);
+                    self.set_type(callee, t.clone());
+                    t
+                } else {
+                    self.expr(callee)
+                }
+            }
+            ExprKind::Member { .. } => {
+                self.method_callee = true;
+                let t = self.expr(callee);
+                self.method_callee = false;
+                t
+            }
+            _ => self.expr(callee),
+        };
+        let arg_ts: Vec<Type> = args.iter().map(|a| self.expr(a)).collect();
+        let binding = self.out.bindings.get(&NodeId::of(callee)).cloned();
+        match (&callee.kind, binding) {
+            (ExprKind::Ident(name), Some(Binding::Function(f))) => {
+                let f = if self.v5() {
+                    self.resolve_overload(name, f, &arg_ts, callee)
+                } else {
+                    f
+                };
+                let info = self.out.funcs[f].clone();
+                if n < info.min_args || n > info.max_args {
+                    self.err(ErrorCode::InvalidParameterCount, callee.span, vec![]);
+                    self.err(ErrorCode::InvalidParameterCount, e.span, vec![]);
+                } else {
+                    let ps = self.param_types(f);
+                    self.check_call_args(e.span, &arg_ts, &ps, false);
+                }
+                info.ret
+            }
+            (ExprKind::Ident(name), Some(Binding::System(_))) => {
+                self.system_call(e, callee, name, &arg_ts, args)
+            }
+            (ExprKind::Ident(_), Some(Binding::Class(c))) => {
+                self.constructor_checks(c, n, callee.span);
+                self.check_ctor_args(c, e.span, &arg_ts);
+                Type::Instance(c)
+            }
+            (ExprKind::Ident(_), Some(Binding::BuiltinClass(b))) => {
+                if matches!(
+                    b.as_str(),
+                    "Function" | "Class" | "JSON" | "System" | "Value"
+                ) {
+                    self.err(ErrorCode::UnknownConstructor, callee.span, vec![b.clone()]);
+                }
+                self.named_type(&b)
+            }
+            (ExprKind::Ident(name), Some(Binding::Method(c, _) | Binding::StaticMethod(c, _))) => {
+                let is_static = self.class_ctx.is_some_and(|x| x.is_static);
+                let mut ms = self.method_info(c, name, false);
+                if is_static || ms.is_empty() {
+                    ms.extend(self.method_info(c, name, true));
+                }
+                let all: Vec<(ClassId, MethodInfo)> = ms;
+                if let Some((decl, m)) = all.iter().find(|(_, m)| m.min <= n && n <= m.max) {
+                    if m.access == Access::Private && self.class_ctx.map(|x| x.class) != Some(*decl)
+                    {
+                        let dn = self.out.classes[*decl].name.clone();
+                        let is_static = self.out.classes[*decl]
+                            .static_methods
+                            .iter()
+                            .any(|x| x.func == m.func);
+                        let code = if is_static {
+                            ErrorCode::PrivateStaticMethod
+                        } else {
+                            ErrorCode::PrivateMethod
+                        };
+                        self.err(code, callee.span, vec![dn, name.clone()]);
+                    }
+                    self.out.funcs[m.func].ret.clone()
+                } else {
+                    let sys = stdlib::FUNCTIONS
+                        .iter()
+                        .any(|d| d.name == name && d.min_args <= n && n <= d.max_args);
+                    if sys {
+                        // Falls back to the system function (spec syntax §9.5 rule 18).
+                        self.out
+                            .bindings
+                            .insert(NodeId::of(callee), Binding::System(name.clone()));
+                        return self.system_call(e, callee, name, &arg_ts, args);
+                    }
+                    self.err(ErrorCode::InvalidParameterCount, callee.span, vec![]);
+                    Type::Any
+                }
+            }
+            (ExprKind::Member { object, name, .. }, _) => {
+                self.method_call(e, object, name, n, &arg_ts)
+            }
+            _ => {
+                // Call through a value.
+                let callable = |t: &Type| -> Option<bool> {
+                    match t {
+                        Type::Any => None,
+                        Type::Function(_) | Type::ClassValue(_) => Some(true),
+                        _ => Some(false),
+                    }
+                };
+                let ms = ct.members();
+                let flags: Vec<Option<bool>> = ms.iter().map(callable).collect();
+                let all = flags.iter().all(|f| *f == Some(true));
+                let none = flags.iter().all(|f| *f == Some(false));
+                if self.strict && !all && !ct.is_any() {
+                    let params = vec![self.text(callee.span), self.ty(&ct)];
+                    self.warn(ErrorCode::MayNotBeCallable, callee.span, params);
+                } else if none && !ct.is_any() {
+                    let params = vec![self.text(callee.span), self.ty(&ct)];
+                    self.warn(ErrorCode::NotCallable, callee.span, params);
+                }
+                match &ct {
+                    Type::Function(f) => {
+                        if (n < f.min || n > f.max) && f.max != 0
+                            || (f.max == 0 && f.min == 0 && n > 0 && !f.params.is_empty())
+                            || f.min > n
+                        {
+                            self.diag(
+                                self.strict,
+                                ErrorCode::InvalidParameterCount,
+                                e.span,
+                                vec![],
+                            );
+                        } else {
+                            let ps = f.params.clone();
+                            self.check_call_args(e.span, &arg_ts, &ps, false);
+                        }
+                        f.ret.clone()
+                    }
+                    Type::ClassValue(Some(ClassRef::User(c))) => Type::Instance(*c),
+                    _ => Type::Any,
+                }
+            }
+        }
+    }
+
+    /// v5 overload resolution (spec syntax §9.5 rule 19): the candidate of matching arity
+    /// with the smallest argument distance; ties → `AMBIGUOUS_OVERLOAD`.
+    fn resolve_overload(&mut self, name: &str, f: FuncId, args: &[Type], callee: &Expr) -> FuncId {
+        let Some(cands) = self.overloads.get(name).cloned() else {
+            return f;
+        };
+        if cands.len() < 2 {
+            return f;
+        }
+        let n = args.len();
+        let mut best: Vec<(usize, FuncId)> = Vec::new();
+        for c in cands {
+            let info = &self.out.funcs[c];
+            if n < info.min_args || n > info.max_args {
+                continue;
+            }
+            let ps = self.param_types(c);
+            let d: usize = args
+                .iter()
+                .zip(&ps)
+                .map(|(a, p)| match p.accepts(a, &self.out) {
+                    Cast::Equals => 0,
+                    Cast::Upcast => 1,
+                    Cast::SafeDowncast => 100,
+                    Cast::UnsafeDowncast => 1000,
+                    Cast::Incompatible => 10000,
+                })
+                .sum();
+            best.push((d, c));
+        }
+        best.sort_by_key(|x| x.0);
+        let Some(&(d0, c0)) = best.first() else {
+            return f;
+        };
+        if best.len() > 1 && best[1].0 == d0 && d0 < 10000 {
+            self.err(
+                ErrorCode::AmbiguousOverload,
+                callee.span,
+                vec![name.to_string()],
+            );
+        }
+        self.out
+            .bindings
+            .insert(NodeId::of(callee), Binding::Function(c0));
+        if self.cur_func() != c0 {
+            self.out.funcs[c0].uses += 1;
+        }
+        c0
+    }
+
+    /// Declared parameter types of a function (`any` when untyped).
+    fn param_types(&self, f: FuncId) -> Vec<Type> {
+        self.out.funcs[f]
+            .params
+            .iter()
+            .map(|&v| self.out.vars[v].declared.clone().unwrap_or(Type::Any))
+            .collect()
+    }
+
+    /// Generic argument check of a call (spec syntax §9.5 rule 24).
+    fn check_call_args(&mut self, span: Span, args: &[Type], params: &[Type], method: bool) {
+        let mut worst = Cast::Equals;
+        for (a, p) in args.iter().zip(params) {
+            if p.is_any() {
+                continue;
+            }
+            worst = worst.max(p.accepts(a, &self.out));
+        }
+        if worst <= Cast::Upcast || !(worst == Cast::Incompatible || self.strict) {
+            return;
+        }
+        let at: Vec<String> = args.iter().map(|t| self.ty(t)).collect();
+        let pt: Vec<String> = params.iter().take(args.len()).map(|t| self.ty(t)).collect();
+        let ps = vec![
+            format!("({})", at.join(", ")),
+            format!("({})", pt.join(", ")),
+        ];
+        if worst == Cast::Incompatible {
+            self.diag(method || self.strict, ErrorCode::IncompatibleType, span, ps);
+        } else {
+            self.warn(ErrorCode::DangerousConversion, span, ps);
+        }
+    }
+
+    /// Argument check against the constructor selected for `n` arguments.
+    fn check_ctor_args(&mut self, c: ClassId, span: Span, args: &[Type]) {
+        let n = args.len();
+        for k in self.out.class_chain(c) {
+            let ctors = self.out.classes[k].constructors.clone();
+            if let Some(m) = ctors.iter().find(|m| m.min <= n && n <= m.max) {
+                let ps = self.param_types(m.func);
+                self.check_call_args(span, args, &ps, true);
+                return;
+            }
+            if !ctors.is_empty() {
+                return;
+            }
+        }
+    }
+
+    fn system_call(
+        &mut self,
+        e: &Expr,
+        callee: &Expr,
+        name: &str,
+        arg_ts: &[Type],
+        args: &[Expr],
+    ) -> Type {
+        let n = arg_ts.len();
+        if let Some((min, max)) = (self.externals)(name) {
+            if n < min || n > max {
+                self.err(ErrorCode::InvalidParameterCount, callee.span, vec![]);
+            }
+            return Type::Any;
+        }
+        match stdlib::lookup(name, self.version as u8) {
+            Lookup::Found(def) => {
+                if n < def.min_args || n > def.max_args {
+                    self.err(ErrorCode::InvalidParameterCount, callee.span, vec![]);
+                    self.diag(
+                        self.strict,
+                        ErrorCode::InvalidParameterCount,
+                        e.span,
+                        vec![],
+                    );
+                    return Type::Any;
+                }
+                if name == "fileRead" {
+                    let literal = args
+                        .first()
+                        .is_some_and(|a| matches!(a.kind, ExprKind::String(_)));
+                    if !literal {
+                        self.err(ErrorCode::FilePathExpected, callee.span, vec![]);
+                    } else {
+                        self.err(ErrorCode::FileNotFound, callee.span, vec![]);
+                    }
+                }
+                self.check_system_args(name, arg_ts, args);
+                signatures::return_type(name, arg_ts)
+            }
+            Lookup::NotAvailable => {
+                let def = stdlib::FUNCTIONS.iter().find(|d| d.name == name);
+                let min = def.map_or(1, |d| d.since);
+                self.err(
+                    ErrorCode::FunctionNotAvailable,
+                    callee.span,
+                    vec![min.to_string(), self.version.to_string()],
+                );
+                Type::Any
+            }
+            Lookup::Removed { replacement } => {
+                let def = stdlib::FUNCTIONS.iter().find(|d| d.name == name);
+                let max = def.and_then(|d| d.until).map_or(4, |u| u.0);
+                match replacement {
+                    Some(r) => self.err(
+                        ErrorCode::RemovedFunctionReplacement,
+                        callee.span,
+                        vec![max.to_string(), self.version.to_string(), r],
+                    ),
+                    None => self.err(
+                        ErrorCode::RemovedFunction,
+                        callee.span,
+                        vec![max.to_string(), self.version.to_string()],
+                    ),
+                }
+                Type::Any
+            }
+            Lookup::Unknown => Type::Any,
+        }
+    }
+
+    fn check_system_args(&mut self, name: &str, arg_ts: &[Type], args: &[Expr]) {
+        let sigs: Vec<signatures::Sig> = signatures::signatures(name)
+            .into_iter()
+            .filter(|s| s.params.len() == arg_ts.len())
+            .collect();
+        if sigs.is_empty() {
+            return;
+        }
+        let cost = |c: Cast| match c {
+            Cast::Equals => 0,
+            Cast::Upcast => 1,
+            Cast::SafeDowncast => 100,
+            Cast::UnsafeDowncast => 1000,
+            Cast::Incompatible => 10000,
+        };
+        let mut best: Option<(usize, usize)> = None;
+        for (i, s) in sigs.iter().enumerate() {
+            let d: usize = s
+                .params
+                .iter()
+                .zip(arg_ts)
+                .map(|(p, a)| cost(p.accepts(a, &self.out)))
+                .sum::<usize>()
+                .min(1000);
+            if best.is_none_or(|(_, bd)| d < bd) {
+                best = Some((i, d));
+            }
+        }
+        let Some((bi, _)) = best else { return };
+        let s = sigs[bi].clone();
+        for (i, (p, a)) in s.params.iter().zip(arg_ts).enumerate() {
+            let c = p.accepts(a, &self.out);
+            if c == Cast::Incompatible {
+                let params = vec![
+                    (i + 1).to_string(),
+                    self.text(args[i].span),
+                    self.ty(a),
+                    self.ty(p),
+                ];
+                self.diag(
+                    self.strict,
+                    ErrorCode::WrongArgumentType,
+                    args[i].span,
+                    params,
+                );
+            } else if self.strict && c >= Cast::SafeDowncast && !a.is_any() {
+                let params = vec![format!("({})", self.ty(a)), format!("({})", self.ty(p))];
+                self.warn(ErrorCode::DangerousConversion, args[i].span, params);
+            } else if self.strict && a.is_any() && c == Cast::UnsafeDowncast && !p.is_any() {
+                let params = vec![format!("({})", self.ty(a)), "()".to_string()];
+                self.warn(ErrorCode::DangerousConversion, args[i].span, params);
+            }
+        }
+    }
+
+    fn method_call(
+        &mut self,
+        e: &Expr,
+        object: &Expr,
+        name: &Ident,
+        n: usize,
+        arg_ts: &[Type],
+    ) -> Type {
+        let ot = self
+            .out
+            .types
+            .get(&NodeId::of(object))
+            .cloned()
+            .unwrap_or(Type::Any);
+        let member = name.name.as_str();
+        let _ = e;
+        match (&object.kind, &ot) {
+            (ExprKind::Super, _) => {
+                let Some(ctx) = self.class_ctx else {
+                    return Type::Any;
+                };
+                let Some(p) = self.out.classes[ctx.class].parent else {
+                    return Type::Any;
+                };
+                let ms = self.method_info(p, member, ctx.is_static);
+                if let Some((_, m)) = ms.iter().find(|(_, m)| m.min <= n && n <= m.max) {
+                    return self.out.funcs[m.func].ret.clone();
+                }
+                if ms.is_empty() && n == 0 && (member == "keys" || member == "values") {
+                    return Type::any_array();
+                }
+                if ms.is_empty() {
+                    let pn = self.out.classes[p].name.clone();
+                    self.err(
+                        ErrorCode::UnknownMethod,
+                        name.span,
+                        vec![pn, member.to_string()],
+                    );
+                } else {
+                    self.err(ErrorCode::InvalidParameterCount, name.span, vec![]);
+                }
+                Type::Any
+            }
+            (_, Type::Instance(c)) => {
+                let c = *c;
+                let ms = self.method_info(c, member, false);
+                if let Some((decl, m)) = ms.iter().find(|(_, m)| m.min <= n && n <= m.max) {
+                    let from = self.class_ctx.map(|x| x.class);
+                    let denied = match m.access {
+                        Access::Public => false,
+                        Access::Private => from != Some(*decl),
+                        Access::Protected => !from.is_some_and(|f| {
+                            self.out.class_chain(f).contains(decl)
+                                || self.out.class_chain(*decl).contains(&f)
+                        }),
+                    };
+                    if denied {
+                        let dn = self.out.classes[*decl].name.clone();
+                        let code = if m.access == Access::Private {
+                            ErrorCode::PrivateMethod
+                        } else {
+                            ErrorCode::ProtectedMethod
+                        };
+                        self.err(code, name.span, vec![dn, member.to_string()]);
+                    }
+                    let ps = self.param_types(m.func);
+                    self.check_call_args(e.span, arg_ts, &ps, true);
+                    return self.out.funcs[m.func].ret.clone();
+                }
+                if !ms.is_empty() {
+                    self.err(ErrorCode::InvalidParameterCount, e.span, vec![]);
+                }
+                Type::Any
+            }
+            (_, Type::ClassValue(Some(ClassRef::User(c)))) => {
+                let c = *c;
+                let ms = self.method_info(c, member, true);
+                if let Some((decl, m)) = ms.iter().find(|(_, m)| m.min <= n && n <= m.max) {
+                    let from = self.class_ctx.map(|x| x.class);
+                    let denied = match m.access {
+                        Access::Public => false,
+                        Access::Private => from != Some(c),
+                        Access::Protected => !from.is_some_and(|f| {
+                            self.out.class_chain(f).contains(decl)
+                                || self.out.class_chain(*decl).contains(&f)
+                        }),
+                    };
+                    if denied {
+                        let cn = self.out.classes[c].name.clone();
+                        let code = if m.access == Access::Private {
+                            ErrorCode::PrivateStaticMethod
+                        } else {
+                            ErrorCode::ProtectedStaticMethod
+                        };
+                        self.err(code, name.span, vec![cn, member.to_string()]);
+                    }
+                    let ps = self.param_types(m.func);
+                    self.check_call_args(e.span, arg_ts, &ps, false);
+                    return self.out.funcs[m.func].ret.clone();
+                }
+                if !ms.is_empty() {
+                    self.err(ErrorCode::InvalidParameterCount, e.span, vec![]);
+                }
+                Type::Any
+            }
+            (_, Type::ClassValue(_)) if self.v5() => {
+                // Namespace call `Math.sqrt(x)`, `Array.push(a, x)`.
+                if let ExprKind::Ident(class) = &object.kind
+                    && let Some(def) = stdlib::lookup_static(class, member, self.version as u8)
+                    && (n < def.min_args || n > def.max_args)
+                {
+                    self.err(ErrorCode::InvalidParameterCount, name.span, vec![]);
+                }
+                Type::Any
+            }
+            _ => Type::Any,
+        }
+    }
+}
+
+/// Statements at top level (including v5 `export` declarations).
+fn top_level(stmts: &[Stmt]) -> Vec<&Stmt> {
+    let mut out = Vec::new();
+    for s in stmts {
+        match &s.kind {
+            StmtKind::Export(ExportDecl::Decl(inner)) => out.push(&**inner),
+            _ => out.push(s),
+        }
+    }
+    out
+}
+
+/// (min, max) argument counts of a parameter list.
+pub(crate) fn arity(params: &[Param]) -> (usize, usize) {
+    let min = params.iter().filter(|p| p.default.is_none()).count();
+    (min, params.len())
+}
+
+fn member_name(m: &ClassMember) -> String {
+    match &m.kind {
+        MemberKind::Field { name, .. } | MemberKind::Method { name, .. } => name.name.clone(),
+        MemberKind::Constructor { .. } => "constructor".into(),
+    }
+}
+
+fn strip_non_null(e: &Expr) -> &Expr {
+    match &e.kind {
+        ExprKind::Postfix {
+            op: PostfixOp::NonNull,
+            operand,
+            ..
+        } => strip_non_null(operand),
+        ExprKind::Paren(inner) => strip_non_null(inner),
+        _ => e,
+    }
+}
+
+/// Whether an interval bound is infinite (absent, `∞`, `-∞`, an overflowing literal).
+fn infinite_bound(b: Option<&Expr>, _upper: bool) -> bool {
+    match b {
+        None => true,
+        Some(e) => match &e.kind {
+            ExprKind::Number(n) => match n.value {
+                NumberValue::Real(r) => r.is_infinite(),
+                _ => false,
+            },
+            ExprKind::Paren(inner) => infinite_bound(Some(inner), _upper),
+            _ => false,
+        },
+    }
+}
+
+/// Key and value types of the elements of an iterable type.
+fn element_types(t: &Type) -> (Type, Type) {
+    match t {
+        Type::Array(e) => (
+            Type::Int,
+            if **e == Type::Empty {
+                Type::Any
+            } else {
+                (**e).clone()
+            },
+        ),
+        Type::Map(k, v) => (
+            if **k == Type::Empty {
+                Type::Any
+            } else {
+                (**k).clone()
+            },
+            if **v == Type::Empty {
+                Type::Any
+            } else {
+                (**v).clone()
+            },
+        ),
+        Type::Set(e) => (
+            Type::Int,
+            if **e == Type::Empty {
+                Type::Any
+            } else {
+                (**e).clone()
+            },
+        ),
+        Type::Interval(e) => (
+            Type::Int,
+            match **e {
+                Type::Int => Type::Int,
+                Type::Real => Type::Real,
+                _ => Type::Any,
+            },
+        ),
+        _ => (Type::Any, Type::Any),
+    }
+}
+
+/// Static type of `c[k]` (spec syntax §9.9).
+fn index_result(t: &Type, strict: bool) -> Type {
+    match t {
+        Type::Array(e) => {
+            let e = if **e == Type::Empty {
+                Type::Any
+            } else {
+                (**e).clone()
+            };
+            if strict || e.is_any() {
+                e
+            } else {
+                e.nullable()
+            }
+        }
+        Type::Map(_, v) => {
+            let v = if **v == Type::Empty {
+                Type::Any
+            } else {
+                (**v).clone()
+            };
+            if v.is_any() { v } else { v.nullable() }
+        }
+        Type::Str => Type::Str,
+        _ => Type::Any,
+    }
+}
+
+/// Direct sub-expressions of an expression (lambda and function bodies excluded).
+fn sub_exprs(e: &Expr) -> Vec<&Expr> {
+    match &e.kind {
+        ExprKind::Template(parts) => parts
+            .iter()
+            .filter_map(|p| match p {
+                TemplatePart::Expr(x) => Some(x),
+                TemplatePart::Text(..) => None,
+            })
+            .collect(),
+        ExprKind::Array(xs) => xs.iter().collect(),
+        ExprKind::Map(es) => es.iter().flat_map(|m| [&m.key, &m.value]).collect(),
+        ExprKind::Set(items) => items
+            .iter()
+            .flat_map(|i| match i {
+                SetItem::Value(x) => vec![x],
+                SetItem::Range(a, b) => vec![a, b],
+            })
+            .collect(),
+        ExprKind::Interval(i) => i.lower.iter().chain(i.upper.iter()).map(|b| &**b).collect(),
+        ExprKind::Object(fs) => fs.iter().map(|f| &f.value).collect(),
+        ExprKind::Paren(x) => vec![x],
+        ExprKind::Unary { operand, .. } | ExprKind::Postfix { operand, .. } => vec![operand],
+        ExprKind::Binary { left, right, .. } => vec![left, right],
+        ExprKind::Ternary {
+            cond,
+            then,
+            otherwise,
+        } => vec![cond, then, otherwise],
+        ExprKind::Cast { expr, .. } => vec![expr],
+        ExprKind::Call { callee, args } => {
+            let mut v: Vec<&Expr> = vec![callee];
+            v.extend(args.iter());
+            v
+        }
+        ExprKind::Index { target, index, .. } => vec![target, index],
+        ExprKind::Slice {
+            target,
+            start,
+            end,
+            step,
+            ..
+        } => {
+            let mut v: Vec<&Expr> = vec![target];
+            v.extend(
+                start
+                    .iter()
+                    .chain(end.iter())
+                    .chain(step.iter())
+                    .map(|b| &**b),
+            );
+            v
+        }
+        ExprKind::Member { object, .. } => vec![object],
+        ExprKind::Match(m) => {
+            let mut v: Vec<&Expr> = vec![&m.subject];
+            for a in &m.arms {
+                if let Some(ps) = &a.patterns {
+                    v.extend(ps.iter());
+                }
+                v.push(&a.value);
+            }
+            v
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Visits every expression of a statement list; `tail` tells whether the expression is
+/// the direct value of a (non-optional) `return`.
+fn visit_stmts<'a>(stmts: &'a [Stmt], f: &mut dyn FnMut(&'a Expr, bool)) {
+    for s in stmts {
+        visit_stmt(s, f);
+    }
+}
+
+fn visit_body<'a>(b: &'a Body, f: &mut dyn FnMut(&'a Expr, bool)) {
+    match b {
+        Body::Block(b) => visit_stmts(&b.statements, f),
+        Body::Single(s) => visit_stmt(s, f),
+        Body::Empty(_) => {}
+    }
+}
+
+fn visit_expr<'a>(e: &'a Expr, tail: bool, f: &mut dyn FnMut(&'a Expr, bool)) {
+    f(e, tail);
+    match &e.kind {
+        // Tail position extends into parentheses, ternary branches and the right operand
+        // of `&&` / `||`.
+        ExprKind::Paren(x) => visit_expr(x, tail, f),
+        ExprKind::Ternary {
+            cond,
+            then,
+            otherwise,
+        } => {
+            visit_expr(cond, false, f);
+            visit_expr(then, tail, f);
+            visit_expr(otherwise, tail, f);
+        }
+        ExprKind::Binary {
+            op: BinaryOp::And | BinaryOp::Or,
+            left,
+            right,
+            ..
+        } => {
+            visit_expr(left, false, f);
+            visit_expr(right, tail, f);
+        }
+        _ => {
+            for x in sub_exprs(e) {
+                visit_expr(x, false, f);
+            }
+        }
+    }
+}
+
+fn visit_stmt<'a>(s: &'a Stmt, f: &mut dyn FnMut(&'a Expr, bool)) {
+    match &s.kind {
+        StmtKind::Expr(e) => visit_expr(e, false, f),
+        StmtKind::Var(v) => v
+            .items
+            .iter()
+            .filter_map(|i| i.init.as_ref())
+            .for_each(|e| visit_expr(e, false, f)),
+        StmtKind::Global(g) => g
+            .items
+            .iter()
+            .filter_map(|i| i.init.as_ref())
+            .for_each(|e| visit_expr(e, false, f)),
+        StmtKind::Return(r) => {
+            if let Some(e) = &r.value {
+                let mut inner = e;
+                while let ExprKind::Paren(x) = &inner.kind {
+                    inner = x;
+                }
+                visit_expr(inner, !r.optional, f);
+            }
+        }
+        StmtKind::If(i) => visit_if(i, f),
+        StmtKind::While(w) => {
+            visit_expr(&w.cond, false, f);
+            visit_body(&w.body, f);
+        }
+        StmtKind::DoWhile(d) => {
+            visit_body(&d.body, f);
+            visit_expr(&d.cond, false, f);
+        }
+        StmtKind::For(x) => {
+            visit_expr(&x.init, false, f);
+            visit_expr(&x.cond, false, f);
+            visit_expr(&x.incr, false, f);
+            visit_body(&x.body, f);
+        }
+        StmtKind::ForIn(x) => {
+            visit_expr(&x.iterable, false, f);
+            visit_body(&x.body, f);
+        }
+        StmtKind::ForIt(x) => {
+            visit_expr(&x.iterable, false, f);
+            visit_body(&x.body, f);
+        }
+        StmtKind::Switch(sw) => {
+            visit_expr(&sw.subject, false, f);
+            for c in &sw.clauses {
+                for l in &c.labels {
+                    if let SwitchLabel::Case(e) = l {
+                        visit_expr(e, false, f);
+                    }
+                }
+                visit_stmts(&c.body, f);
+            }
+        }
+        StmtKind::Block(b) => visit_stmts(&b.statements, f),
+        _ => {}
+    }
+}
+
+fn visit_if<'a>(i: &'a IfStmt, f: &mut dyn FnMut(&'a Expr, bool)) {
+    visit_expr(&i.cond, false, f);
+    visit_body(&i.then_body, f);
+    if let Some(e) = &i.else_branch {
+        match &e.kind {
+            ElseKind::If(inner) => visit_if(inner, f),
+            ElseKind::Else(b) => visit_body(b, f),
+        }
+    }
+}

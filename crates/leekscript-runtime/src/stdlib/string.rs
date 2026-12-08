@@ -38,7 +38,8 @@ pub fn length(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
 pub fn char_at(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
     let s = str_param(h, args, 0)?;
     let Some(i) = int_param(h, args, 1)? else {
-        return Ok(Value::Null);
+        // Oracle: a v5 null index yields the default of the return type, `""`.
+        return Ok(Value::from(""));
     };
     if i < 0 || i as u64 >= s.len() as u64 {
         return Ok(Value::Null);
@@ -52,7 +53,8 @@ pub fn char_at(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> 
 pub fn substring(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
     let s = str_param(h, args, 0)?;
     let Some(start) = int_param(h, args, 1)? else {
-        return Ok(Value::Null);
+        // Oracle: a v5 null argument yields the default of the return type, `""`.
+        return Ok(Value::from(""));
     };
     let l = s.len() as i64;
     if args.len() < 3 {
@@ -63,7 +65,7 @@ pub fn substring(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError
         return Ok(Value::Str(LStr::from_slice(&s.units()[start as usize..])));
     }
     let Some(len) = int_param(h, args, 2)? else {
-        return Ok(Value::Null);
+        return Ok(Value::from(""));
     };
     h.ctx().charge(1 + len.max(0) / 10)?;
     if start < 0 || start >= l || len < 0 || start as i128 + len as i128 > l as i128 {

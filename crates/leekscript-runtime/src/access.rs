@@ -15,7 +15,12 @@ fn oob(h: &mut dyn Host, index: i64, size: usize) -> Result<(), RuntimeError> {
     log_error(
         h,
         ErrorCode::ArrayOutOfBound,
-        &[Value::Int(index), Value::Int(size as i64)],
+        // Oracle: these parameters are Java numbers rendered without charge (`pop([])`
+        // costs exactly its static cost + 10 000); passing them as text keeps them free.
+        &[
+            Value::from(index.to_string().as_str()),
+            Value::from(size.to_string().as_str()),
+        ],
     )
 }
 
@@ -330,7 +335,8 @@ pub fn interval_slice(
         out.push(Value::Real(x));
         p += 1;
     }
-    // Spec: operations §3.2 lists no dynamic charge for interval slices.
+    // Oracle: an interval slice charges `C(2 · resultSize)` (`[1..4][::]` costs 10).
+    h.ctx().charge(2 * out.len() as i64)?;
     Ok(Value::Array(Array::from_vec(&ram, out)?))
 }
 

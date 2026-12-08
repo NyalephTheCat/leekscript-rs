@@ -1,0 +1,26 @@
+[package]
+name = "leekscript-vm"
+description = "LeekScript lowering and reference interpreter with exact operation counting (v4 and v5) (unofficial)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["leekscript", "leekwars", "interpreter"]
+categories = ["compilers"]
+
+[dependencies]
+leekscript-syntax = { version = "0.1.0", path = "../leekscript-syntax" }
+leekscript-analysis = { version = "0.1.0", path = "../leekscript-analysis" }
+leekscript-runtime = { version = "0.1.0", path = "../leekscript-runtime" }
+num-bigint = "0.4"
+num-traits = "0.2"
+stacker = "0.1"
+
+[dev-dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

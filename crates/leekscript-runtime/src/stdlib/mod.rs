@@ -237,7 +237,8 @@ pub fn wrong_argument(
         h,
         ErrorCode::WrongArgumentType,
         &[
-            Value::Int(index as i64),
+            // Oracle: the index is rendered without charge.
+            Value::from(index.to_string().as_str()),
             v.clone(),
             Value::from(v.type_name().as_str()),
             Value::from(expected),

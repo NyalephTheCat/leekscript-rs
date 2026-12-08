@@ -1,0 +1,18 @@
+[package]
+name = "leekscript-analysis"
+description = "LeekScript name resolution, static types and analysis diagnostics (v4 and v5) (unofficial)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["leekscript", "leekwars", "analysis"]
+categories = ["compilers"]
+
+[dependencies]
+leekscript-syntax = { version = "0.1.0", path = "../leekscript-syntax" }
+leekscript-runtime = { version = "0.1.0", path = "../leekscript-runtime" }
+
+[lints]
+workspace = true

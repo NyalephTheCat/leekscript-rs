@@ -29,7 +29,11 @@ fn oob(h: &mut dyn Host, index: i64, size: usize) -> Result<(), RuntimeError> {
     log_error(
         h,
         ErrorCode::ArrayOutOfBound,
-        &[Value::Int(index), Value::Int(size as i64)],
+        // Oracle: rendered without charge (see `access::oob`).
+        &[
+            Value::from(index.to_string().as_str()),
+            Value::from(size.to_string().as_str()),
+        ],
     )
 }
 

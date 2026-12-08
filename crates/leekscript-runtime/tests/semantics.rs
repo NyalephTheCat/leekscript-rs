@@ -527,8 +527,8 @@ fn array_access_and_errors() {
     ));
     let before = h.ops();
     assert!(array_get(&mut h, &arr, &Value::Int(5)).unwrap().is_null());
-    // 1 (read) + 10 000 (log) + two integer parameters rendered (C(3) each)
-    assert_eq!(h.ops() - before, 1 + 10_000 + 6);
+    // 1 (read) + 10 000 (log); Oracle: the index and size parameters are not charged.
+    assert_eq!(h.ops() - before, 1 + 10_000);
     assert_eq!(
         last_error(&h).unwrap(),
         (ErrorCode::ArrayOutOfBound, vec!["5".into(), "3".into()])

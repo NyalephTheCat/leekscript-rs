@@ -225,6 +225,8 @@ fn render_into(
             }
             buf.push(b'>' as u16);
         }
+        // Oracle: `C(1)`, then the bounds render like numbers (integer `C(3)`, real `U(3)`,
+        // infinite real bounds included): `[1..[` costs 4, `[1.0..[` 7.
         Value::Interval(iv) => {
             h.ctx().charge(1)?;
             match iv.bounds {
@@ -233,13 +235,13 @@ fn render_into(
                     if f == i64::MIN {
                         push_str(buf, "-∞");
                     } else {
-                        push_str(buf, &f.to_string());
+                        push_str(buf, &int_to_string(h, f)?);
                     }
                     push_str(buf, "..");
                     if t == i64::MAX {
                         push_str(buf, "∞");
                     } else {
-                        push_str(buf, &t.to_string());
+                        push_str(buf, &int_to_string(h, t)?);
                     }
                     buf.push(if iv.right_closed { b']' } else { b'[' } as u16);
                 }
@@ -248,9 +250,9 @@ fn render_into(
                         push_str(buf, "[..]");
                     } else {
                         buf.push(if iv.left_closed { b'[' } else { b']' } as u16);
-                        push_str(buf, &real_to_string(f));
+                        push_str(buf, &real_to_lstring(h, f));
                         push_str(buf, "..");
-                        push_str(buf, &real_to_string(t));
+                        push_str(buf, &real_to_lstring(h, t));
                         buf.push(if iv.right_closed { b']' } else { b'[' } as u16);
                     }
                 }

@@ -316,6 +316,8 @@ pub fn map(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
     let mut c = MapCursor::new(m.clone());
     while let Some((k, v)) = c.next_entry()? {
         let r = call_vkm(h, &f, v, k.clone(), &m)?;
+        // Oracle: each insertion into the result is a map put, `U(3)`.
+        h.ctx().charge_unchecked(3);
         out.insert(k, r)?;
     }
     Ok(Value::Map(out))
@@ -331,6 +333,8 @@ pub fn filter(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
     let mut c = MapCursor::new(m.clone());
     while let Some((k, v)) = c.next_entry()? {
         if truthy(&call_vkm(h, &f, v.clone(), k.clone(), &m)?) {
+            // Oracle: each insertion into the result is a map put, `U(3)`.
+            h.ctx().charge_unchecked(3);
             out.insert(k, v)?;
         }
     }

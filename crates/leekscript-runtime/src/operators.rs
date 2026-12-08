@@ -387,6 +387,13 @@ pub fn compare(ctx: &mut Ctx, x: &Value, y: &Value) -> Result<Option<Ordering>, 
     if (is_big(x) || is_big(y))
         && let (Some(a), Some(b)) = (integer_like(x), integer_like(y))
     {
+        // Oracle: the non-big operand is converted to a big integer (creation `C(4)`):
+        // `5L > 2` costs 4 more than `5L > 2L` minus a literal.
+        for v in [x, y] {
+            if !is_big(v) {
+                ctx.charge(4)?;
+            }
+        }
         return Ok(Some(a.cmp(&b)));
     }
     let a = real(ctx, x)?;
@@ -621,12 +628,12 @@ fn loose_eq_d(ctx: &mut Ctx, x: &Value, y: &Value, d: usize) -> Result<bool, Run
         Value::Set(a) => match y {
             Value::Set(b) => {
                 ctx.charge(1)?;
-                // Spec §3.2 (operations): "Container equality: set — C(1); then C(2n)" — the
-                // second charge is applied unconditionally, n being the left set's size.
-                ctx.charge(2 * a.len() as i64)?;
+                // Oracle: the `C(2n)` charge only happens when both sizes are equal
+                // (`<'a', 'b'> == <'a', 'b', 'c', 'd'>` costs 14).
                 if a.len() != b.len() {
                     return Ok(false);
                 }
+                ctx.charge(2 * a.len() as i64)?;
                 Ok(a.values().iter().all(|v| b.contains(v)))
             }
             _ => Ok(false),

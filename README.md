@@ -10,7 +10,9 @@ is a parameter). Part of the project described in
 |---|---|
 | `leekscript-syntax` | lexer, parser, typed syntax tree with spans, parse diagnostics — every in-scope conformance case passes |
 | `leekscript-runtime` | values, operators, printing (Java `Double.toString`-exact), containers, Java-exact TimSort and `java.util.Random`, operation and RAM accounting hooks, the whole non-fight standard library |
-| analysis, interpreter, Cranelift, LSP, formatter | next |
+| `leekscript-analysis` | name resolution, type inference, every analysis diagnostic with official codes and order |
+| `leekscript-vm` | lowering to an IR with static charges placed, reference interpreter with exact operation counts and RAM, host-function table — conformance v4 99.74%, v5 99.80%, ops exact on every `ops` case |
+| v1–v3 runtime/analysis/VM, Cranelift, LSP, formatter | next |
 
 ## Specification and conformance
 
