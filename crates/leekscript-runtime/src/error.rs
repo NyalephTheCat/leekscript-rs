@@ -175,6 +175,10 @@ pub struct RuntimeError {
     /// A console warning line the host must log before reporting the error (e.g. the
     /// `[RAM error] RAM used: N` line that precedes `OUT_OF_MEMORY`).
     pub warning: Option<String>,
+    /// The reference raises this error as a Java exception (a failed cast, a null
+    /// dereference) rather than as a LeekScript error: a method called through a receiver
+    /// of unknown type logs it and returns null instead of stopping (semantics §6.5).
+    pub host_exception: bool,
 }
 
 impl RuntimeError {
@@ -184,6 +188,7 @@ impl RuntimeError {
             code,
             params: Vec::new(),
             warning: None,
+            host_exception: false,
         }
     }
 
@@ -193,6 +198,16 @@ impl RuntimeError {
             code,
             params,
             warning: None,
+            host_exception: false,
+        }
+    }
+
+    /// [`RuntimeError::with_params`] for an error the reference raises as a Java exception
+    /// ([`RuntimeError::host_exception`]).
+    pub fn host(code: ErrorCode, params: Vec<String>) -> Self {
+        RuntimeError {
+            host_exception: true,
+            ..RuntimeError::with_params(code, params)
         }
     }
 
@@ -212,6 +227,7 @@ impl RuntimeError {
             code: ErrorCode::OutOfMemory,
             params: Vec::new(),
             warning,
+            host_exception: false,
         }
     }
 

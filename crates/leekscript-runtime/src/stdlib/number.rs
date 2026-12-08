@@ -1,7 +1,7 @@
 //! Number / Math functions (stdlib §3).
 //!
-//! Transcendental functions use the `libm` crate (a port of musl/fdlibm), identical on every
-//! target. Spec §3 (Open): HotSpot intrinsics may differ from fdlibm by ≤ 1 ulp.
+//! Transcendental functions follow `java.lang.Math` through [`crate::jmath`] (spec §3
+//! "Precision").
 
 use num_bigint::{BigInt, BigUint};
 use num_traits::{Signed, Zero};
@@ -9,6 +9,7 @@ use num_traits::{Signed, Zero};
 use crate::bigops::{self, MAX_BIG_BITS};
 use crate::ctx::Host;
 use crate::error::RuntimeError;
+use crate::jmath;
 use crate::numfmt::shortest_digits;
 use crate::operators::java_pow;
 use crate::render::java_bit_length;
@@ -92,31 +93,31 @@ pub fn max(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
 
 /// `cos(x)`.
 pub fn cos(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
-    r1(h, args, libm::cos)
+    r1(h, args, jmath::cos)
 }
 /// `sin(x)`.
 pub fn sin(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
-    r1(h, args, libm::sin)
+    r1(h, args, jmath::sin)
 }
 /// `tan(x)`.
 pub fn tan(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
-    r1(h, args, libm::tan)
+    r1(h, args, jmath::tan)
 }
 /// `acos(x)`.
 pub fn acos(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
-    r1(h, args, libm::acos)
+    r1(h, args, jmath::acos)
 }
 /// `asin(x)`.
 pub fn asin(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
-    r1(h, args, libm::asin)
+    r1(h, args, jmath::asin)
 }
 /// `atan(x)`.
 pub fn atan(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
-    r1(h, args, libm::atan)
+    r1(h, args, jmath::atan)
 }
 /// `atan2(y, x)`.
 pub fn atan2(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
-    r2(h, args, libm::atan2)
+    r2(h, args, jmath::atan2)
 }
 /// `toRadians(deg)`: one multiplication by the double constant.
 pub fn to_radians(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
@@ -128,27 +129,27 @@ pub fn to_degrees(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeErro
 }
 /// `sqrt(x)` (correctly rounded).
 pub fn sqrt(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
-    r1(h, args, libm::sqrt)
+    r1(h, args, jmath::sqrt)
 }
 /// `cbrt(x)`.
 pub fn cbrt(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
-    r1(h, args, libm::cbrt)
+    r1(h, args, jmath::cbrt)
 }
 /// `exp(x)`.
 pub fn exp(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
-    r1(h, args, libm::exp)
+    r1(h, args, jmath::exp)
 }
 /// `log(x)` (natural logarithm).
 pub fn log(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
-    r1(h, args, libm::log)
+    r1(h, args, jmath::log)
 }
 /// `log10(x)`.
 pub fn log10(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
-    r1(h, args, libm::log10)
+    r1(h, args, jmath::log10)
 }
 /// `log2(x)` = `log(x) / log(2)`.
 pub fn log2(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
-    r1(h, args, |x| libm::log(x) / libm::log(2.0))
+    r1(h, args, jmath::log2)
 }
 /// `hypot(x, y)` (Java `StrictMath.hypot`, the fdlibm algorithm).
 pub fn hypot(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
@@ -272,9 +273,24 @@ pub fn round(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
 
 /// `pow(base, exp)`: two big integers → exact power, otherwise `Math.pow` on reals.
 pub fn pow(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
-    // Oracle: with a big operand, `pow` is the `**` operator (`pow(2L, 10)` is `1024`).
     let (x, y) = (arg(args, 0), arg(args, 1));
-    if matches!(x, Value::Big(_)) || matches!(y, Value::Big(_)) {
+    // Oracle: the big-integer version takes two integers, one of them big; anything else
+    // is the real version (`pow(2L, 2.5)`, `pow(2L, "3")` and `pow(2L, null)` are reals).
+    let integral = |v: &Value| matches!(v, Value::Int(_) | Value::Big(_));
+    if integral(&x) && integral(&y) && (matches!(x, Value::Big(_)) || matches!(y, Value::Big(_))) {
+        // Oracle: the library function converts the other operand to a big integer first
+        // (a creation, charged), unlike the operator (`pow(2L, 10)` costs 4 more than
+        // `2L ** 10`).
+        let big = |h: &mut dyn Host, v: Value| -> Result<Value, RuntimeError> {
+            match v {
+                Value::Big(_) => Ok(v),
+                other => {
+                    let b = crate::convert::to_big(h.ctx(), &other)?;
+                    Value::big(&h.ctx().ram.clone(), b)
+                }
+            }
+        };
+        let (x, y) = (big(h, x)?, big(h, y)?);
         return crate::operators::pow(h.ctx(), &x, &y);
     }
     r2(h, args, java_pow)
@@ -407,9 +423,7 @@ pub fn set_bit(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> 
         }
         let bits = java_bit_length(&b.value) as i64;
         if bit as u64 >= MAX_BIG_BITS {
-            return Err(RuntimeError::out_of_memory(Some(
-                "BigInteger too large".into(),
-            )));
+            return Err(bigops::too_big(bits.max(MAX_BIG_BITS as i64 + 1)));
         }
         h.ctx().charge(1 + bits / 128)?;
         let mut n = b.value.clone();

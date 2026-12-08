@@ -31,7 +31,7 @@ pub fn larr(h: &mut dyn Host, args: &[Value], i: usize) -> Result<Rc<LegacyArray
     match arg(args, i) {
         Value::Legacy(a) => Ok(a),
         other => {
-            wrong_argument(h, i, &other, "Array (V1-3)")?;
+            wrong_argument(h, i + 1, &other, "Array (V1-3)")?;
             let ram = h.ctx().ram.clone();
             LegacyArray::new(&ram)
         }

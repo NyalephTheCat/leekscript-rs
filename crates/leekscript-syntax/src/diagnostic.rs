@@ -137,6 +137,8 @@ pub enum ErrorCode {
     ComparisonAlwaysFalse,
     /// `COMPARISON_ALWAYS_TRUE`.
     ComparisonAlwaysTrue,
+    /// `COMPILE_JAVA`: the reference's generated Java does not compile (v1–3 `arrayToSet`).
+    CompileJava,
     /// `CONSTRUCTOR_ALREADY_EXISTS`.
     ConstructorAlreadyExists,
     /// `CONTINUE_OUT_OF_LOOP`.
@@ -417,6 +419,7 @@ impl ErrorCode {
         Self::CommaExpected,
         Self::ComparisonAlwaysFalse,
         Self::ComparisonAlwaysTrue,
+        Self::CompileJava,
         Self::ConstructorAlreadyExists,
         Self::ContinueOutOfLoop,
         Self::DangerousConversion,
@@ -578,6 +581,7 @@ impl ErrorCode {
             Self::CommaExpected => "COMMA_EXPECTED",
             Self::ComparisonAlwaysFalse => "COMPARISON_ALWAYS_FALSE",
             Self::ComparisonAlwaysTrue => "COMPARISON_ALWAYS_TRUE",
+            Self::CompileJava => "COMPILE_JAVA",
             Self::ConstructorAlreadyExists => "CONSTRUCTOR_ALREADY_EXISTS",
             Self::ContinueOutOfLoop => "CONTINUE_OUT_OF_LOOP",
             Self::DangerousConversion => "DANGEROUS_CONVERSION",
@@ -731,6 +735,7 @@ impl ErrorCode {
             Self::ClosingSquareBracketExpected => Some(18),
             Self::ColonExpectedAfterCase => Some(147),
             Self::CommaExpected => Some(123),
+            Self::CompileJava => Some(62),
             Self::ConstructorAlreadyExists => Some(43),
             Self::ContinueOutOfLoop => Some(13),
             Self::DivisionByZero => Some(57),

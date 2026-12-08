@@ -26,7 +26,7 @@ cargo xtask oracle build                                   # clone the pinned co
 cargo xtask oracle build --upstream ../old/reference/leekscript   # or copy a local checkout
 cargo xtask oracle build --commit <full sha> --pin         # another commit, and pin it
 
-cargo xtask oracle eval 'return [1, 2] + [3]' --version 5 [--strict] [--max-ops N]
+cargo xtask oracle eval 'return [1, 2] + [3]' --version 5 [--strict] [--max-ops N] [--seed S]
 cargo xtask oracle run --input cases.jsonl --output results.jsonl [--jobs 4] [--timeout-ms 10000]
 cargo xtask oracle conformance [--versions 4,5]            # agreement with conformance/cases.json
 ```
@@ -38,7 +38,8 @@ cargo xtask oracle conformance [--versions 4,5]            # agreement with conf
 
 Request (one per line): `{"id": any, "code": "...", "version": 4, "strict": false}`, plus
 optional `max_ops` (default unlimited, as in the official tests), `max_ram` (default
-`AI.MAX_RAM`), `timeout_ms`.
+`AI.MAX_RAM`), `seed` (default 0: the AI's random generator, unseeded upstream, is seeded with
+it so that runs drawing random numbers are reproducible), `timeout_ms`.
 
 Response (one per line, same order):
 

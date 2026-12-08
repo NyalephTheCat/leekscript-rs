@@ -238,15 +238,15 @@ pub fn arg(args: &[Value], i: usize) -> Value {
     args.get(i).cloned().unwrap_or_default()
 }
 
-/// Logs `WRONG_ARGUMENT_TYPE(index, value, type, expected)`.
+/// Logs `WRONG_ARGUMENT_TYPE(index, value, type, expected)`, `index` rendered as given: the
+/// library numbers arguments from 1 (`count('x')` reports `1`), user functions from 0.
 pub fn wrong_argument(
     h: &mut dyn Host,
     index: usize,
     v: &Value,
     expected: &str,
 ) -> Result<(), RuntimeError> {
-    // Spec §1.3: parameters are (argument index, value, its type, expected type); the index
-    // is 0-based here.
+    // Spec §1.3: parameters are (argument index, value, its type, expected type).
     log_error(
         h,
         ErrorCode::WrongArgumentType,
@@ -270,10 +270,15 @@ fn null_numeric(
         if h.ctx().strict {
             return Err(RuntimeError::with_params(
                 ErrorCode::WrongArgumentType,
-                vec![i.to_string(), "null".into(), "null".into(), expected.into()],
+                vec![
+                    (i + 1).to_string(),
+                    "null".into(),
+                    "null".into(),
+                    expected.into(),
+                ],
             ));
         }
-        wrong_argument(h, i, v, expected)?;
+        wrong_argument(h, i + 1, v, expected)?;
         return Ok(true);
     }
     Ok(false)
@@ -312,7 +317,7 @@ pub fn array_param(
     match arg(args, i) {
         Value::Array(a) => Ok(Some(a)),
         other => {
-            wrong_argument(h, i, &other, "array (V4+)")?;
+            wrong_argument(h, i + 1, &other, "Array (V4+)")?;
             Ok(None)
         }
     }
@@ -327,7 +332,7 @@ pub fn map_param(
     match arg(args, i) {
         Value::Map(m) => Ok(Some(m)),
         other => {
-            wrong_argument(h, i, &other, "map")?;
+            wrong_argument(h, i + 1, &other, "Map")?;
             Ok(None)
         }
     }
@@ -339,7 +344,7 @@ pub fn fn_param(h: &mut dyn Host, args: &[Value], i: usize) -> Result<Option<Val
     match arg(args, i) {
         v @ (Value::Function(_) | Value::Class(_)) => Ok(Some(v)),
         other => {
-            wrong_argument(h, i, &other, "function")?;
+            wrong_argument(h, i + 1, &other, "Function")?;
             Ok(None)
         }
     }
@@ -348,7 +353,7 @@ pub fn fn_param(h: &mut dyn Host, args: &[Value], i: usize) -> Result<Option<Val
 fn null_deref(kind: &str) -> RuntimeError {
     // Spec §1.3 (Open): a null set/interval argument reaches the implementation and fails
     // with a host NullPointerException, mapped to IMPOSSIBLE_CAST(null, type).
-    RuntimeError::with_params(ErrorCode::ImpossibleCast, vec!["null".into(), kind.into()])
+    RuntimeError::host(ErrorCode::ImpossibleCast, vec!["null".into(), kind.into()])
 }
 
 /// A `set` parameter: another kind silently gives `None` (default result); null is fatal.
@@ -384,5 +389,5 @@ pub fn sort_cost(n: usize) -> i64 {
         return 1;
     }
     let nf = n as f64;
-    1 + (5.0 * nf * libm::log(nf)) as i64
+    1 + (5.0 * nf * crate::jmath::log(nf)) as i64
 }

@@ -189,7 +189,29 @@ impl<'a> Lowerer<'a> {
                         && m.final_span.is_some()
                         && let Some(v) = literal_value(init)
                     {
-                        self.constants.insert((id, name.name.clone()), v);
+                        // The literal takes the declared type: `static final real R = 5` is
+                        // `5.0` (oracle); other mismatches are left to the run-time conversion.
+                        let declared = self.an.classes[id]
+                            .static_fields
+                            .iter()
+                            .find(|f| f.name == name.name)
+                            .and_then(|f| f.declared.clone())
+                            .map(|t| t.without_null());
+                        let v = match (declared, v) {
+                            (None | Some(Type::Any), v) => Some(v),
+                            (Some(Type::Real), Value::Int(i)) => Some(Value::Real(i as f64)),
+                            (Some(Type::Int), Value::Real(r)) => {
+                                Some(Value::Int(leekscript_runtime::convert::trunc(r)))
+                            }
+                            (Some(Type::Real), v @ Value::Real(_))
+                            | (Some(Type::Int), v @ Value::Int(_))
+                            | (Some(Type::Bool), v @ Value::Bool(_))
+                            | (Some(Type::Str), v @ Value::Str(_)) => Some(v),
+                            _ => None,
+                        };
+                        if let Some(v) = v {
+                            self.constants.insert((id, name.name.clone()), v);
+                        }
                     }
                 }
             }
@@ -404,8 +426,9 @@ impl<'a> Lowerer<'a> {
         }
         match &e.kind {
             ExprKind::Member { object, name, .. } => {
+                // Oracle: a constant not visible here is read (and its error logged).
                 if let Some(Binding::Class(c)) = self.an.binding(&**object) {
-                    return self.constants.get(&(*c, name.name.clone())).cloned();
+                    return self.visible_constant(*c, &name.name);
                 }
                 None
             }
@@ -1304,6 +1327,18 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// The construction of user class `c`: a class extending `Array` or `Map` (directly or
+    /// through its parents) builds a plain empty array or map (oracle: `class A extends Array
+    /// {}`, `new A()` is `[]`, charged 1 like any construction), with its static cost.
+    fn new_callee(&self, c: usize) -> (Callee, i64) {
+        let root = self.an.class_chain(c).last().copied().unwrap_or(c);
+        match self.an.classes[root].builtin_parent.as_deref() {
+            Some("Array") => (Callee::NewBuiltin(BuiltinClass::Array), 1),
+            Some("Map") => (Callee::NewBuiltin(BuiltinClass::Map), 1),
+            _ => (Callee::New(c), 0),
+        }
+    }
+
     /// A `static final` literal field read from the current code, when visible there.
     fn visible_constant(&self, c: usize, name: &str) -> Option<Value> {
         for k in self.an.class_chain(c) {
@@ -1695,7 +1730,7 @@ impl<'a> Lowerer<'a> {
                 let target = self.an.type_of(e);
                 let _ = ty;
                 let conv = self.store_conv_expr(&target, expr);
-                (Expr::Cast(Box::new(x), conv), c + 1)
+                (Expr::As(Box::new(x), conv), c + 1)
             }
             ExprKind::Call { callee, args } => self.call(e, callee, args),
             ExprKind::Index {
@@ -1981,7 +2016,10 @@ impl<'a> Lowerer<'a> {
                 let _ = e;
                 match &operand.kind {
                     ExprKind::Ident(_) => match self.an.binding(operand) {
-                        Some(Binding::Class(c)) => (Expr::Call(Callee::New(*c), Vec::new()), 0),
+                        Some(Binding::Class(c)) => {
+                            let (callee, cost) = self.new_callee(*c);
+                            (Expr::Call(callee, Vec::new()), cost)
+                        }
                         Some(Binding::BuiltinClass(b)) => match builtin_class(b) {
                             Some(b) => (Expr::Call(Callee::NewBuiltin(b), Vec::new()), 0),
                             None => (Expr::Const(Value::Null), 0),
@@ -2287,7 +2325,8 @@ impl<'a> Lowerer<'a> {
                 }
                 Some(Binding::Class(c)) => {
                     let (xs, ac) = self.args(args);
-                    return (Expr::Call(Callee::New(c), xs), ac);
+                    let (callee, cost) = self.new_callee(c);
+                    return (Expr::Call(callee, xs), ac + cost);
                 }
                 Some(Binding::BuiltinClass(b)) => {
                     let (xs, ac) = self.args(args);
@@ -2350,6 +2389,7 @@ impl<'a> Lowerer<'a> {
                         ac + 1,
                     );
                 }
+                let dynamic = !matches!(self.an.type_of(&**object), Type::Instance(_));
                 let (o, oc) = self.expr(object);
                 let (mut xs, ac) = self.args(args);
                 let mut cost = oc + ac + 1;
@@ -2391,7 +2431,13 @@ impl<'a> Lowerer<'a> {
                 }
                 return (
                     Expr::Call(
-                        Callee::Method(Box::new(o), name.name.clone(), resolved, *optional),
+                        Callee::Method(
+                            Box::new(o),
+                            name.name.clone(),
+                            resolved,
+                            *optional,
+                            dynamic,
+                        ),
                         xs,
                     ),
                     cost,
@@ -2408,9 +2454,22 @@ impl<'a> Lowerer<'a> {
                 tc + ic + ac,
             );
         }
+        let ret = match self.an.type_of(callee) {
+            Type::Function(ft) => match ft.ret {
+                Type::Int => Some(Conv::Int(false)),
+                Type::Real => Some(Conv::Real(false)),
+                Type::Bool => Some(Conv::Bool(false)),
+                _ => None,
+            },
+            _ => None,
+        };
         let (c, cc) = self.expr(callee);
         let (xs, ac) = self.value_args(args);
-        (Expr::Call(Callee::Value(Box::new(c)), xs), cc + ac)
+        let call = Expr::Call(Callee::Value(Box::new(c)), xs);
+        match ret {
+            Some(conv) => (Expr::Unbox(Box::new(call), conv), cc + ac),
+            None => (call, cc + ac),
+        }
     }
 }
 
@@ -2544,6 +2603,14 @@ pub(crate) fn conv_of(t: &Type) -> Conv {
         Type::ClassValue(_) => Conv::ClassValue(nullable),
         Type::Instance(c) => Conv::Instance(nullable, c),
         Type::Null => Conv::Null,
+        Type::Union(ms) => {
+            let ms: Vec<Conv> = ms.iter().map(conv_of).collect();
+            if ms.iter().any(|m| m.is_none() || *m == Conv::Null) {
+                Conv::None
+            } else {
+                Conv::Union(nullable, ms)
+            }
+        }
         _ => Conv::None,
     }
 }

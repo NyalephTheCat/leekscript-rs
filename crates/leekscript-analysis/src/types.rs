@@ -430,6 +430,9 @@ impl Type {
             Type::Map(k, v) => {
                 if **k == Type::Any && **v == Type::Any {
                     "Map".into()
+                } else if **k == Type::Empty && **v == Type::Empty {
+                    // Oracle: the empty map literal's type.
+                    "Map<empty>".into()
                 } else {
                     format!("Map<{}, {}>", k.display(h), v.display(h))
                 }

@@ -1,6 +1,6 @@
 //! Runs a snippet: `cargo run -p leekscript-vm --example run -- [1|2|3|4|5] [strict] 'code'`.
 
-use leekscript_syntax::Version;
+use leekscript_syntax::{LineIndex, Version};
 use leekscript_vm::{RunOptions, run};
 
 fn main() {
@@ -20,8 +20,20 @@ fn main() {
     }
     let code = args.join(" ");
     let out = run(&code, &options);
+    let index = LineIndex::new(&code);
+    let at = |o: u32| index.line_col(&code, o as usize);
     for d in &out.diagnostics {
-        println!("{:?} {} {:?}", d.severity, d.code.name(), d.params);
+        let (s, e) = (at(d.span.start), at(d.span.end.max(d.span.start + 1) - 1));
+        println!(
+            "{:?} {} {}:{}-{}:{} {:?}",
+            d.severity,
+            d.code.name(),
+            s.line,
+            s.column,
+            e.line,
+            e.column,
+            d.params
+        );
     }
     println!("result: {:?}", out.result);
     println!("error: {:?}", out.error.as_ref().map(|e| e.to_string()));

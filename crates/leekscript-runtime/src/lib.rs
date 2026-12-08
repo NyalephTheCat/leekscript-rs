@@ -26,6 +26,7 @@ pub mod budget;
 pub mod convert;
 pub mod ctx;
 pub mod error;
+pub mod jmath;
 pub mod json;
 pub mod legacy;
 pub mod lstr;

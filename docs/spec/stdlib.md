@@ -100,10 +100,10 @@ A function owns an ordered list of versions `(return type, parameter types)`.
 | real | *to-real*: same table with: integer → exact conversion; big_integer → nearest double; strings accepted by `Double.parseDouble` (leading/trailing chars ≤ U+0020 ignored, sign, `NaN`, `Infinity`, decimal with optional exponent, hex float with `p` exponent, optional `f/F/d/D` suffix; `NumberSyntax.java`) → parsed value, other strings → length; null → 0.0. (`AI.java:1494-1530`) |
 | string | *to-string* (`AI.string`, §1.10): never fails, `null` becomes `"null"`, numbers are formatted, containers rendered. |
 | big_integer | integer, real (truncated toward zero, exact for large finite reals, saturating for ±∞/NaN), boolean (1/0), string (parsed) → big integer (`BigIntegerValue.java:231-245`). |
-| array (v4+) | must be an array; otherwise logs `WRONG_ARGUMENT_TYPE` (argument index, value, its type, `"array (V4+)"`) and the call **returns the default value** (§1.4) (`AI.java:4289-4295`). |
-| array (v1–3) | must be a legacy array; otherwise logs `WRONG_ARGUMENT_TYPE` and **substitutes a fresh empty legacy array**, then runs the function on it (`AI.java:4336-4342`). |
-| map | must be a map; otherwise logs `WRONG_ARGUMENT_TYPE` and returns the default. |
-| function | must be a function value (user function, lambda, system function, bound method); otherwise logs `WRONG_ARGUMENT_TYPE` and returns the default. |
+| array (v4+) | must be an array; otherwise logs `WRONG_ARGUMENT_TYPE` (argument number, value, its type, `"Array (V4+)"`) and the call **returns the default value** (§1.4) (`AI.java:4289-4295`). Library arguments are numbered **from 1** (`count('x')` → `["1", "x", "string", "Array (V4+)"]`; a method receiver is argument 1), user-function parameters from 0 (oracle). |
+| array (v1–3) | must be a legacy array; otherwise logs `WRONG_ARGUMENT_TYPE` (expected `"Array (V1-3)"`) and **substitutes a fresh empty legacy array**, then runs the function on it (`AI.java:4336-4342`). |
+| map | must be a map; otherwise logs `WRONG_ARGUMENT_TYPE` (expected `"Map"`) and returns the default. |
+| function | must be a function value (user function, lambda, system function, bound method); otherwise logs `WRONG_ARGUMENT_TYPE` (expected `"Function"`) and returns the default. |
 | set, interval, any other class-typed parameter | must be of that kind **or null**; otherwise the call silently returns the default (no log) (`AI.java:2100-2104`). A `null` passes through and the implementation is then invoked on nothing — a host null-dereference that ends the AI turn (**Open:** exact error surfaced; the generator maps such host exceptions via `throwableToError`). |
 | boolean | must be a boolean, else default. **Open:** a `null` reaches an unboxing failure (host exception). Only `setBit`'s third argument uses it. |
 | integer-or-null | integer kept, null kept, real/big truncated, anything else → default (`AI.java:2088-2093`). |
@@ -122,7 +122,8 @@ Examples (`test:TestSystemFunctionArguments.java:37-59`): `setContains('x', 1)` 
 ### 1.5 v5: null to a numeric parameter
 
 In v5 (`NULL_ARGUMENT_NOT_ZERO`), a `null` passed to an integer or real parameter is no longer
-0: it logs `WRONG_ARGUMENT_TYPE` and the call returns its default; in a strict file it is a
+0: it logs `WRONG_ARGUMENT_TYPE` (argument number from 1, `null`, `null`, `integer`/`real`) and
+the call returns its default; in a strict file it is a
 fatal `WRONG_ARGUMENT_TYPE` error (`AI.java:2051-2071`). Example: `'hello'.substring(null, 2)`
 → `""` (`test:TestV5Types.java:230`).
 
@@ -334,13 +335,28 @@ Versions: everything below exists in v1–v4 except the functions marked **v4+**
 (`setMinVersion(4)`). In v5 the pre-v4 functions (math, `rand*`, `toFixed`) are only
 available as `Math.f(…)`/`Number.f(…)`/`x.f()`; the v4+ bit utilities stay free.
 
-**Precision.** Real functions delegate to `java.lang.Math`. `sqrt` is correctly rounded
-(IEEE). `sin cos tan exp log log10 pow` (and possibly `cbrt`) may be served by HotSpot
-intrinsics, which `java.lang.Math` allows to differ from `StrictMath` (fdlibm) by ≤ 1 ulp;
-`asin acos atan atan2 hypot` delegate to `StrictMath` (fdlibm algorithms). **Open:** exact
-bit-for-bit parity of the transcendental functions with the production JVM; recommended
-approach is an fdlibm port plus oracle checks, accepting ≤ 1 ulp differences where the
-intrinsics disagree.
+**Precision.** Real functions delegate to `java.lang.Math`, which may differ from `StrictMath`
+(fdlibm) by one ulp; the results are those of the JVM that runs the reference. Measured on
+HotSpot x86_64 (OpenJDK 27.0.1, AMD Zen 5) with millions of random arguments per function over
+several ranges (tiny, `[-1, 1]`, `[-10³, 10³]`, near multiples of π/2, near 1, overflow and
+underflow thresholds, huge, subnormal, specials):
+
+* `asin acos atan atan2 hypot sqrt`: `Math` = `StrictMath` on every argument (fdlibm 5.3;
+  `sqrt` correctly rounded). The implementation (`leekscript_runtime::jmath`) is bit-exact:
+  fdlibm algorithms, `atan2` ported from fdlibm 5.3 (the `libm` crate's `atan2` differs from it
+  when `|y/x|` > 2^60 and `x` < 0).
+* `sin cos tan exp log log10 pow cbrt`: HotSpot replaces them, in the interpreter and in C1/C2
+  code alike (identical results under `-Xint`, before and after warm-up), by hand-written
+  x86_64 stubs derived from Intel's LIBM; `-XX:-UseLibmIntrinsic` gives yet other results. These
+  are table-driven algorithms specific to the JVM build and the CPU (`log`, `log10` and `pow`
+  round the result of the approximate-reciprocal instruction `rcpps`, whose exact value differs
+  between CPU models), and aarch64 JVMs use fdlibm instead. **Known gap:** the implementation
+  uses the `libm` crate (musl/fdlibm, identical on every target), which differs from the
+  x86_64 stubs in the last bit on about `sin` 2.5 %, `cos` 2.6 %, `tan` 2.5 %, `exp` 4.5 %,
+  `log` 2.5 %, `log10` 0.5 %, `cbrt` 0.2 %, `pow` 7.9 % of arguments (always ≤ 1 ulp). A
+  bit-exact port of the stubs is possible (verified: 0 mismatches on this CPU) but the stubs'
+  code and tables are GPLv2-licensed OpenJDK sources, so it is not part of this toolchain.
+* `log2(x)` = `Math.log(x) / Math.log(2)`, and the sort cost `5 · n · ln n` uses the same `log`.
 
 ### 3.1 `abs(x)`
 Versions: `(real) → real`, `(integer) → integer`, `(big_integer) → big_integer`
@@ -389,8 +405,11 @@ Versions `(real) → integer`, `(integer) → integer` (`LeekFunctions.java:61-7
 ### 3.7 `pow(base, exp)`
 Versions `(real, real) → real`, `(big, big) → big` (`LeekFunctions.java:79-82`,
 `NumberClass.java:138-146`).
-* Unless **both** arguments are big integers, both are converted to real and Java `Math.pow`
-  is used: `pow(2, 10)` is the real `1024.0`.
+* Unless both arguments are integers with at least one big integer, both are converted to real
+  and Java `Math.pow` is used: `pow(2, 10)` is the real `1024.0`, `pow(2L, 2.5)`, `pow(2L, "3")`
+  and `pow(2L, null)` are reals. With two integers, one big (`pow(2L, 10)`), the other is first
+  converted to a big integer (a creation, `C(4 + ⌊bits/1000⌋)`) and the result is the big
+  integer power below (oracle).
 * Two big integers: exponent negative → `0` (even for base 1); exponent clamped to 2^31−1;
   exponent 0, and bases whose two's-complement bit length is ≤ 1 (−2, −1, 0, 1) are computed
   directly without size check; otherwise

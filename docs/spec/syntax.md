@@ -1484,7 +1484,10 @@ the same sequence. They are listed in each rule. **Open:** duplicate counts are 
    for `??=`. INCOMPATIBLE → `ASSIGNMENT_INCOMPATIBLE_TYPE` (E strict / W); strict and downcast →
    `DANGEROUS_CONVERSION_VARIABLE` (W). Params `[rhs text, value type, target text, target type]`,
    whole expression. For `=` the cast may be softened by narrowing (e.g. `m[k]` guarded by
-   `mapContainsKey`).
+   `mapContainsKey`). A global declared without a type is not a checked target (strict mode
+   still gives its slot the initialiser's type at run time). An assignment already refused for
+   its target (`CANNOT_REDEFINE_FUNCTION`, `CANNOT_ASSIGN_FINAL_FIELD`, `CANT_ASSIGN_VALUE`) is
+   still checked against the target's type for `=` (W) (oracle).
 5. `REFERENCE_DEPRECATED` (W, v2+, at `@`): unary `@`. `TRIPLE_EQUALS_DEPRECATED` (W, v4+, at the
    operator): `===`/`!==`.
 
@@ -1508,8 +1511,9 @@ the same sequence. They are listed in each rule. **Open:** duplicate counts are 
 11. Strict and the container type is not entirely indexable (and its narrowed type is not
     either) → `MAY_NOT_BE_INDEXABLE` (W); otherwise if no member type is indexable →
     `NOT_INDEXABLE` (W; the E-in-strict branch is unreachable). At the container, params
-    `[text, type]`. Indexable: string, Array, Map, Object, class instances, class values, any (Set
-    and Interval are not).
+    `[text, type]`. Indexable: string, Array, Map, Object, class instances, class values (Set
+    and Interval are not); `any` counts as possibly not indexable in strict mode (`any a = [1];
+    a[0]` warns, oracle).
 12. Key (or slice start only) vs container key type (Array/string/Interval → integer, Map → K,
     Object/instances/classes → string, any → any, others → none): INCOMPATIBLE →
     `INCOMPATIBLE_TYPE` (W, all modes); strict and UNSAFE_DOWNCAST → `DANGEROUS_CONVERSION` (W).
@@ -1658,9 +1662,53 @@ union with null, otherwise `A | B | C` **in hash-set order** (unspecified, **Ope
   class, else any. `e as T`: T. `@x`: any. Ternary: union of branches (void → null).
 - Index results: `Array<T>` → `T` (strict) / `T?` (non-strict); `Map<K,V>` → `V?`; string →
   string; `any`/`Object` → any; class instance with a literal string key → that member type.
+  As an assignment target a map entry is `V?` (`m[k] = null` is accepted), an element of an
+  empty array literal `void`, an entry of an empty map literal `null`; reading an entry of an
+  empty map literal gives `null`, and its keys are checked against `void` (`INCOMPATIBLE_TYPE`).
+  The empty map literal displays as `Map<empty>`.
 - Literals: array → `Array<union of elements>` (`Array<empty>` if empty); map, set likewise; `{}`
   → Object; numbers integer/real; `L` literals big_integer; intervals: `[..]` → `Interval<empty>`,
   a real or infinite/absent bound → `Interval<real>`, an integer bound → `Interval<integer>`.
+
+### 9.10 Flow narrowing
+
+(`NarrowingInfo.java`, oracle.) A condition refines the static type of some expressions where
+it is known to hold: in the `then` branch (true), the `else` branch (false), the right operand
+of `&&` (left true) and `||` (left false), ternary branches, a `while` body, and — after
+`if (c) exit` with no `else`, `exit` being a final `return`, `break` or `continue` — the rest of
+the enclosing block (false; symmetrically after `if (c) … else exit`).
+
+1. Narrowable expressions: a variable, `this.f` (or a bare field name in a class), `x.f` with `x`
+   a variable, and a map entry `m[k]`.
+2. `e != null` / `e !== null` / `e is not null` (and the operands swapped): `e` loses `null`
+   when true; `==`, `===`, `is`: when false. `e instanceof C` (C a user class): `e` is `C` when
+   true. `!c` swaps; `a && b` keeps the true narrowings of both, `a || b` the false ones.
+3. `mapContainsKey(m, k)` (v5 `m.containsKey(k)`): `m[k]` takes the map's value type `V` (keeping
+   a nullable `V` nullable) when true, provided that, over the whole program, `m` is a variable
+   never reassigned whose every use keeps its entries (`m[…]`, iteration, `mapContainsKey
+   mapContains mapGet mapSize mapIsEmpty mapKeys mapKeySet mapValues mapSearch mapMin mapMax
+   mapSum mapAverage count`; not `mapRemove`, `mapClear`, an alias `var b = m`, a call argument…),
+   `m` was initialised by a map literal of non-null values (literals, `new`, arithmetic,
+   comparisons…) and never assigned an entry that may be null (`m[k] = <other>`, `??=`); and
+   `k` is an integer or string literal or a never-reassigned variable of a primitive, string or
+   big integer type. (The reference also silences the warnings of such a read when the type
+   cannot be narrowed; not reproduced.)
+4. Assigning a narrowed expression (or the variable it is based on) ends its narrowings.
+
+Narrowed types feed every later check and inference: `x!` on a narrowed `x` warns
+`USELESS_NON_NULL_ASSERTION`, a strict `var x = m[k]` under `mapContainsKey` is an `integer`
+variable (so `x = m[j]` warns `DANGEROUS_CONVERSION_VARIABLE` and converts null to 0), members
+of a `C` narrowed by `instanceof` resolve.
+
+### 9.11 Generic inference (v5)
+
+A type variable is `any` for every check, except two inferences (oracle): the call of a generic
+function whose return type is exactly a type variable `T` has the type of the argument passed for
+the first parameter declared exactly `T`; and the field `f` of a construction `[new] C(args)` of
+a generic class, `f` declared exactly with a type variable `T`, has the type of the argument
+passed for the constructor's first parameter declared `T` (`integer i = id('a')` and
+`integer i = new Box('a').value` are `ASSIGNMENT_INCOMPATIBLE_TYPE` in strict mode). Note that
+`new C(args).f` parses as `new (C(args).f)`.
 
 ---
 

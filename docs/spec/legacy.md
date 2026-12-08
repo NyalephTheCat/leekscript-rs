@@ -706,7 +706,7 @@ v2–3 15; `var a = [1, 2, 3]; var b = a; return 0` → v1 41 (17 + 1 + 7 + 1 + 
 | `bitCount trailingZeros bitLength setBit testBit leadingZeros bitReverse byteReverse rotateLeft rotateRight realBits bitsToReal isFinite isInfinite isNaN isPermutation` | `FUNCTION_NOT_AVAILABLE [4, v]` | yes | `LeekFunctions.java:96-140` |
 | `arrayRemoveAll arraySlice arrayFind arraySome arrayEvery arrayGet arrayRandom arrayFrequencies arrayChunk arrayUnique arrayRotate arrayClear` | `FUNCTION_NOT_AVAILABLE` | yes | `LeekFunctions.java:178-255` |
 | all `map*` functions (`mapSize` … `mapPutAll`) | `FUNCTION_NOT_AVAILABLE` | yes | `LeekFunctions.java:261-291` |
-| `arrayToSet(a)` | registered, but compilation fails with an internal `COMPILE_JAVA` exception (no legacy implementation) | yes | oracle |
+| `arrayToSet(a)` | registered, but compilation fails with an internal `COMPILE_JAVA` exception (no legacy implementation), whether it is called or used as a value; we report it as the compilation error `COMPILE_JAVA` (62) at the name | yes | oracle |
 | everything else (math, string, set, interval, JSON, color, system, fight functions) | available | available | |
 
 conf: `arrayGet`, `arrayRotate`, `mapClear`, `mapEvery`, `mapFill`, `mapFilter`, `mapFold`, `mapGet`,
@@ -886,14 +886,20 @@ conf: `testArray_filter_v1_0` (v1), `testArray_filter_v1_1` (2–3), `testArray_
    LeekScript 1. Implement as observed.
 3. v1 string-literal indexing returns null (§3.2) — only literal and variable cases were checked.
 4. v2–3 `Map`-typed declarations creating v4 maps (§6.2).
-5. `arrayToSet` in v1–3 fails with an internal compile error (§8.1); `function f() => string { return 5 }`
-   in v1 likewise (§4.4). A reimplementation must choose a diagnostic; the oracle reports the exception
-   `COMPILE_JAVA`.
+5. `arrayToSet` in v1–3 fails with an internal compile error (§8.1): implemented as the compilation
+   error `COMPILE_JAVA`. `function f() => string { return 5 }` in v1 likewise (§4.4) — the oracle
+   fails for a named function returning a value whose type Java cannot cast to the declared one
+   (`string` ← integer, `integer` ← string, real or null, `boolean` ← integer, `Array` ← integer, but
+   not `string` ← null nor `real` ← integer); **not implemented** (no conformance case; we warn
+   `INCOMPATIBLE_TYPE` and convert at run time as v2 does).
 6. `stringToNumberConversions` loose cases are only pinned for v1–2 by the conformance suite; the oracle
    gives the same results in v3 (§5.3).
 7. Captured-variable aliasing in v1 (`x = @e` making two variables share one cell, §4.2) was verified for
    numbers through one closure only; deeper chains (alias of an alias, aliasing a foreach variable) are
-   untested.
+   untested. **Known gap:** aliasing a captured variable to an array *element* (`y = @t[0]` with `y`
+   captured: the closure then sees `t[0]`, and writes to `y` go to `t[0]`, `TestReference.java:37`)
+   is not implemented — legacy array elements are not cells in this implementation; `y` receives a
+   copy of the value.
 
 ## Corrections found while implementing (oracle-verified)
 

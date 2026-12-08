@@ -41,7 +41,8 @@ import tools.jackson.databind.node.ObjectNode;
  * reference LeekScript implementation, writes one JSON line per request on stdout.
  *
  * Request:  {"id": any, "code": str, "version": int = 4, "strict": bool = false,
- *            "max_ops": long = unlimited, "max_ram": long = AI.MAX_RAM, "timeout_ms": long}
+ *            "max_ops": long = unlimited, "max_ram": long = AI.MAX_RAM, "seed": long = 0,
+ *            "timeout_ms": long}
  * Response: {"id", "result", "errors", "warnings", "ops", "ram", "exception",
  *            "exception_params", "logs"} (+ "fatal": true when the process exits after it).
  *
@@ -182,6 +183,9 @@ public final class OracleRunner {
 			boolean strict = request.path("strict").asBoolean(false);
 			long maxOperations = request.path("max_ops").asLong(Long.MAX_VALUE);
 			long maxRAM = request.path("max_ram").asLong(AI.MAX_RAM);
+			// The AI's generator is unseeded upstream (`new Random()`): seed it so that runs
+			// drawing random numbers are reproducible and comparable with other implementations
+			long seed = request.path("seed").asLong(0);
 
 			// Same options as the official test harness: no disk cache, operations counted
 			var options = new Options(version, strict, false, true, null, true);
@@ -198,6 +202,7 @@ public final class OracleRunner {
 				program.resetCounter();
 				program.maxOperations = aborted ? 0 : maxOperations;
 				program.maxRAM = maxRAM;
+				program.getRandom().seed(seed);
 				program.getLogs().setStream(logs::add);
 
 				Object value = program.runIA();

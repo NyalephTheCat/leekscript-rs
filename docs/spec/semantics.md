@@ -104,10 +104,16 @@ influence iteration order.
 1. Arbitrary-precision signed integer, immutable (`BigIntegerValue.java:24`). Literals use the `L`
    suffix. Size is capped at 2^20 bits: any operation whose result (or, for `*`, `**`, `<<`, the
    *predicted* result size) exceeds it throws OUT_OF_MEMORY before computing
-   (`BigIntegerValue.java:41,388-393`).
+   (`BigIntegerValue.java:41,388-393`), after the console warning line
+   `[BigInteger] résultat trop grand : N bits (max 1048576)` (N = the predicted size: `a + b` bits
+   for a product, `exponent × bits` for `**`, `bits + shift` for `<<`, `max(bits, min(n, 2^20) + 1)`
+   for `setBit`, `(length − 2) × 3` for a decimal string, checked before parsing it).
 2. Mixed arithmetic: if either operand of `+ - * %` (and of `\ & | ^ << >> >>>` when the static or
    dynamic type says big) is a big_integer, the other operand is converted (§2.4.3) and the result is
-   a big_integer (`AI.java:1768-1770,1801-1819,1839-1843,1647-1683`).
+   a big_integer (`AI.java:1768-1770,1801-1819,1839-1843,1647-1683`). A compound `\= &= |= ^= <<=
+   >>= >>>=` on a `big_integer?` slot holding null converts the null to a big integer first (a
+   charged creation) only for a plain local, a global or an implicit `this` field (`f |= 5` in a
+   method); a captured variable, a static field or `this.f` keep the dynamic path (oracle).
 3. Conversion to big: real → exact integer part of its decimal value (`BigDecimal.valueOf(x)` then
    truncation; ±∞/NaN → trunc(x)); integer → exact; boolean → 0/1; string → parsed in base 10
    (invalid string → Java NumberFormatException, i.e. a fatal non-LeekScript error, **Open:**);
@@ -129,7 +135,8 @@ influence iteration order.
 1. Immutable sequence of UTF-16 code units. Length, indexing, slicing and ordering all work on code
    units (`StringClass.java:12-55`).
 2. Strings produced by concatenation, `join`, `string`, JSON encoding are capped at 2^25 code units;
-   exceeding it logs a warning line and throws OUT_OF_MEMORY (`AI.java:100,688-693`). (Plain `+`
+   exceeding it logs the warning line `Chaîne trop longue : plus de 33554432 caractères` and throws
+   OUT_OF_MEMORY (`AI.java:100,688-693`). (Plain `+`
    does not check the cap itself.)
 
 ### 2.7 array (v4+)
@@ -178,6 +185,11 @@ Insertion-ordered hash set with the same element identity as map keys. Details i
    (`test:TestObject.java:1080`, `test:TestBigInt.java:146`).
 3. User classes without `extends` have no parent class value. **Open:** `new A() instanceof Object`
    and `… instanceof Value` therefore look false; untested.
+   A user class extending `Array` or `Map` (directly or through user parents) is not
+   instantiable as such: `new A(…)` yields a plain empty array (legacy array in v1–3) or map,
+   charged 1 like any construction; its fields and methods are unreachable (`new A() instanceof
+   A` is false, `a.m()` logs UNKNOWN_FIELD) (oracle). Extending `Set` fails to compile in the
+   reference (Java compilation error).
 4. `typeOf(x)` returns (`ValueClass.java:typeOf`, `LeekValueManager.java:143-157`,
    `LeekConstants.java:28-38`): 0 null, 1 number (integer, real, big), 2 boolean, 3 string,
    4 array, 5 function, 6 class, 7 object (anonymous or instance), 8 map, 9 set, 10 interval.
@@ -677,6 +689,14 @@ rendering and **never shrinks**:
      `test:TestFunction.java:465`); **Open:** the exact cast rules for typed lambda parameters
      (e.g. an integer passed to a `real` parameter) were not traced;
    * anything else → log CAN_NOT_EXECUTE_VALUE(value), null.
+
+   When the called value is statically typed as a function returning `integer`, `real` or
+   `boolean` (`Function<integer => integer> f`; not a nullable return), the result is unboxed as
+   Java does: `integer`/`real` take any number (a real is truncated for `integer`, an integer
+   widened for `real`, a big integer converted) and anything else — null included — is the fatal
+   IMPOSSIBLE_CAST(type, `java.lang.Number`); `boolean` requires a boolean, else
+   IMPOSSIBLE_CAST(type, `boolean`) (`test:TestFunction.java:465`: a `void` function passed for a
+   `Function<integer => integer>` fails when called, in every version).
 4. `o["m"](args)` on an object/instance looks up a method by name and argument count, falling back
    to a field holding a function (`LeekValueManager.java:178-213`).
 5. **Recursion** is native Java recursion. Exhausting the JVM thread stack raises
@@ -750,8 +770,14 @@ resolved on the class value.
    null; private/protected violation → logged, null; otherwise store with the field's typed
    conversion; a non-convertible value logs IMPOSSIBLE_CAST and yields null (`AI.java:2461-2508`).
 3. `o.m(args)`: a method with that name and exact argument count is called (visibility checked,
-   PRIVATE_METHOD/PROTECTED_METHOD logged); otherwise, if a field `m` exists, its value is executed;
-   otherwise log UNKNOWN_FIELD(object, m), null. An error raised inside a method body propagates.
+   PRIVATE_METHOD/PROTECTED_METHOD(receiver's class, m) logged); otherwise, if a field `m` exists, its value is executed;
+   otherwise log UNKNOWN_FIELD(object, m), null. On an anonymous object a missing `m` logs
+   UNKNOWN_METHOD(`Object`, `m(x, …)`) (one `x` per argument) instead (oracle). An error raised
+   inside a method body propagates — except, when the receiver's static type is not exactly a
+   user class (`var s`, a nullable or container-element receiver), an error the reference raises
+   as a *Java exception* (a failed typed conversion: IMPOSSIBLE_CAST(from, to), or `?`, `?` after a
+   failed container conversion; a null set/interval argument) is logged with its parameters and
+   the call yields null (`AI.java:4079-4130`, oracle).
 4. Statically typed receivers compile to direct Java field/method access: visibility is checked at
    compile time and a null receiver raises a Java NullPointerException → fatal UNKNOWN_FIELD /
    IMPOSSIBLE_CAST (`AI.java:948-972`).
@@ -759,13 +785,19 @@ resolved on the class value.
 **Anonymous objects** (`ObjectLeekValue.java`): fields are created on first assignment
 (`o.x = 1` on `{}` adds `x`); reading a missing field logs UNKNOWN_FIELD(`Object`, name) and yields
 null; compound assignment or `++` on a missing field **throws** UNKNOWN_FIELD; `o["x"]` reads field
-`string("x")`.
+`string("x")`. On a class instance, `o[k]` reads the field or method named `string(k)`; a name that
+is neither (statics included) logs VALUE_IS_NOT_AN_ARRAY(o) and yields null in v3+ (v2: silent
+null) (oracle).
 
 **Class values**: `C.name`, `C.fields`, `C.staticFields`, `C.methods`, `C.staticMethods` (arrays of
 names), `C.super` (parent class value or null), static fields (visibility-checked like instance
 fields, with PRIVATE_STATIC_FIELD/PROTECTED_STATIC_FIELD), `C.m` = an unbound method value whose
-first argument is the receiver, or a static method value (`ClassLeekValue.java:320-347`). Writing a
-static field ignores visibility in v1–4. Assigning a final static field through the dynamic path
+first argument is the receiver, or a static method value (`ClassLeekValue.java:320-347`). Visibility
+errors name the class **declaring** the field (`B.x` with `x` private in parent `A` logs
+PRIVATE_STATIC_FIELD(`A`, `x`)). Writing a static field — plain, compound (`c.x += 1`) or `++`/`--`
+— ignores visibility in v1–4 (the update reads the field without a check either); in v5 a violation
+is checked once, logged, and the field is left unchanged (null result). An update of an instance
+field (`o.f += 1`, `o.f++`) likewise checks visibility once (one log, field unchanged). Assigning a final static field through the dynamic path
 throws CANNOT_ASSIGN_FINAL_FIELD.
 
 ---
@@ -989,9 +1021,10 @@ parameters.
    `Math.floor/ceil`; on integers they are identities (`NumberClass.java`).
 7. `**` on integers = trunc of `Math.pow` (saturating, inexact above 2^53).
 8. `Math.sin/cos/tan/asin/acos/atan/atan2/exp/log/log10/cbrt/pow/hypot/sqrt` and `log2(x) =
-   log(x)/log(2)`. **Open:** Java `Math` allows HotSpot intrinsics that may differ from `StrictMath`
-   (fdlibm) in the last ulp for some functions; the reference results come from the running JVM.
-   `sqrt` is correctly rounded.
+   log(x)/log(2)`: the reference's results come from the running JVM; HotSpot x86_64 serves
+   `sin cos tan exp log log10 pow cbrt` from CPU-specific stubs (≤ 1 ulp from fdlibm, a known gap)
+   and the others from fdlibm (bit-exact here) (stdlib §3 "Precision"). `sqrt` is correctly
+   rounded.
 9. Number printing = `Long.toString` and `Double.toString` (§5.2).
 10. Strings are UTF-16; `charAt`/length/indexing/ordering are per code unit.
 

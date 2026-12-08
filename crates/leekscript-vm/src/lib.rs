@@ -423,6 +423,22 @@ impl Ai {
         self.state.reset_calls();
         let r = Vm::new(&self.program, &mut self.state, Some(host)).init_classes();
         self.state.reset_calls();
+        self.log_warning(r)
+    }
+
+    /// Logs the console warning line an error carries (`[RAM error] RAM used: N`…), as the
+    /// reference does just before raising it.
+    fn log_warning<T>(&mut self, r: Result<T, RuntimeError>) -> Result<T, RuntimeError> {
+        if let Err(RuntimeError {
+            warning: Some(w), ..
+        }) = &r
+        {
+            self.state.ctx.log.push(LogEntry::Console {
+                level: leekscript_runtime::LogLevel::Warning,
+                text: w.clone(),
+                color: None,
+            });
+        }
         r
     }
 
@@ -439,7 +455,8 @@ impl Ai {
     pub fn run_main(&mut self, host: &mut dyn HostFunctions) -> TurnOutcome {
         let r = self.init(host).and_then(|()| {
             self.state.reset_calls();
-            Vm::new(&self.program, &mut self.state, Some(host)).run_main()
+            let r = Vm::new(&self.program, &mut self.state, Some(host)).run_main();
+            self.log_warning(r)
         });
         self.outcome(r)
     }
@@ -450,12 +467,13 @@ impl Ai {
     pub fn call(&mut self, host: &mut dyn HostFunctions, f: &Value, args: &[Value]) -> TurnOutcome {
         let r = self.init(host).and_then(|()| {
             self.state.reset_calls();
-            HostVm::call(
+            let r = HostVm::call(
                 &mut Vm::new(&self.program, &mut self.state, None),
                 host,
                 f,
                 args,
-            )
+            );
+            self.log_warning(r)
         });
         self.outcome(r)
     }

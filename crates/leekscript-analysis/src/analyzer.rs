@@ -1,6 +1,6 @@
 //! The analysis walk: scopes, resolution, types and diagnostics (spec syntax §7, §9).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use leekscript_host::{ConstValue, FunctionLookup, HostFunction, HostType, ManifestIndex};
 use leekscript_runtime::stdlib::{self, Lookup};
@@ -98,6 +98,50 @@ pub(crate) struct Analyzer<'s> {
     overloads: HashMap<String, Vec<FuncId>>,
     /// Host functions and constants.
     host: Option<&'s ManifestIndex<'s>>,
+    /// Flow narrowings in force (innermost last), keyed by [`Analyzer::narrow_key`].
+    narrowings: Vec<Vec<(String, Type)>>,
+    /// Facts deciding the map-entry narrowings ([`EntryFacts`]).
+    entry_facts: EntryFacts,
+    /// Name spans of variables, globals and named functions (unused warnings).
+    name_spans: HashMap<(u8, usize), Span>,
+    /// v5 generic functions: the type variable of the return type and of each parameter.
+    generic_fns: HashMap<FuncId, GenericSig>,
+    /// v5 generic classes: the type variable of each field typed by one, and of each
+    /// constructor parameter (by constructor arity range).
+    generic_classes: HashMap<ClassId, GenericClass>,
+}
+
+/// Type variables of a generic signature: return type and parameters (`None`: not a bare type
+/// variable).
+#[derive(Debug, Clone, Default)]
+struct GenericSig {
+    ret: Option<String>,
+    params: Vec<Option<String>>,
+}
+
+/// Type variables of a generic class.
+#[derive(Debug, Clone, Default)]
+struct GenericClass {
+    fields: HashMap<String, String>,
+    ctors: Vec<(usize, usize, Vec<Option<String>>)>,
+}
+
+/// The type variable a type expression is, if it is exactly one of `vars`.
+fn type_var(t: Option<&TypeExpr>, vars: &[Ident]) -> Option<String> {
+    match &t?.kind {
+        TypeKind::Named(n) if vars.iter().any(|v| v.name == *n) => Some(n.clone()),
+        _ => None,
+    }
+}
+
+/// The argument type bound to type variable `var` by a call with argument types `args`.
+fn bind_type_var(var: &str, params: &[Option<String>], args: &[Type]) -> Option<Type> {
+    params
+        .iter()
+        .zip(args)
+        .find(|(p, _)| p.as_deref() == Some(var))
+        .map(|(_, a)| a.clone())
+        .filter(|a| !a.is_any())
 }
 
 /// The analysis type of a host type.
@@ -137,6 +181,11 @@ impl<'s> Analyzer<'s> {
             diags: Vec::new(),
             out: Analysis::default(),
             scopes: Vec::new(),
+            narrowings: vec![Vec::new()],
+            entry_facts: EntryFacts::default(),
+            generic_fns: HashMap::new(),
+            name_spans: HashMap::new(),
+            generic_classes: HashMap::new(),
             fstack: Vec::new(),
             class_ctx: None,
             prog: HashMap::new(),
@@ -238,6 +287,7 @@ impl<'s> Analyzer<'s> {
 
     pub(crate) fn run(mut self, program: &Program) -> Analysis {
         self.out.strict_container_elements = self.strict && self.v5();
+        self.entry_facts = EntryFacts::scan(&program.statements);
         // Main function.
         self.new_func(FuncKind::Main, String::new(), None);
         self.register(program);
@@ -271,7 +321,8 @@ impl<'s> Analyzer<'s> {
                     && !self.unused_ok_globals.contains(&g)
                 {
                     let name = info.name.clone();
-                    self.warn(ErrorCode::UnusedVariable, Span::default(), vec![name]);
+                    let span = self.name_span(NAME_GLOBAL, g);
+                    self.warn(ErrorCode::UnusedVariable, span, vec![name]);
                 }
             }
             for f in 1..self.out.funcs.len() {
@@ -282,7 +333,8 @@ impl<'s> Analyzer<'s> {
                     && !info.annotations.iter().any(|a| a == "unused")
                 {
                     let name = info.name.clone();
-                    self.warn(ErrorCode::UnusedFunction, Span::default(), vec![name]);
+                    let span = self.name_span(NAME_FUNC, f);
+                    self.warn(ErrorCode::UnusedFunction, span, vec![name]);
                 }
             }
         }
@@ -350,6 +402,19 @@ impl<'s> Analyzer<'s> {
             if let StmtKind::Function(f) = &s.kind {
                 let id = self.new_func(FuncKind::Named, f.name.name.clone(), None);
                 self.out.func_nodes.insert(NodeId::of(&**f), id);
+                self.name_spans.insert((NAME_FUNC, id), f.name.span);
+                if !f.type_params.is_empty() {
+                    let ret = match &f.ret {
+                        Some(ReturnSpec::Type(t)) => type_var(Some(t), &f.type_params),
+                        _ => None,
+                    };
+                    let params = f
+                        .params
+                        .iter()
+                        .map(|p| type_var(p.ty.as_ref(), &f.type_params))
+                        .collect();
+                    self.generic_fns.insert(id, GenericSig { ret, params });
+                }
                 let (min, max) = arity(&f.params);
                 let info = &mut self.out.funcs[id];
                 info.min_args = min;
@@ -385,6 +450,7 @@ impl<'s> Analyzer<'s> {
                     });
                     self.unused_ok_globals.push(id);
                     self.out.global_decls.insert(NodeId::of(item), id);
+                    self.name_spans.insert((NAME_GLOBAL, id), item.name.span);
                     self.prog
                         .insert(item.name.name.clone(), ProgName::Global(id));
                 }
@@ -398,6 +464,7 @@ impl<'s> Analyzer<'s> {
                         // Duplicate: reported by the parser's first pass.
                         let id = self.prog_global(&item.name.name).unwrap_or(0);
                         self.out.global_decls.insert(NodeId::of(item), id);
+                        self.name_spans.insert((NAME_GLOBAL, id), item.name.span);
                         continue;
                     }
                     let id = self.out.globals.len();
@@ -414,6 +481,7 @@ impl<'s> Analyzer<'s> {
                         self.unused_ok_globals.push(id);
                     }
                     self.out.global_decls.insert(NodeId::of(item), id);
+                    self.name_spans.insert((NAME_GLOBAL, id), item.name.span);
                     self.prog
                         .insert(item.name.name.clone(), ProgName::Global(id));
                 }
@@ -534,6 +602,28 @@ impl<'s> Analyzer<'s> {
 
     fn register_members(&mut self, c: &ClassDecl, id: ClassId) {
         let v4 = self.version >= 4;
+        if !c.type_params.is_empty() {
+            let mut g = GenericClass::default();
+            for m in &c.members {
+                match &m.kind {
+                    MemberKind::Field { ty, name, .. } if m.static_span.is_none() => {
+                        if let Some(v) = type_var(ty.as_ref(), &c.type_params) {
+                            g.fields.insert(name.name.clone(), v);
+                        }
+                    }
+                    MemberKind::Constructor { params, .. } => {
+                        let (min, max) = arity(params);
+                        let vars = params
+                            .iter()
+                            .map(|p| type_var(p.ty.as_ref(), &c.type_params))
+                            .collect();
+                        g.ctors.push((min, max, vars));
+                    }
+                    _ => {}
+                }
+            }
+            self.generic_classes.insert(id, g);
+        }
         let mut ctor_ranges: Vec<(usize, usize)> = Vec::new();
         for (i, m) in c.members.iter().enumerate() {
             let access = m.access.map_or(Access::Public, |a| a.0);
@@ -753,7 +843,8 @@ impl<'s> Analyzer<'s> {
             for (name, v) in scope.vars {
                 let info = &self.out.vars[v];
                 if info.uses == 0 && !name.starts_with('_') && !self.unused_ok_vars.contains(&v) {
-                    self.warn(ErrorCode::UnusedVariable, Span::default(), vec![name]);
+                    let span = self.name_span(NAME_VAR, v);
+                    self.warn(ErrorCode::UnusedVariable, span, vec![name]);
                 }
             }
         }
@@ -832,10 +923,19 @@ impl<'s> Analyzer<'s> {
             uses: 0,
         });
         let id = self.out.vars.len() - 1;
+        self.name_spans.insert((NAME_VAR, id), name.span);
         if let Some(s) = self.scopes.last_mut() {
             s.vars.push((name.name.clone(), id));
         }
         id
+    }
+
+    /// The span of a declared name ([`Analyzer::name_spans`]).
+    fn name_span(&self, kind: u8, id: usize) -> Span {
+        self.name_spans
+            .get(&(kind, id))
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Records that the current function uses variable `v` (captures across functions).
@@ -1123,8 +1223,14 @@ impl<'s> Analyzer<'s> {
         for member in &c.members {
             for a in &member.annotations {
                 if a.name.name == "todo" {
-                    let name = member_name(member);
-                    self.warn(ErrorCode::AnnotationTodo, a.name.span, vec![name]);
+                    // Oracle: at the member's name, without parameters.
+                    let span = match &member.kind {
+                        MemberKind::Field { name, .. } | MemberKind::Method { name, .. } => {
+                            name.span
+                        }
+                        MemberKind::Constructor { .. } => member.span,
+                    };
+                    self.warn(ErrorCode::AnnotationTodo, span, vec![]);
                 }
             }
         }
@@ -1287,11 +1393,7 @@ impl<'s> Analyzer<'s> {
         let id = self.out.func_nodes[&NodeId::of(f)];
         for a in &f.annotations {
             if a.name.name == "todo" {
-                self.warn(
-                    ErrorCode::AnnotationTodo,
-                    a.name.span,
-                    vec![f.name.name.clone()],
-                );
+                self.warn(ErrorCode::AnnotationTodo, f.name.span, vec![]);
             }
         }
         self.fstack.push(FCtx {
@@ -1378,16 +1480,265 @@ impl<'s> Analyzer<'s> {
 
     fn body(&mut self, b: &Body) {
         self.begin_scope();
+        self.narrowings.push(Vec::new());
         match b {
             Body::Block(block) => self.stmts(&block.statements),
             Body::Single(s) => self.stmt(s),
             Body::Empty(_) => {}
         }
+        self.narrowings.pop();
         self.end_scope();
     }
 
-    fn cond(&mut self, e: &Expr) {
+    /// Analyses a condition and returns the narrowings it implies when true and when false.
+    fn cond(&mut self, e: &Expr) -> (Narrowings, Narrowings) {
         self.expr(e);
+        self.narrowings_of(e)
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Flow narrowing (oracle: `x != null`, `x instanceof C`, `mapContainsKey(m, k)` /
+    // `m.containsKey(k)` refine the type of `x`, `this.f`, `x.f` or `m[k]` where they hold)
+
+    /// Whether `object` is a construction `C(args)` of a user class declaring field `name`.
+    fn constructed_field(&self, object: &Expr, name: &str) -> bool {
+        let ExprKind::Call { callee, .. } = &strip_parens(object).kind else {
+            return false;
+        };
+        match self.out.bindings.get(&NodeId::of(&**callee)) {
+            Some(Binding::Class(c)) => self.field_info(*c, name, false).is_some(),
+            _ => false,
+        }
+    }
+
+    /// v5 generics: the type of field `name` of `[new] C(args)` when it is declared with a type
+    /// variable of `C` bound by the constructor's arguments.
+    fn generic_field(&self, object: &Expr, name: &str) -> Option<Type> {
+        // `new C(args).f` parses as `new (C(args).f)`: the object is the call `C(args)`.
+        let inner = match &strip_parens(object).kind {
+            ExprKind::Unary {
+                op: UnaryOp::New,
+                operand,
+                ..
+            } => strip_parens(operand),
+            _ => strip_parens(object),
+        };
+        let ExprKind::Call { callee, args } = &inner.kind else {
+            return None;
+        };
+        let Some(Binding::Class(c)) = self.out.bindings.get(&NodeId::of(&**callee)) else {
+            return None;
+        };
+        let g = self.generic_classes.get(c)?;
+        let var = g.fields.get(name)?;
+        let n = args.len();
+        let (_, _, vars) = g.ctors.iter().find(|(a, b, _)| *a <= n && n <= *b)?;
+        let arg_ts: Vec<Type> = args
+            .iter()
+            .map(|a| {
+                self.out
+                    .types
+                    .get(&NodeId::of(a))
+                    .cloned()
+                    .unwrap_or(Type::Any)
+            })
+            .collect();
+        bind_type_var(var, vars, &arg_ts)
+    }
+
+    /// The narrowing key of an expression: a variable, a field of `this` or of a variable, or
+    /// a map entry `m[k]` with `m` a variable and `k` a variable or a literal.
+    fn narrow_key(&self, e: &Expr) -> Option<String> {
+        match &e.kind {
+            ExprKind::Paren(x) => self.narrow_key(x),
+            ExprKind::Ident(n) => match self.out.bindings.get(&NodeId::of(e))? {
+                Binding::Local(v) => Some(format!("v{v}")),
+                Binding::Global(g) => Some(format!("g{g}")),
+                Binding::Field(..) => Some(format!("this.{n}")),
+                _ => None,
+            },
+            ExprKind::Member {
+                object,
+                name,
+                optional: false,
+            } => match &object.kind {
+                ExprKind::This => Some(format!("this.{}", name.name)),
+                ExprKind::Ident(_) => {
+                    let base = self.narrow_key(object)?;
+                    (!base.starts_with("this.")).then(|| format!("{base}.{}", name.name))
+                }
+                _ => None,
+            },
+            ExprKind::Index {
+                target,
+                index,
+                optional: false,
+            } => self.entry_key(target, index),
+            _ => None,
+        }
+    }
+
+    /// The narrowing key of the map entry `target[index]`.
+    fn entry_key(&self, target: &Expr, index: &Expr) -> Option<String> {
+        let base = self.narrow_key(target)?;
+        if base.contains('.') {
+            return None;
+        }
+        let key = match &index.kind {
+            ExprKind::Number(n) => format!("n:{}", n.raw),
+            ExprKind::String(s) => format!("s:{}", s.value),
+            ExprKind::Ident(_) => self.narrow_key(index).filter(|k| !k.contains('.'))?,
+            _ => return None,
+        };
+        Some(format!("{base}[{key}]"))
+    }
+
+    /// The narrowed type of an expression, if a narrowing applies to it.
+    fn narrowed(&self, e: &Expr) -> Option<Type> {
+        if self.narrowings.iter().all(Vec::is_empty) {
+            return None;
+        }
+        let key = self.narrow_key(e)?;
+        self.narrowings
+            .iter()
+            .rev()
+            .flat_map(|f| f.iter().rev())
+            .find(|(k, _)| *k == key)
+            .map(|(_, t)| t.clone())
+    }
+
+    /// Forgets the narrowings of an assigned expression (and of what depends on it).
+    fn forget_narrowing(&mut self, e: &Expr) {
+        let Some(key) = self.narrow_key(e) else {
+            return;
+        };
+        let dot = format!("{key}.");
+        let bracket = format!("{key}[");
+        for frame in &mut self.narrowings {
+            frame.retain(|(k, _)| *k != key && !k.starts_with(&dot) && !k.starts_with(&bracket));
+        }
+    }
+
+    /// Runs `f` with narrowings in force.
+    fn narrowed_by<T>(&mut self, n: Narrowings, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.narrowings.push(n);
+        let r = f(self);
+        self.narrowings.pop();
+        r
+    }
+
+    /// Narrowings implied by an analysed condition: `(when true, when false)`.
+    fn narrowings_of(&self, e: &Expr) -> (Narrowings, Narrowings) {
+        use BinaryOp::*;
+        let ty = |x: &Expr| {
+            self.out
+                .types
+                .get(&NodeId::of(x))
+                .cloned()
+                .unwrap_or(Type::Any)
+        };
+        match &e.kind {
+            ExprKind::Paren(x) => self.narrowings_of(x),
+            ExprKind::Unary {
+                op: UnaryOp::Not | UnaryOp::NotKeyword,
+                operand,
+                ..
+            } => {
+                let (t, f) = self.narrowings_of(operand);
+                (f, t)
+            }
+            ExprKind::Binary {
+                op, left, right, ..
+            } => match op {
+                And => {
+                    let (mut t, _) = self.narrowings_of(left);
+                    t.extend(self.narrowings_of(right).0);
+                    (t, Vec::new())
+                }
+                Or => {
+                    let (_, mut f) = self.narrowings_of(left);
+                    f.extend(self.narrowings_of(right).1);
+                    (Vec::new(), f)
+                }
+                Ne | StrictNe | IsNot | Eq | StrictEq | Is => {
+                    let x = match (&left.kind, &right.kind) {
+                        (_, ExprKind::Null) => left,
+                        (ExprKind::Null, _) => right,
+                        _ => return (Vec::new(), Vec::new()),
+                    };
+                    let Some(k) = self.narrow_key(x) else {
+                        return (Vec::new(), Vec::new());
+                    };
+                    let t = ty(x);
+                    if !t.can_be_null() || t.is_any() {
+                        return (Vec::new(), Vec::new());
+                    }
+                    let n = vec![(k, t.without_null())];
+                    if matches!(op, Ne | StrictNe | IsNot) {
+                        (n, Vec::new())
+                    } else {
+                        (Vec::new(), n)
+                    }
+                }
+                Instanceof => match (
+                    self.narrow_key(left),
+                    self.out.bindings.get(&NodeId::of(&**right)),
+                ) {
+                    (Some(k), Some(Binding::Class(c))) => {
+                        (vec![(k, Type::Instance(*c))], Vec::new())
+                    }
+                    _ => (Vec::new(), Vec::new()),
+                },
+                _ => (Vec::new(), Vec::new()),
+            },
+            ExprKind::Call { callee, args } => {
+                let (map, key) = match (&callee.kind, args.as_slice()) {
+                    (ExprKind::Ident(n), [m, k])
+                        if n == "mapContainsKey"
+                            && matches!(
+                                self.out.bindings.get(&NodeId::of(&**callee)),
+                                Some(Binding::System(_)) | None
+                            ) =>
+                    {
+                        (m, k)
+                    }
+                    (ExprKind::Member { object, name, .. }, [k]) if name.name == "containsKey" => {
+                        (&**object, k)
+                    }
+                    _ => return (Vec::new(), Vec::new()),
+                };
+                let Type::Map(_, v) = ty(map) else {
+                    return (Vec::new(), Vec::new());
+                };
+                // Oracle: the entry is the same wherever it is read (map and key variables
+                // never reassigned, the map never losing entries, the key immutable), and it
+                // takes the value type only if the map never holds null.
+                let (ExprKind::Ident(mname), false) = (&strip_parens(map).kind, v.is_any()) else {
+                    return (Vec::new(), Vec::new());
+                };
+                let facts = &self.entry_facts;
+                let key_ok = match &strip_parens(key).kind {
+                    ExprKind::Number(n) => !n.raw.contains(['.', 'e', 'E']),
+                    ExprKind::String(_) => true,
+                    ExprKind::Ident(kn) => {
+                        facts.stable(kn)
+                            && matches!(
+                                ty(key).without_null(),
+                                Type::Int | Type::Real | Type::Bool | Type::Str | Type::Big
+                            )
+                    }
+                    _ => false,
+                };
+                if !key_ok || !facts.stable_map(mname) || !facts.null_free(mname) {
+                    return (Vec::new(), Vec::new());
+                }
+                match self.entry_key(map, key) {
+                    Some(k) if *v != Type::Empty => (vec![(k, *v)], Vec::new()),
+                    _ => (Vec::new(), Vec::new()),
+                }
+            }
+            _ => (Vec::new(), Vec::new()),
+        }
     }
 
     fn stmt(&mut self, s: &Stmt) {
@@ -1617,11 +1968,7 @@ impl<'s> Analyzer<'s> {
         for item in &v.items {
             for a in &v.annotations {
                 if a.name.name == "todo" {
-                    self.warn(
-                        ErrorCode::AnnotationTodo,
-                        a.name.span,
-                        vec![item.name.name.clone()],
-                    );
+                    self.warn(ErrorCode::AnnotationTodo, item.name.span, vec![]);
                 }
             }
             // A lambda initialiser can refer to the variable itself (spec semantics §6.6.3).
@@ -1680,11 +2027,7 @@ impl<'s> Analyzer<'s> {
         for item in &g.items {
             for a in &g.annotations {
                 if a.name.name == "todo" {
-                    self.warn(
-                        ErrorCode::AnnotationTodo,
-                        a.name.span,
-                        vec![item.name.name.clone()],
-                    );
+                    self.warn(ErrorCode::AnnotationTodo, item.name.span, vec![]);
                 }
             }
             let id = self.out.global_decls.get(&NodeId::of(item)).copied();
@@ -1702,6 +2045,14 @@ impl<'s> Analyzer<'s> {
     }
 
     fn return_stmt(&mut self, r: &ReturnStmt, span: Span) {
+        // Oracle: return diagnostics end with the value (a `;` is not part of the statement).
+        let span = match &r.value {
+            Some(e) => Span {
+                start: span.start,
+                end: e.span.end,
+            },
+            None => span,
+        };
         let t = match &r.value {
             Some(e) => self.expr(e),
             None => Type::Void,
@@ -1732,13 +2083,30 @@ impl<'s> Analyzer<'s> {
     }
 
     fn if_stmt(&mut self, i: &IfStmt) {
-        self.cond(&i.cond);
-        self.body(&i.then_body);
-        if let Some(e) = &i.else_branch {
-            match &e.kind {
-                ElseKind::If(inner) => self.if_stmt(inner),
-                ElseKind::Else(b) => self.body(b),
+        let (t, f) = self.cond(&i.cond);
+        self.narrowed_by(t.clone(), |a| a.body(&i.then_body));
+        match &i.else_branch {
+            Some(e) => {
+                self.narrowed_by(f.clone(), |a| match &e.kind {
+                    ElseKind::If(inner) => a.if_stmt(inner),
+                    ElseKind::Else(b) => a.body(b),
+                });
+                // Oracle: after `if (c) … else exit`, what `c` implies holds.
+                if let ElseKind::Else(b) = &e.kind
+                    && body_exits(b)
+                    && !body_exits(&i.then_body)
+                    && let Some(frame) = self.narrowings.last_mut()
+                {
+                    frame.extend(t);
+                }
             }
+            // Oracle: after `if (c) exit`, what `!c` implies holds.
+            None if body_exits(&i.then_body) => {
+                if let Some(frame) = self.narrowings.last_mut() {
+                    frame.extend(f);
+                }
+            }
+            None => {}
         }
     }
 
@@ -1805,6 +2173,11 @@ impl<'s> Analyzer<'s> {
                 // Used as a value (calls are handled by `call`).
                 self.pre_err(ErrorCode::FilePathExpected, e.span, vec![]);
             }
+            Binding::System(n) if n == "arrayToSet" && self.version < 4 => {
+                // Oracle: v1–3 have no legacy `arrayToSet`; the reference's generated Java
+                // does not compile, whether the function is called or used as a value.
+                self.err(ErrorCode::CompileJava, e.span, vec![]);
+            }
             _ => {}
         }
         let t = self.binding_type(&b);
@@ -1831,7 +2204,10 @@ impl<'s> Analyzer<'s> {
             }
             ExprKind::Bool(_) => Type::Bool,
             ExprKind::Null => Type::Null,
-            ExprKind::Ident(name) => self.ident(e, name),
+            ExprKind::Ident(name) => {
+                let t = self.ident(e, name);
+                self.narrowed(e).unwrap_or(t)
+            }
             ExprKind::This => {
                 let b = match self.class_ctx {
                     Some(c) if !c.is_static => Binding::This,
@@ -1955,9 +2331,9 @@ impl<'s> Analyzer<'s> {
                 then,
                 otherwise,
             } => {
-                self.cond(cond);
-                let a = self.expr(then);
-                let b = self.expr(otherwise);
+                let (t, f) = self.cond(cond);
+                let a = self.narrowed_by(t, |s| s.expr(then));
+                let b = self.narrowed_by(f, |s| s.expr(otherwise));
                 let a = if a == Type::Void { Type::Null } else { a };
                 let b = if b == Type::Void { Type::Null } else { b };
                 Type::union(vec![a, b])
@@ -1985,6 +2361,9 @@ impl<'s> Analyzer<'s> {
                 let kt = self.expr(index);
                 self.index_checks(target, &ct, Some((index, &kt)));
                 let mut t = index_result(&ct, self.strict);
+                if let Some(n) = self.narrowed(e) {
+                    t = n;
+                }
                 if *optional {
                     t = t.nullable();
                 }
@@ -2021,6 +2400,8 @@ impl<'s> Analyzer<'s> {
                 optional,
             } => {
                 let t = self.member(e, object, name);
+                let t = self.generic_field(object, &name.name).unwrap_or(t);
+                let t = self.narrowed(e).unwrap_or(t);
                 if *optional { t.nullable() } else { t }
             }
             ExprKind::Function(f) => self.function_expr(e, f),
@@ -2110,7 +2491,8 @@ impl<'s> Analyzer<'s> {
         let all = flags.iter().all(|f| *f == Some(true));
         let none = flags.iter().all(|f| *f == Some(false));
         let text = self.text(target.span);
-        if self.strict && !all && !ct.is_any() {
+        // Oracle: an `any` container too (`any a = [1]; a[0]`).
+        if self.strict && !all {
             self.warn(
                 ErrorCode::MayNotBeIndexable,
                 target.span,
@@ -2131,9 +2513,9 @@ impl<'s> Analyzer<'s> {
                 Type::Any | Type::Union(_) => None,
                 _ => Some(Type::Void),
             };
-            if let Some(exp) = expected
-                && exp != Type::Empty
-            {
+            // Oracle: the key type of an empty map literal is `void`.
+            let expected = expected.map(|t| if t == Type::Empty { Type::Void } else { t });
+            if let Some(exp) = expected {
                 let cast = exp.accepts(kt, &self.out);
                 if cast == Cast::Incompatible {
                     let params = vec![self.ty(kt), self.ty(&exp)];
@@ -2262,6 +2644,12 @@ impl<'s> Analyzer<'s> {
                     }
                     (ExprKind::Call { .. }, _) => t,
                     (_, Type::ClassValue(Some(ClassRef::User(c)))) => Type::Instance(*c),
+                    // `new C(args).f` parses as `new (C(args).f)`: the member of the instance.
+                    (ExprKind::Member { object, name, .. }, _)
+                        if self.constructed_field(object, &name.name) =>
+                    {
+                        t
+                    }
                     _ => Type::Any,
                 }
             }
@@ -2472,9 +2860,9 @@ impl<'s> Analyzer<'s> {
         match &target.kind {
             ExprKind::Ident(_) => match self.out.bindings.get(&NodeId::of(target))? {
                 Binding::Local(v) => inferred(&self.out.vars[*v].declared, &self.out.vars[*v].ty),
-                Binding::Global(g) => {
-                    inferred(&self.out.globals[*g].declared, &self.out.globals[*g].ty)
-                }
+                // Oracle: assignments to an untyped global are not checked (its slot still
+                // takes the initialiser's type in strict mode).
+                Binding::Global(g) => self.out.globals[*g].declared.clone(),
                 Binding::Field(c, n) => self.field_info(*c, n, false)?.1.declared,
                 Binding::StaticField(c, n) => self.field_info(*c, n, true)?.1.declared,
                 _ => None,
@@ -2492,8 +2880,11 @@ impl<'s> Analyzer<'s> {
             ExprKind::Index { target: t, .. } => {
                 let ct = self.out.types.get(&NodeId::of(&**t)).cloned()?;
                 match ct {
+                    // Oracle: elements of empty literals are `void`; a map entry may be null.
+                    Type::Array(e) if *e == Type::Empty => Some(Type::Void),
                     Type::Array(e) if *e != Type::Any => Some(*e),
-                    Type::Map(_, v) if *v != Type::Any => Some(*v),
+                    Type::Map(_, v) if *v == Type::Empty => Some(Type::Null),
+                    Type::Map(_, v) if *v != Type::Any => Some(v.nullable()),
                     // Strict: an element of `null` accepts nothing.
                     Type::Null if self.strict => Some(Type::Void),
                     _ => None,
@@ -2514,7 +2905,15 @@ impl<'s> Analyzer<'s> {
             return self.assignment(e, op, left, right);
         }
         let lt = self.expr(left);
-        let rt = self.expr(right);
+        let rt = match op {
+            // The right operand runs where the left one is true (`&&`) or false (`||`).
+            And | Or => {
+                let (t, f) = self.narrowings_of(left);
+                let n = if op == And { t } else { f };
+                self.narrowed_by(n, |s| s.expr(right))
+            }
+            _ => self.expr(right),
+        };
         match op {
             StrictEq | StrictNe | Eq | Ne | Is | IsNot => {
                 // Legacy spec §1.6: v1–3 neither deprecate `===` nor warn on a loose `==`.
@@ -2578,13 +2977,39 @@ impl<'s> Analyzer<'s> {
         }
     }
 
+    /// The type check the reference still makes on an assignment it refuses (a function
+    /// name, a final field, a non-assignable target): an incompatible `=` also warns
+    /// `ASSIGNMENT_INCOMPATIBLE_TYPE` against the target's type.
+    fn refused_assignment_type(
+        &mut self,
+        e: &Expr,
+        op: BinaryOp,
+        left: &Expr,
+        right: &Expr,
+        lt: &Type,
+        rt: &Type,
+    ) {
+        if op == BinaryOp::Assign && !lt.is_any() && lt.accepts(rt, &self.out) == Cast::Incompatible
+        {
+            let params = vec![
+                self.text(right.span),
+                self.ty(rt),
+                self.text(left.span),
+                self.ty(lt),
+            ];
+            self.warn(ErrorCode::AssignmentIncompatibleType, e.span, params);
+        }
+    }
+
     fn assignment(&mut self, e: &Expr, op: BinaryOp, left: &Expr, right: &Expr) -> Type {
         use BinaryOp::*;
         let lt = self.expr(left);
         let rt = self.expr(right);
         let target = strip_non_null(left);
+        self.forget_narrowing(target);
         if self.is_function_name(target) {
             self.pre_err(ErrorCode::CannotRedefineFunction, e.span, vec![]);
+            self.refused_assignment_type(e, op, left, right, &lt, &rt);
             return lt;
         }
         // Final members.
@@ -2625,10 +3050,12 @@ impl<'s> Analyzer<'s> {
         };
         if final_err {
             self.err(ErrorCode::CannotAssignFinalField, e.span, vec![]);
+            self.refused_assignment_type(e, op, left, right, &lt, &rt);
             return lt;
         }
         if !self.is_lvalue(target) {
             self.err(ErrorCode::CantAssignValue, e.span, vec![]);
+            self.refused_assignment_type(e, op, left, right, &lt, &rt);
             return lt;
         }
         let value_t = match op {
@@ -2743,7 +3170,8 @@ impl<'s> Analyzer<'s> {
                     name.span,
                     params,
                 );
-                Type::Any
+                // Oracle: a missing member is typed `null` (calling it is NOT_CALLABLE).
+                Type::Null
             }
             Type::ClassValue(Some(ClassRef::User(c))) => {
                 let c = *c;
@@ -2974,12 +3402,25 @@ impl<'s> Analyzer<'s> {
                     f
                 };
                 let info = self.out.funcs[f].clone();
+                let ps = self.param_types(f);
                 if n < info.min_args || n > info.max_args {
                     self.err(ErrorCode::InvalidParameterCount, callee.span, vec![]);
-                    self.err(ErrorCode::InvalidParameterCount, e.span, vec![]);
+                    self.diag(
+                        self.strict,
+                        ErrorCode::InvalidParameterCount,
+                        e.span,
+                        vec![],
+                    );
+                    self.arity_incompatible(e.span, &arg_ts, &ps, self.strict);
                 } else {
-                    let ps = self.param_types(f);
-                    self.check_call_args(e.span, &arg_ts, &ps, false);
+                    self.check_call_args(e.span, &arg_ts, &ps, false, args);
+                }
+                // v5 generics: a return type `T` is the type of the argument bound to `T`.
+                if let Some(g) = self.generic_fns.get(&f)
+                    && let Some(r) = &g.ret
+                    && let Some(t) = bind_type_var(r, &g.params, &arg_ts)
+                {
+                    return t;
                 }
                 info.ret
             }
@@ -2987,6 +3428,17 @@ impl<'s> Analyzer<'s> {
                 self.system_call(e, callee, name, &arg_ts, args)
             }
             (ExprKind::Ident(_), Some(Binding::Class(c))) => {
+                // Oracle: arguments to a class without any constructor (inherited included).
+                let no_ctor = self
+                    .out
+                    .class_chain(c)
+                    .iter()
+                    .all(|k| self.out.classes[*k].constructors.is_empty());
+                if no_ctor && n > 0 && self.out.classes[c].builtin_parent.is_none() {
+                    let cname = self.out.classes[c].name.clone();
+                    self.err(ErrorCode::UnknownConstructor, callee.span, vec![cname]);
+                    self.arity_incompatible(e.span, &arg_ts, &[], false);
+                }
                 self.constructor_checks(c, n, callee.span);
                 self.check_ctor_args(c, e.span, &arg_ts);
                 Type::Instance(c)
@@ -3044,6 +3496,9 @@ impl<'s> Analyzer<'s> {
                 }
             }
             (ExprKind::Member { object, name, .. }, _) => {
+                if self.out.types.get(&NodeId::of(callee)) == Some(&Type::Null) {
+                    self.not_callable(e, callee, &Type::Null, &arg_ts);
+                }
                 self.method_call(e, object, name, n, &arg_ts)
             }
             _ => {
@@ -3063,8 +3518,7 @@ impl<'s> Analyzer<'s> {
                     let params = vec![self.text(callee.span), self.ty(&ct)];
                     self.warn(ErrorCode::MayNotBeCallable, callee.span, params);
                 } else if none && !ct.is_any() {
-                    let params = vec![self.text(callee.span), self.ty(&ct)];
-                    self.warn(ErrorCode::NotCallable, callee.span, params);
+                    self.not_callable(e, callee, &ct, &arg_ts);
                 }
                 match &ct {
                     Type::Function(f) => {
@@ -3078,9 +3532,11 @@ impl<'s> Analyzer<'s> {
                                 e.span,
                                 vec![],
                             );
+                            let ps = f.params.clone();
+                            self.arity_incompatible(e.span, &arg_ts, &ps, self.strict);
                         } else {
                             let ps = f.params.clone();
-                            self.check_call_args(e.span, &arg_ts, &ps, false);
+                            self.check_call_args(e.span, &arg_ts, &ps, false, args);
                         }
                         f.ret.clone()
                     }
@@ -3150,14 +3606,57 @@ impl<'s> Analyzer<'s> {
             .collect()
     }
 
-    /// Generic argument check of a call (spec syntax §9.5 rule 24).
-    fn check_call_args(&mut self, span: Span, args: &[Type], params: &[Type], method: bool) {
+    /// Calling a value of a type that is never callable: `NOT_CALLABLE` on the callee and the
+    /// call-level `INCOMPATIBLE_TYPE` (no parameters) (oracle).
+    fn not_callable(&mut self, e: &Expr, callee: &Expr, t: &Type, args: &[Type]) {
+        let params = vec![self.text(callee.span), self.ty(t)];
+        self.warn(ErrorCode::NotCallable, callee.span, params);
+        self.arity_incompatible(e.span, args, &[], false);
+    }
+
+    /// The call-level `INCOMPATIBLE_TYPE` of a call with the wrong number of arguments
+    /// (oracle: reported with `INVALID_PARAMETER_COUNT`, error when `error`).
+    fn arity_incompatible(&mut self, span: Span, args: &[Type], params: &[Type], error: bool) {
+        let at: Vec<String> = args.iter().map(|t| self.ty(t)).collect();
+        let pt: Vec<String> = params.iter().map(|t| self.ty(t)).collect();
+        let ps = vec![
+            format!("({})", at.join(", ")),
+            format!("({})", pt.join(", ")),
+        ];
+        self.diag(error, ErrorCode::IncompatibleType, span, ps);
+    }
+
+    /// Generic argument check of a call (spec syntax §9.5 rule 24): `WRONG_ARGUMENT_TYPE` on
+    /// each incompatible argument (when the argument expressions `exprs` are given), then one
+    /// call-level diagnostic.
+    fn check_call_args(
+        &mut self,
+        span: Span,
+        args: &[Type],
+        params: &[Type],
+        method: bool,
+        exprs: &[Expr],
+    ) {
         let mut worst = Cast::Equals;
-        for (a, p) in args.iter().zip(params) {
+        for (i, (a, p)) in args.iter().zip(params).enumerate() {
             if p.is_any() {
                 continue;
             }
-            worst = worst.max(p.accepts(a, &self.out));
+            let c = p.accepts(a, &self.out);
+            worst = worst.max(c);
+            // Oracle: containers of incompatible elements only fail at the call level.
+            if c == Cast::Incompatible
+                && erase_elements(p).accepts(&erase_elements(a), &self.out) == Cast::Incompatible
+                && let Some(x) = exprs.get(i)
+            {
+                let ps = vec![
+                    (i + 1).to_string(),
+                    self.text(x.span),
+                    self.ty(a),
+                    self.ty(p),
+                ];
+                self.diag(self.strict, ErrorCode::WrongArgumentType, x.span, ps);
+            }
         }
         if worst <= Cast::Upcast || !(worst == Cast::Incompatible || self.strict) {
             return;
@@ -3182,7 +3681,7 @@ impl<'s> Analyzer<'s> {
             let ctors = self.out.classes[k].constructors.clone();
             if let Some(m) = ctors.iter().find(|m| m.min <= n && n <= m.max) {
                 let ps = self.param_types(m.func);
-                self.check_call_args(span, args, &ps, true);
+                self.check_call_args(span, args, &ps, true, &[]);
                 return;
             }
             if !ctors.is_empty() {
@@ -3220,7 +3719,7 @@ impl<'s> Analyzer<'s> {
                     return Type::Any;
                 }
                 let params: Vec<Type> = f.params.iter().map(|p| host_type(&p.ty)).collect();
-                self.check_arg_types(&params, arg_ts, args);
+                self.check_arg_types(e.span, &params, Some(&params), arg_ts, args);
                 return ret;
             }
             FunctionLookup::NotAvailable { since } => {
@@ -3250,10 +3749,21 @@ impl<'s> Analyzer<'s> {
         }
         match stdlib::lookup(name, self.version as u8) {
             Lookup::Found(def) => {
+                // Oracle: a wrong arity is also a call-level INCOMPATIBLE_TYPE, the function's
+                // parameters displayed when it has a single signature.
+                let shown = {
+                    let all = signatures::signatures(name);
+                    if all.len() == 1 {
+                        all[0].params.clone()
+                    } else {
+                        Vec::new()
+                    }
+                };
                 // Legacy spec §1.6: v1–2 only warn and run the call (missing arguments are
                 // null, extra ones ignored).
                 if (n < def.min_args || n > def.max_args) && self.version < 3 {
                     self.warn(ErrorCode::InvalidParameterCount, e.span, vec![]);
+                    self.arity_incompatible(e.span, arg_ts, &shown, false);
                     return signatures::return_type(name, arg_ts);
                 }
                 if n < def.min_args || n > def.max_args {
@@ -3264,6 +3774,7 @@ impl<'s> Analyzer<'s> {
                         e.span,
                         vec![],
                     );
+                    self.arity_incompatible(e.span, arg_ts, &shown, self.strict);
                     return Type::Any;
                 }
                 if name == "fileRead" {
@@ -3276,7 +3787,7 @@ impl<'s> Analyzer<'s> {
                         self.err(ErrorCode::FileNotFound, callee.span, vec![]);
                     }
                 }
-                self.check_system_args(name, arg_ts, args);
+                self.check_system_args(e.span, name, arg_ts, args);
                 signatures::return_type(name, arg_ts)
             }
             Lookup::NotAvailable => {
@@ -3310,8 +3821,10 @@ impl<'s> Analyzer<'s> {
         }
     }
 
-    fn check_system_args(&mut self, name: &str, arg_ts: &[Type], args: &[Expr]) {
-        let sigs: Vec<signatures::Sig> = signatures::signatures(name)
+    fn check_system_args(&mut self, span: Span, name: &str, arg_ts: &[Type], args: &[Expr]) {
+        let all = signatures::signatures(name);
+        let single = (all.len() == 1).then(|| all[0].params.clone());
+        let sigs: Vec<signatures::Sig> = all
             .into_iter()
             .filter(|s| s.params.len() == arg_ts.len())
             .collect();
@@ -3340,14 +3853,29 @@ impl<'s> Analyzer<'s> {
         }
         let Some((bi, _)) = best else { return };
         let s = sigs[bi].clone();
-        self.check_arg_types(&s.params, arg_ts, args);
+        self.check_arg_types(span, &s.params, single.as_deref(), arg_ts, args);
     }
 
-    /// Argument compatibility diagnostics of a system or host call against one signature.
-    fn check_arg_types(&mut self, params: &[Type], arg_ts: &[Type], args: &[Expr]) {
+    /// Argument compatibility diagnostics of a system or host call (spec syntax §9.5 rule 24):
+    /// `WRONG_ARGUMENT_TYPE` on each incompatible argument (against the selected signature
+    /// `params`), then one call-level `INCOMPATIBLE_TYPE` (or, in strict mode, for a downcast,
+    /// `DANGEROUS_CONVERSION`) over the whole call, the function's parameters displayed only
+    /// when it has a single signature (`shown`).
+    fn check_arg_types(
+        &mut self,
+        span: Span,
+        params: &[Type],
+        shown: Option<&[Type]>,
+        arg_ts: &[Type],
+        args: &[Expr],
+    ) {
+        let mut worst = Cast::Equals;
         for (i, (p, a)) in params.iter().zip(arg_ts).enumerate() {
             let c = p.accepts(a, &self.out);
-            if c == Cast::Incompatible {
+            worst = worst.max(c);
+            if c == Cast::Incompatible
+                && erase_elements(p).accepts(&erase_elements(a), &self.out) == Cast::Incompatible
+            {
                 let params = vec![
                     (i + 1).to_string(),
                     self.text(args[i].span),
@@ -3360,13 +3888,21 @@ impl<'s> Analyzer<'s> {
                     args[i].span,
                     params,
                 );
-            } else if self.strict && c >= Cast::SafeDowncast && !a.is_any() {
-                let params = vec![format!("({})", self.ty(a)), format!("({})", self.ty(p))];
-                self.warn(ErrorCode::DangerousConversion, args[i].span, params);
-            } else if self.strict && a.is_any() && c == Cast::UnsafeDowncast && !p.is_any() {
-                let params = vec![format!("({})", self.ty(a)), "()".to_string()];
-                self.warn(ErrorCode::DangerousConversion, args[i].span, params);
             }
+        }
+        if worst <= Cast::Upcast || !(worst == Cast::Incompatible || self.strict) {
+            return;
+        }
+        let at: Vec<String> = arg_ts.iter().map(|t| self.ty(t)).collect();
+        let pt: Vec<String> = shown.unwrap_or(&[]).iter().map(|t| self.ty(t)).collect();
+        let ps = vec![
+            format!("({})", at.join(", ")),
+            format!("({})", pt.join(", ")),
+        ];
+        if worst == Cast::Incompatible {
+            self.diag(self.strict, ErrorCode::IncompatibleType, span, ps);
+        } else {
+            self.warn(ErrorCode::DangerousConversion, span, ps);
         }
     }
 
@@ -3436,7 +3972,7 @@ impl<'s> Analyzer<'s> {
                         self.err(code, name.span, vec![dn, member.to_string()]);
                     }
                     let ps = self.param_types(m.func);
-                    self.check_call_args(e.span, arg_ts, &ps, true);
+                    self.check_call_args(e.span, arg_ts, &ps, true, &[]);
                     return self.out.funcs[m.func].ret.clone();
                 }
                 if !ms.is_empty() {
@@ -3467,7 +4003,7 @@ impl<'s> Analyzer<'s> {
                         self.err(code, name.span, vec![cn, member.to_string()]);
                     }
                     let ps = self.param_types(m.func);
-                    self.check_call_args(e.span, arg_ts, &ps, false);
+                    self.check_call_args(e.span, arg_ts, &ps, false, &[]);
                     return self.out.funcs[m.func].ret.clone();
                 }
                 if !ms.is_empty() {
@@ -3506,13 +4042,6 @@ fn top_level(stmts: &[Stmt]) -> Vec<&Stmt> {
 pub(crate) fn arity(params: &[Param]) -> (usize, usize) {
     let min = params.iter().filter(|p| p.default.is_none()).count();
     (min, params.len())
-}
-
-fn member_name(m: &ClassMember) -> String {
-    match &m.kind {
-        MemberKind::Field { name, .. } | MemberKind::Method { name, .. } => name.name.clone(),
-        MemberKind::Constructor { .. } => "constructor".into(),
-    }
 }
 
 fn strip_non_null(e: &Expr) -> &Expr {
@@ -3585,6 +4114,36 @@ fn element_types(t: &Type) -> (Type, Type) {
     }
 }
 
+/// A type with the element types of its containers forgotten (unions member-wise).
+fn erase_elements(t: &Type) -> Type {
+    match t {
+        Type::Array(_) => Type::any_array(),
+        Type::Set(_) => Type::Set(Box::new(Type::Any)),
+        Type::Map(..) => Type::any_map(),
+        Type::Union(ms) => Type::union(ms.iter().map(erase_elements).collect()),
+        t => t.clone(),
+    }
+}
+
+/// Narrowings: (key, type) pairs ([`Analyzer::narrow_key`]).
+type Narrowings = Vec<(String, Type)>;
+
+/// Whether a body always leaves the enclosing block (`return`, `break`, `continue`, `throw`
+/// as its last statement).
+fn body_exits(b: &Body) -> bool {
+    let last = match b {
+        Body::Block(block) => block.statements.last(),
+        Body::Single(s) => Some(&**s),
+        Body::Empty(_) => None,
+    };
+    last.is_some_and(|s| {
+        matches!(
+            s.kind,
+            StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue
+        )
+    })
+}
+
 /// Static type of `c[k]` (spec syntax §9.9).
 fn index_result(t: &Type, strict: bool) -> Type {
     match t {
@@ -3601,11 +4160,11 @@ fn index_result(t: &Type, strict: bool) -> Type {
             }
         }
         Type::Map(_, v) => {
-            let v = if **v == Type::Empty {
-                Type::Any
-            } else {
-                (**v).clone()
-            };
+            // Oracle: an entry of an empty map literal reads as `null`.
+            if **v == Type::Empty {
+                return Type::Null;
+            }
+            let v = (**v).clone();
             if v.is_any() { v } else { v.nullable() }
         }
         Type::Str => Type::Str,
@@ -3842,5 +4401,337 @@ fn visit_if<'a>(i: &'a IfStmt, f: &mut dyn FnMut(&'a Expr, bool)) {
             ElseKind::If(inner) => visit_if(inner, f),
             ElseKind::Else(b) => visit_body(b, f),
         }
+    }
+}
+
+/// Kinds of [`Analyzer::name_spans`] keys.
+const NAME_VAR: u8 = 0;
+const NAME_GLOBAL: u8 = 1;
+const NAME_FUNC: u8 = 2;
+
+/// Library functions reading a map without removing a key (their first argument keeps the
+/// map's entries, oracle).
+const MAP_READERS: &[&str] = &[
+    "mapContainsKey",
+    "mapContains",
+    "mapGet",
+    "mapSize",
+    "mapIsEmpty",
+    "mapKeys",
+    "mapKeySet",
+    "mapValues",
+    "mapSearch",
+    "mapMin",
+    "mapMax",
+    "mapSum",
+    "mapAverage",
+    "count",
+];
+
+/// Whole-program facts deciding whether `mapContainsKey(m, k)` makes `m[k]` present, by
+/// variable *name* (a name shared by several variables accumulates their facts, which only
+/// disables narrowings): a map or key variable must never be reassigned, a map's every use
+/// must keep its entries (`m[k]`, iteration, a [`MAP_READERS`] function), and the entry takes
+/// the value type only when the map was initialised by a literal of non-null values and never
+/// had a possibly-null value written.
+#[derive(Debug, Default)]
+pub(crate) struct EntryFacts {
+    reassigned: HashSet<String>,
+    uses: HashMap<String, usize>,
+    preserving: HashMap<String, usize>,
+    null_free_init: HashSet<String>,
+    cells_may_be_null: HashSet<String>,
+}
+
+impl EntryFacts {
+    pub(crate) fn scan(stmts: &[Stmt]) -> Self {
+        let mut f = EntryFacts::default();
+        f.stmts(stmts);
+        f
+    }
+
+    /// `name` designates the same map at every `mapContainsKey` and read.
+    pub(crate) fn stable_map(&self, name: &str) -> bool {
+        !self.reassigned.contains(name)
+            && self.uses.get(name).copied().unwrap_or(0)
+                <= self.preserving.get(name).copied().unwrap_or(0)
+    }
+
+    /// `name` is never reassigned.
+    pub(crate) fn stable(&self, name: &str) -> bool {
+        !self.reassigned.contains(name)
+    }
+
+    /// The entries of map `name` never hold null.
+    pub(crate) fn null_free(&self, name: &str) -> bool {
+        self.null_free_init.contains(name) && !self.cells_may_be_null.contains(name)
+    }
+
+    fn preserve(&mut self, e: &Expr) {
+        if let ExprKind::Ident(n) = &strip_parens(e).kind {
+            *self.preserving.entry(n.clone()).or_default() += 1;
+        }
+    }
+
+    fn reassign(&mut self, e: &Expr) {
+        let e = strip_non_null(e);
+        if let ExprKind::Ident(n) = &strip_parens(e).kind {
+            self.reassigned.insert(n.clone());
+            *self.preserving.entry(n.clone()).or_default() += 1;
+        }
+    }
+
+    fn stmts(&mut self, stmts: &[Stmt]) {
+        for s in stmts {
+            self.stmt(s);
+        }
+    }
+
+    fn body(&mut self, b: &Body) {
+        match b {
+            Body::Block(b) => self.stmts(&b.statements),
+            Body::Single(s) => self.stmt(s),
+            Body::Empty(_) => {}
+        }
+    }
+
+    fn binding(&mut self, b: &ForBinding) {
+        if matches!(b.decl, ForDecl::None) {
+            self.reassigned.insert(b.name.name.clone());
+        }
+    }
+
+    fn items(&mut self, items: &[VarItem]) {
+        for i in items {
+            if let Some(init) = &i.init {
+                if let ExprKind::Map(entries) = &strip_parens(init).kind
+                    && entries.iter().all(|m| null_free(&m.value))
+                {
+                    self.null_free_init.insert(i.name.name.clone());
+                }
+                self.expr(init);
+            }
+        }
+    }
+
+    fn params(&mut self, ps: &[Param]) {
+        for p in ps {
+            if let Some(d) = &p.default {
+                self.expr(d);
+            }
+        }
+    }
+
+    fn stmt(&mut self, s: &Stmt) {
+        match &s.kind {
+            StmtKind::Expr(e) => self.expr(e),
+            StmtKind::Var(v) => self.items(&v.items),
+            StmtKind::Global(g) => self.items(&g.items),
+            StmtKind::Return(r) => {
+                if let Some(e) = &r.value {
+                    self.expr(e);
+                }
+            }
+            StmtKind::If(i) => self.if_stmt(i),
+            StmtKind::While(w) => {
+                self.expr(&w.cond);
+                self.body(&w.body);
+            }
+            StmtKind::DoWhile(d) => {
+                self.body(&d.body);
+                self.expr(&d.cond);
+            }
+            StmtKind::For(x) => {
+                self.binding(&x.binding);
+                self.expr(&x.init);
+                self.expr(&x.cond);
+                self.expr(&x.incr);
+                self.body(&x.body);
+            }
+            StmtKind::ForIn(x) => {
+                if let Some(k) = &x.key {
+                    self.binding(k);
+                }
+                self.binding(&x.value);
+                self.preserve(&x.iterable);
+                self.expr(&x.iterable);
+                self.body(&x.body);
+            }
+            StmtKind::ForIt(x) => {
+                self.preserve(&x.iterable);
+                self.expr(&x.iterable);
+                self.body(&x.body);
+            }
+            StmtKind::Switch(sw) => {
+                self.expr(&sw.subject);
+                for c in &sw.clauses {
+                    for l in &c.labels {
+                        if let SwitchLabel::Case(e) = l {
+                            self.expr(e);
+                        }
+                    }
+                    self.stmts(&c.body);
+                }
+            }
+            StmtKind::Block(b) => self.stmts(&b.statements),
+            StmtKind::Function(f) => {
+                self.params(&f.params);
+                self.stmts(&f.body.statements);
+            }
+            StmtKind::Class(c) => {
+                for m in &c.members {
+                    match &m.kind {
+                        MemberKind::Field { init, .. } => {
+                            if let Some(e) = init {
+                                self.expr(e);
+                            }
+                        }
+                        MemberKind::Method { params, body, .. }
+                        | MemberKind::Constructor { params, body } => {
+                            self.params(params);
+                            self.stmts(&body.statements);
+                        }
+                    }
+                }
+            }
+            StmtKind::Export(ExportDecl::Decl(inner)) => self.stmt(inner),
+            _ => {}
+        }
+    }
+
+    fn if_stmt(&mut self, i: &IfStmt) {
+        self.expr(&i.cond);
+        self.body(&i.then_body);
+        if let Some(e) = &i.else_branch {
+            match &e.kind {
+                ElseKind::If(inner) => self.if_stmt(inner),
+                ElseKind::Else(b) => self.body(b),
+            }
+        }
+    }
+
+    fn expr(&mut self, e: &Expr) {
+        match &e.kind {
+            ExprKind::Ident(n) => *self.uses.entry(n.clone()).or_default() += 1,
+            ExprKind::Index { target, .. } => {
+                self.preserve(target);
+                for x in sub_exprs(e) {
+                    self.expr(x);
+                }
+            }
+            ExprKind::Call { callee, args } => {
+                if let ExprKind::Ident(n) = &callee.kind
+                    && MAP_READERS.contains(&n.as_str())
+                    && let Some(m) = args.first()
+                {
+                    self.preserve(m);
+                }
+                for x in sub_exprs(e) {
+                    self.expr(x);
+                }
+            }
+            ExprKind::Binary {
+                op, left, right, ..
+            } if op.is_assignment() => {
+                let target = strip_parens(strip_non_null(left));
+                match &target.kind {
+                    ExprKind::Ident(_) => self.reassign(target),
+                    ExprKind::Index { target: m, .. }
+                        if *op == BinaryOp::CoalesceAssign
+                            || (*op == BinaryOp::Assign && !null_free(right)) =>
+                    {
+                        if let ExprKind::Ident(n) = &strip_parens(m).kind {
+                            self.cells_may_be_null.insert(n.clone());
+                        }
+                    }
+                    _ => {}
+                }
+                self.expr(left);
+                self.expr(right);
+            }
+            ExprKind::Unary {
+                op: UnaryOp::PreInc | UnaryOp::PreDec,
+                operand,
+                ..
+            }
+            | ExprKind::Postfix {
+                op: PostfixOp::Inc | PostfixOp::Dec,
+                operand,
+                ..
+            } => {
+                self.reassign(operand);
+                self.expr(operand);
+            }
+            ExprKind::Function(f) => {
+                self.params(&f.params);
+                self.stmts(&f.body.statements);
+            }
+            ExprKind::Lambda(l) => match &l.body {
+                LambdaBody::Block(b) => self.stmts(&b.statements),
+                LambdaBody::Expr(x) => self.expr(x),
+            },
+            _ => {
+                for x in sub_exprs(e) {
+                    self.expr(x);
+                }
+            }
+        }
+    }
+}
+
+fn strip_parens(mut e: &Expr) -> &Expr {
+    while let ExprKind::Paren(x) = &e.kind {
+        e = x;
+    }
+    e
+}
+
+/// A value that is never null whatever its type (oracle `isNullFree`): a literal, `new` of a
+/// class, or an operator whose result is a number or a boolean.
+fn null_free(e: &Expr) -> bool {
+    use BinaryOp::*;
+    match &strip_parens(e).kind {
+        ExprKind::Number(_)
+        | ExprKind::String(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Array(_)
+        | ExprKind::Map(_)
+        | ExprKind::Set(_)
+        | ExprKind::Interval(_)
+        | ExprKind::Object(_) => true,
+        ExprKind::Unary { op, .. } => matches!(
+            op,
+            UnaryOp::Neg | UnaryOp::Not | UnaryOp::NotKeyword | UnaryOp::BitNot | UnaryOp::New
+        ),
+        ExprKind::Binary { op, .. } => matches!(
+            op,
+            Add | Sub
+                | Mul
+                | Div
+                | IntDiv
+                | Mod
+                | Pow
+                | Lt
+                | Le
+                | Gt
+                | Ge
+                | Eq
+                | Ne
+                | StrictEq
+                | StrictNe
+                | Instanceof
+                | In
+                | NotIn
+                | And
+                | Or
+                | Xor
+                | BitAnd
+                | BitOr
+                | BitXor
+                | Shl
+                | Shr
+                | UShr
+        ),
+        _ => false,
     }
 }

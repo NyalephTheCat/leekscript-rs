@@ -204,8 +204,21 @@ pub(crate) struct Vm<'p, 'h> {
     host: Option<&'h mut (dyn HostFunctions + 'h)>,
 }
 
-fn fatal_cast(from: &Value, to: &str) -> RuntimeError {
+/// Conversion site of `as` ([`Vm::convert_at`]).
+const CAST_SITE: i64 = -1;
+
+/// A conversion refused by the reference's own checks (v5 null to a number, typed contents):
+/// a LeekScript error.
+fn leek_cast(from: &Value, to: &str) -> RuntimeError {
     RuntimeError::with_params(
+        ErrorCode::ImpossibleCast,
+        vec![from.type_name(), to.to_string()],
+    )
+}
+
+/// A failed typed conversion: a Java `ClassCastException` in the reference.
+fn fatal_cast(from: &Value, to: &str) -> RuntimeError {
+    RuntimeError::host(
         ErrorCode::ImpossibleCast,
         vec![from.type_name(), to.to_string()],
     )
@@ -408,20 +421,27 @@ impl<'p, 'h> Vm<'p, 'h> {
 
     /// Typed-slot conversion (semantics §3.7).
     pub(crate) fn convert(&mut self, v: Value, conv: &Conv) -> R<Value> {
+        self.convert_at(v, conv, 0)
+    }
+
+    /// [`Vm::convert`] at a conversion site: `site` is the parameter index of a call
+    /// argument, [`CAST_SITE`] for `as`, 0 elsewhere. It is reported by the error logged
+    /// before a container conversion fails (semantics §3.7).
+    pub(crate) fn convert_at(&mut self, v: Value, conv: &Conv, site: i64) -> R<Value> {
         let v5 = self.s.ctx.v(5);
         Ok(match conv {
             Conv::None => v,
             Conv::Int(nullable) => match v {
                 Value::Int(_) => v,
                 Value::Null if *nullable => v,
-                Value::Null if v5 => return Err(fatal_cast(&v, "integer")),
+                Value::Null if v5 => return Err(leek_cast(&v, "integer")),
                 Value::Real(r) => Value::Int(convert::trunc(r)),
                 other => Value::Int(longint(&mut self.s.ctx, &other)?),
             },
             Conv::Real(nullable) => match v {
                 Value::Real(_) => v,
                 Value::Null if *nullable => v,
-                Value::Null if v5 => return Err(fatal_cast(&v, "real")),
+                Value::Null if v5 => return Err(leek_cast(&v, "real")),
                 Value::Int(i) => Value::Real(i as f64),
                 other => Value::Real(real(&mut self.s.ctx, &other)?),
             },
@@ -464,10 +484,7 @@ impl<'p, 'h> Vm<'p, 'h> {
                     }
                     v
                 }
-                other => {
-                    let name = conv_name(conv, &self.prog.classes).unwrap_or_default();
-                    return Err(fatal_cast(other, &name));
-                }
+                other => return Err(self.container_cast_failed(other, conv, site)),
             },
             Conv::Interval(_) => match v {
                 Value::Interval(_) | Value::Null => v,
@@ -497,8 +514,61 @@ impl<'p, 'h> Vm<'p, 'h> {
                 }
                 other => return Err(fatal_cast(other, &self.prog.classes[*c].name)),
             },
-            Conv::Null => v,
+            Conv::Null | Conv::Union(..) => v,
         })
+    }
+
+    /// [`Expr::Unbox`]: Java's `((Number) r).longValue()` / `.doubleValue()` /
+    /// `((Boolean) r).booleanValue()` on the result of a call through a function value.
+    #[cold]
+    #[inline(never)]
+    fn unbox(&mut self, v: Value, conv: &Conv) -> R<Value> {
+        Ok(match (conv, &v) {
+            (Conv::Bool(_), Value::Bool(_)) => v,
+            (Conv::Bool(_), _) => return Err(fatal_cast(&v, "boolean")),
+            (Conv::Int(_), Value::Int(_)) | (Conv::Real(_), Value::Real(_)) => v,
+            (Conv::Int(_), Value::Real(r)) => Value::Int(convert::trunc(*r)),
+            (Conv::Real(_), Value::Int(i)) => Value::Real(*i as f64),
+            (Conv::Int(_) | Conv::Real(_), Value::Big(_)) => self.convert(v, conv)?,
+            _ => return Err(fatal_cast(&v, "java.lang.Number")),
+        })
+    }
+
+    /// A value that is not of the container type `conv` reaching a container conversion: the
+    /// failure is logged first — `IMPOSSIBLE_CAST_VALUES(value, type, target)` for `as`,
+    /// `WRONG_ARGUMENT_TYPE(site, value, type, target)` elsewhere — then the fatal
+    /// `IMPOSSIBLE_CAST` (oracle).
+    #[cold]
+    #[inline(never)]
+    fn container_cast_failed(&mut self, v: &Value, conv: &Conv, site: i64) -> RuntimeError {
+        let name = conv_name(conv, &self.prog.classes).unwrap_or_default();
+        // Oracle: a cast exception without message, reported with unknown types.
+        let fatal = RuntimeError::host(ErrorCode::ImpossibleCast, vec!["?".into(), "?".into()]);
+        let ty = Value::from(v.type_name().as_str());
+        let logged = if site == CAST_SITE {
+            log_error(
+                self,
+                ErrorCode::ImpossibleCastValues,
+                &[v.clone(), ty, Value::from(name.as_str())],
+            )
+        } else {
+            let target = if matches!(conv, Conv::Array(..)) {
+                "Array (V4+)".to_string()
+            } else {
+                name
+            };
+            log_error(
+                self,
+                ErrorCode::WrongArgumentType,
+                &[
+                    Value::from(site.to_string().as_str()),
+                    v.clone(),
+                    ty,
+                    Value::from(target.as_str()),
+                ],
+            )
+        };
+        logged.err().unwrap_or(fatal)
     }
 
     /// Conversion of a value stored into a typed container element: v5 also refuses `null`
@@ -509,7 +579,7 @@ impl<'p, 'h> Vm<'p, 'h> {
             && !conv_nullable(conv)
             && let Some(name) = conv_name(conv, &self.prog.classes)
         {
-            return Err(fatal_cast(&v, &name));
+            return Err(leek_cast(&v, &name));
         }
         self.convert(v, conv)
     }
@@ -584,13 +654,14 @@ impl<'p, 'h> Vm<'p, 'h> {
             (Conv::Instance(_, c), Value::Instance(i)) => {
                 i.class.is_subclass_of(&self.s.classes[*c])
             }
+            (Conv::Union(_, ms), _) => ms.iter().any(|m| self.check_element(x, m).is_ok()),
             _ => false,
         };
         if ok {
             Ok(())
         } else {
             let name = conv_name(conv, &self.prog.classes).unwrap_or_default();
-            Err(fatal_cast(x, &name))
+            Err(leek_cast(x, &name))
         }
     }
 
@@ -1366,13 +1437,22 @@ impl<'p, 'h> Vm<'p, 'h> {
                 if let Value::Class(c) = o
                     && let Some(ci) = Self::class_idx(c)
                 {
-                    if let Some((dc, j)) = self.static_field(ci, name) {
-                        if self.prog.classes[dc].static_fields[j].is_final {
-                            return Err(RuntimeError::new(ErrorCode::CannotAssignFinalField));
-                        }
-                    } else {
+                    let Some((dc, j)) = self.static_field(ci, name) else {
                         return Err(RuntimeError::new(ErrorCode::UnknownField));
+                    };
+                    // Oracle: one visibility check (v5) for the whole operation.
+                    if !self.static_writable(dc, j, name, from)? {
+                        return Ok(Value::Null);
                     }
+                    if self.prog.classes[dc].static_fields[j].is_final {
+                        return Err(RuntimeError::new(ErrorCode::CannotAssignFinalField));
+                    }
+                    let old = self.s.classes[dc].statics.borrow()[j].clone();
+                    let r = self.compute(op, &old, &v, v5)?;
+                    return self.set_static(ci, name, r);
+                }
+                if self.field_denied(o, name, from)? {
+                    return Ok(Value::Null);
                 }
                 let old = self.get_member(o, name, from)?;
                 let r = self.compute(op, &old, &v, v5)?;
@@ -1405,13 +1485,17 @@ impl<'p, 'h> Vm<'p, 'h> {
                         | AssignOp::Shr
                         | AssignOp::UShr
                 );
-                if static_big_op
-                    && old.is_null()
-                    && let Place::Local(_, Conv::Big(_))
-                    | Place::Boxed(_, Conv::Big(_))
-                    | Place::Capture(_, Conv::Big(_))
-                    | Place::Global(_, Conv::Big(_)) = p
-                {
+                // Oracle: only for plain locals, globals and implicit `this` fields (a captured
+                // variable lives in an untyped wrapper; statics and `this.f` are dynamic).
+                let big_slot = match p {
+                    Place::Local(_, Conv::Big(_)) | Place::Global(_, Conv::Big(_)) => true,
+                    Place::ThisField(n) => match &f.this {
+                        Value::Instance(i) => matches!(self.field_conv(i, n), Conv::Big(_)),
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if static_big_op && old.is_null() && big_slot {
                     let b = to_big(&mut self.s.ctx, &old)?;
                     let ram = self.s.ctx.ram.clone();
                     old = Value::big(&ram, b)?;
@@ -1736,10 +1820,13 @@ impl<'p, 'h> Vm<'p, 'h> {
                 if let Some(ci) = Self::class_idx(c) {
                     match self.static_field(ci, name) {
                         Some((dc, j)) => {
+                            if !self.static_writable(dc, j, name, class)? {
+                                return Ok(Value::Null);
+                            }
                             if self.prog.classes[dc].static_fields[j].is_final {
                                 return Err(RuntimeError::new(ErrorCode::CannotAssignFinalField));
                             }
-                            let old = self.get_static(ci, name, class)?;
+                            let old = self.s.classes[dc].statics.borrow()[j].clone();
                             let (new, val) = self.box_step(&old, inc, prefix)?;
                             if let Some(nv) = new {
                                 self.set_static(ci, name, nv)?;
@@ -1753,6 +1840,9 @@ impl<'p, 'h> Vm<'p, 'h> {
                 }
             }
             _ => {
+                if self.field_denied(o, name, class)? {
+                    return Ok(Value::Null);
+                }
                 let old = self.get_member(o, name, class)?;
                 let new = if inc {
                     operators::add(self, &old, &Value::Int(1))?
@@ -2060,6 +2150,14 @@ impl<'p, 'h> Vm<'p, 'h> {
                 let v = self.eval(x, f)?;
                 self.convert(v, conv)
             }
+            Expr::Unbox(x, conv) => {
+                let v = self.eval(x, f)?;
+                self.unbox(v, conv)
+            }
+            Expr::As(x, conv) => {
+                let v = self.eval(x, f)?;
+                self.convert_at(v, conv, CAST_SITE)
+            }
             Expr::CheckElem(x, conv) => {
                 let v = self.eval(x, f)?;
                 self.convert_elem(v, conv)
@@ -2292,6 +2390,44 @@ impl<'p, 'h> Vm<'p, 'h> {
     // -----------------------------------------------------------------------------------------
     // Fields and members
 
+    /// Visibility check of an update (`o.f op= v`, `o.f++`) of an instance field from code of
+    /// class `from`: a violation logs PRIVATE/PROTECTED_FIELD once (oracle) and returns `true`.
+    fn field_denied(&mut self, o: &Value, name: &str, from: Option<ClassIdx>) -> R<bool> {
+        let Value::Instance(inst) = o else {
+            return Ok(false);
+        };
+        let Some((dc, vis)) = Self::class_idx(&inst.class).and_then(|ci| self.field_decl(ci, name))
+        else {
+            return Ok(false);
+        };
+        if self.visible(dc, vis, from) {
+            return Ok(false);
+        }
+        let code = if vis == Visibility::Private {
+            ErrorCode::PrivateField
+        } else {
+            ErrorCode::ProtectedField
+        };
+        log_error(
+            self,
+            code,
+            &[Value::from(&*inst.class.name), Value::from(name)],
+        )?;
+        Ok(true)
+    }
+
+    /// The class declaring instance field `name` (searching from class `c` up) and its
+    /// visibility.
+    fn field_decl(&self, c: ClassIdx, name: &str) -> Option<(ClassIdx, Visibility)> {
+        self.chain(c).into_iter().find_map(|k| {
+            self.prog.classes[k]
+                .fields
+                .iter()
+                .find(|x| x.name == name)
+                .map(|fd| (k, fd.visibility))
+        })
+    }
+
     fn field_index(&self, inst: &Instance, name: &str) -> Option<usize> {
         inst.class.field_index(name)
     }
@@ -2343,7 +2479,8 @@ impl<'p, 'h> Vm<'p, 'h> {
                     } else {
                         ErrorCode::ProtectedStaticField
                     };
-                    let cname = Value::from(self.prog.classes[c].name.as_str());
+                    // Oracle: the declaring class is named.
+                    let cname = Value::from(self.prog.classes[dc].name.as_str());
                     log_error(self, code, &[cname, Value::from(name)])?;
                     return Ok(Value::Null);
                 }
@@ -2363,6 +2500,30 @@ impl<'p, 'h> Vm<'p, 'h> {
             }
             None => Ok(Value::Null),
         }
+    }
+
+    /// Whether static field `j` of class `dc` (named `name`) may be written from code of class
+    /// `from` through a class value: always in v1–4; in v5 a visibility violation logs
+    /// PRIVATE/PROTECTED_STATIC_FIELD (declaring class, field) and the field is left unchanged.
+    fn static_writable(
+        &mut self,
+        dc: ClassIdx,
+        j: usize,
+        name: &str,
+        from: Option<ClassIdx>,
+    ) -> R<bool> {
+        let vis = self.prog.classes[dc].static_fields[j].visibility;
+        if !self.s.ctx.v(5) || self.visible(dc, vis, from) {
+            return Ok(true);
+        }
+        let code = if vis == Visibility::Private {
+            ErrorCode::PrivateStaticField
+        } else {
+            ErrorCode::ProtectedStaticField
+        };
+        let cname = Value::from(self.prog.classes[dc].name.as_str());
+        log_error(self, code, &[cname, Value::from(name)])?;
+        Ok(false)
     }
 
     /// Visibility of a member declared in `decl` from code of class `from`.
@@ -2520,7 +2681,8 @@ impl<'p, 'h> Vm<'p, 'h> {
                 } else {
                     ErrorCode::ProtectedStaticField
                 };
-                log_error(self, code, &[Value::from(&*c.name), Value::from(name)])?;
+                let cname = Value::from(self.prog.classes[dc].name.as_str());
+                log_error(self, code, &[cname, Value::from(name)])?;
                 return Ok(Value::Null);
             }
             return Ok(self.s.classes[dc].statics.borrow()[j].clone());
@@ -2607,13 +2769,7 @@ impl<'p, 'h> Vm<'p, 'h> {
                         if fd.is_final {
                             return Err(RuntimeError::new(ErrorCode::CannotAssignFinalField));
                         }
-                        if self.s.ctx.v(5) && !self.visible(dc, fd.visibility, from) {
-                            let code = if fd.visibility == Visibility::Private {
-                                ErrorCode::PrivateStaticField
-                            } else {
-                                ErrorCode::ProtectedStaticField
-                            };
-                            log_error(self, code, &[Value::from(&*c.name), Value::from(name)])?;
+                        if !self.static_writable(dc, j, name, from)? {
                             return Ok(Value::Null);
                         }
                         self.set_static(ci, name, v)
@@ -2645,10 +2801,9 @@ impl<'p, 'h> Vm<'p, 'h> {
             Value::Instance(_) | Value::Class(_) => {
                 self.s.ctx.charge(1)?;
                 let name = render::to_lstr(self, k)?.to_string_lossy();
-                // Oracle: v2–3 `[]` on an instance reads its fields and methods only;
-                // anything else is null (v2) or `VALUE_IS_NOT_AN_ARRAY` (v3).
-                if self.s.legacy
-                    && let Value::Instance(inst) = o
+                // Oracle: `[]` on an instance reads its fields and methods only; anything
+                // else is null (v2) or `VALUE_IS_NOT_AN_ARRAY` (v3+).
+                if let Value::Instance(inst) = o
                     && self.field_index(inst, &name).is_none()
                     && !Self::class_idx(&inst.class)
                         .is_some_and(|c| self.has_method(c, &name, false))
@@ -2751,14 +2906,14 @@ impl<'p, 'h> Vm<'p, 'h> {
                 self.s.arg_refs.clear();
                 r
             }
-            Callee::Method(o, name, resolved, optional) => {
+            Callee::Method(o, name, resolved, optional, dynamic) => {
                 let o = self.eval(o, f)?;
                 if *optional && o.is_null() {
                     return Ok(Value::Null);
                 }
                 let args = self.eval_args(args, f)?;
                 self.s.static_method = *resolved;
-                self.call_method(&o, name, args, f.class)
+                self.call_method(&o, name, args, f.class, *dynamic)
             }
             Callee::ThisMethod(c, name) => {
                 let args = self.eval_args(args, f)?;
@@ -2800,7 +2955,7 @@ impl<'p, 'h> Vm<'p, 'h> {
                     }
                     None if (name == "keys" || name == "values") && args.is_empty() => {
                         let this = f.this.clone();
-                        self.call_method(&this, name, args, f.class)
+                        self.call_method(&this, name, args, f.class, false)
                     }
                     None => {
                         let pname = Value::from(self.prog.classes[p].name.as_str());
@@ -2983,12 +3138,16 @@ impl<'p, 'h> Vm<'p, 'h> {
         Ok(Value::Null)
     }
 
+    /// `o.name(args)`; `dynamic` when the receiver is not statically an instance of a user
+    /// class: a host exception raised by the method is then logged and the call yields null
+    /// (semantics §6.5).
     fn call_method(
         &mut self,
         o: &Value,
         name: &str,
         args: Vec<Value>,
         from: Option<ClassIdx>,
+        dynamic: bool,
     ) -> R<Value> {
         let n = args.len();
         match o {
@@ -3003,18 +3162,22 @@ impl<'p, 'h> Vm<'p, 'h> {
                         } else {
                             ErrorCode::ProtectedMethod
                         };
-                        let cname = Value::from(self.prog.classes[dc].name.as_str());
+                        // Oracle: the receiver's class, not the declaring one.
+                        let cname = Value::from(&*inst.class.name);
                         log_error(self, code, &[cname, Value::from(name)])?;
                         return Ok(Value::Null);
                     }
-                    return self.invoke(
-                        m.func,
-                        args,
-                        o.clone(),
-                        Some(dc),
-                        Rc::new(Vec::new()),
-                        true,
-                    );
+                    let r =
+                        self.invoke(m.func, args, o.clone(), Some(dc), Rc::new(Vec::new()), true);
+                    return match r {
+                        Err(e) if dynamic && e.host_exception => {
+                            let params: Vec<Value> =
+                                e.params.iter().map(|p| Value::from(p.as_str())).collect();
+                            log_error(self, e.code, &params)?;
+                            Ok(Value::Null)
+                        }
+                        r => r,
+                    };
                 }
                 if let Some(k) = self.field_index(inst, name) {
                     let v = inst.get(k).unwrap_or_default();
@@ -3086,10 +3249,11 @@ impl<'p, 'h> Vm<'p, 'h> {
             Value::Object(obj) => match obj.get(&LStr::from(name)) {
                 Some(v) => self.call_value(&v, args),
                 None => {
+                    let sig = method_sig(name, n);
                     log_error(
                         self,
-                        ErrorCode::UnknownField,
-                        &[Value::from("Object"), Value::from(name)],
+                        ErrorCode::UnknownMethod,
+                        &[Value::from("Object"), Value::from(sig.as_str())],
                     )?;
                     Ok(Value::Null)
                 }
@@ -3308,9 +3472,9 @@ impl<'p, 'h> Vm<'p, 'h> {
             let v = match args.next() {
                 Some(v) => {
                     let v = if direct {
-                        self.convert(v, &p.conv)?
+                        self.convert_at(v, &p.conv, pi as i64)?
                     } else {
-                        self.cast_arg(v, &p.conv)?
+                        self.cast_arg(v, &p.conv, pi as i64)?
                     };
                     if p.copy {
                         // `@p`: shallow copy of the argument (semantics §2.10.3).
@@ -3331,10 +3495,12 @@ impl<'p, 'h> Vm<'p, 'h> {
                             }
                         }
                         let v = self.eval(d, &mut frame)?;
+                        // Oracle: the default's static cost is charged after its conversion
+                        // (a failing conversion does not charge it).
+                        let v = self.convert_at(v, &p.conv, pi as i64)?;
                         if direct {
                             self.charge(*cost)?;
                         }
-                        let v = self.convert(v, &p.conv)?;
                         if p.boxed {
                             frame.slots[p.slot] = Slot::Cell(Rc::new(RefCell::new(v)));
                         } else {
@@ -3435,7 +3601,7 @@ impl<'p, 'h> Vm<'p, 'h> {
         let v = if direct {
             self.convert(v, &p.conv)?
         } else {
-            self.cast_arg(v, &p.conv)?
+            self.cast_arg(v, &p.conv, 0)?
         };
         let v = if named || r.is_some() {
             legacy::v1_copy(&mut self.s.ctx, &v)?
@@ -3452,14 +3618,11 @@ impl<'p, 'h> Vm<'p, 'h> {
     }
 
     /// Argument cast for calls through a value (semantics §6.5.3: a Java cast).
-    fn cast_arg(&mut self, v: Value, conv: &Conv) -> R<Value> {
+    fn cast_arg(&mut self, v: Value, conv: &Conv, site: i64) -> R<Value> {
         match (conv, &v) {
             (Conv::None, _) => Ok(v),
             (Conv::Int(_), Value::Int(_)) | (Conv::Real(_), Value::Real(_)) => Ok(v),
-            (Conv::Int(_) | Conv::Real(_) | Conv::Bool(_) | Conv::Big(_), _) => {
-                self.convert(v, conv)
-            }
-            _ => self.convert(v, conv),
+            _ => self.convert_at(v, conv, site),
         }
     }
 
@@ -3513,7 +3676,9 @@ impl<'p, 'h> Vm<'p, 'h> {
                         self.convert(v, &fd.init_conv)?
                     }
                     None => {
-                        if fd.default.is_null() && self.s.ctx.v(5) {
+                        // Oracle: a v5 `big_integer` field's 0 is created (charged) per instance.
+                        let big = matches!(fd.conv, Conv::Big(false));
+                        if (fd.default.is_null() || big) && self.s.ctx.v(5) {
                             self.type_default(&fd.conv, false)?
                         } else {
                             fd.default.clone()
@@ -3823,7 +3988,8 @@ fn conv_nullable(c: &Conv) -> bool {
         | Conv::Object(n)
         | Conv::Function(n)
         | Conv::ClassValue(n)
-        | Conv::Instance(n, _) => *n,
+        | Conv::Instance(n, _)
+        | Conv::Union(n, _) => *n,
     }
 }
 
@@ -3843,6 +4009,13 @@ fn conv_name(c: &Conv, classes: &[Class]) -> Option<String> {
         Conv::Function(_) => "Function".into(),
         Conv::ClassValue(_) => "Class".into(),
         Conv::Instance(_, k) => classes[*k].name.clone(),
+        // Oracle: the members in reverse order (`integer | string` → `string | integer`).
+        Conv::Union(_, ms) => ms
+            .iter()
+            .rev()
+            .filter_map(|m| conv_name(m, classes))
+            .collect::<Vec<_>>()
+            .join(" | "),
     })
 }
 
