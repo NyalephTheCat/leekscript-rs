@@ -1,0 +1,832 @@
+//! Operators (semantics §4) as functions, with their dynamic charges (operations §3.2).
+//!
+//! Each binary operator evaluates on two already-evaluated operands (left then right);
+//! short-circuit operators (`&&`, `||`, `?:`, `??`) are the interpreter's business, helpers
+//! for their value rules are provided ([`truthy`],
+//! [`null_coalesce`]).
+//!
+//! Functions take `&mut dyn Host` when they may run user code or log an error, `&mut Ctx`
+//! otherwise.
+
+use std::cmp::Ordering;
+use std::rc::Rc;
+
+use num_bigint::BigInt;
+use num_traits::{ToPrimitive, Zero};
+
+use crate::bigops::{self, BigOp};
+use crate::convert::{longint, real, to_big, trunc, truthy};
+use crate::ctx::{Ctx, Host, log_error};
+use crate::error::{ErrorCode, RuntimeError};
+use crate::lstr::LStr;
+use crate::numfmt::{parse_int, parse_java_double};
+use crate::render::to_lstr;
+use crate::value::{Array, Instance, Map, Object, ObjectField, Set, Value, Visibility};
+
+/// Maximum native recursion depth of runtime helpers (structural equality, cloning, JSON…)
+/// before the fatal `STACKOVERFLOW`.
+// Spec §6.5.5 (Open): the depth is JVM-dependent; a fixed limit is chosen.
+pub const MAX_NATIVE_DEPTH: usize = 2000;
+
+fn stack_overflow() -> RuntimeError {
+    RuntimeError::new(ErrorCode::Stackoverflow)
+}
+
+fn is_big(v: &Value) -> bool {
+    matches!(v, Value::Big(_))
+}
+
+fn is_real(v: &Value) -> bool {
+    matches!(v, Value::Real(_))
+}
+
+/// Java `Math.pow` (special cases differ from C `pow`: a NaN exponent gives NaN, `±1 ** ±∞`
+/// gives NaN).
+pub fn java_pow(x: f64, y: f64) -> f64 {
+    if y == 0.0 {
+        return 1.0;
+    }
+    if y.is_nan() || x.is_nan() {
+        return f64::NAN;
+    }
+    if x.abs() == 1.0 && y.is_infinite() {
+        return f64::NAN;
+    }
+    libm::pow(x, y)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Arithmetic
+
+/// `x + y` (semantics §4.1).
+pub fn add(h: &mut dyn Host, x: &Value, y: &Value) -> Result<Value, RuntimeError> {
+    if matches!(x, Value::Str(_)) || matches!(y, Value::Str(_)) {
+        let a = to_lstr(h, x)?;
+        let b = to_lstr(h, y)?;
+        h.ctx().charge((a.len() + b.len()) as i64)?;
+        return Ok(Value::Str(a.concat(&b)));
+    }
+    let ram = h.ctx().ram.clone();
+    match (x, y) {
+        (Value::Array(a), Value::Array(b)) => {
+            let r = Array::new(&ram)?;
+            let av = a.to_vec();
+            let n1 = av.len() as i64;
+            r.extend(av)?;
+            h.ctx().charge(1 + n1)?;
+            let bv = b.to_vec();
+            let n2 = bv.len() as i64;
+            r.extend(bv)?;
+            h.ctx().charge(1 + n2)?;
+            Ok(Value::Array(r))
+        }
+        (Value::Array(a), _) => {
+            h.ctx().charge(2 * a.len() as i64)?;
+            let mut items = a.to_vec();
+            items.push(y.clone());
+            Ok(Value::Array(Array::from_vec(&ram, items)?))
+        }
+        (Value::Map(a), Value::Map(b)) => {
+            h.ctx().charge(3 * (a.len() + b.len()) as i64)?;
+            Ok(Value::Map(map_merge(&ram, a, b)?))
+        }
+        (Value::Set(a), Value::Set(b)) => {
+            h.ctx().charge(2 * (a.len() + b.len()) as i64)?;
+            let r = Set::from_values(&ram, a.values())?;
+            for v in b.values() {
+                r.insert(v)?;
+            }
+            Ok(Value::Set(r))
+        }
+        (Value::Set(a), _) => {
+            h.ctx().charge(2 * a.len() as i64)?;
+            let r = Set::from_values(&ram, a.values())?;
+            r.insert(y.clone())?;
+            Ok(Value::Set(r))
+        }
+        _ => arith(h.ctx(), ArithOp::Add, x, y),
+    }
+}
+
+/// In-place `x += y` (`add_eq`, semantics §4.16.1; charges operations §3.2): array += array
+/// appends all (`C(1 + n₂)`), array += v pushes (free), map += map inserts the absent keys
+/// (`C(1 + 3n₂)`), set += set adds all (`C(1 + n₂)`), set += v adds (free); the result is the
+/// same container. Any other left operand uses [`add`].
+///
+/// v4 uses it for non-captured locals only (other targets build a new container with `+`);
+/// v5 uses it for every target.
+pub fn add_assign(h: &mut dyn Host, x: &Value, y: &Value) -> Result<Value, RuntimeError> {
+    match (x, y) {
+        (Value::Array(a), Value::Array(b)) => {
+            let items = b.to_vec();
+            let n = items.len() as i64;
+            a.extend(items)?;
+            h.ctx().charge(1 + n)?;
+            Ok(x.clone())
+        }
+        // Spec §4.16.1: "array += v → push v" (also for a string v).
+        (Value::Array(a), _) => {
+            a.push(y.clone())?;
+            Ok(x.clone())
+        }
+        (Value::Map(a), Value::Map(b)) => {
+            let entries = b.entries();
+            h.ctx().charge(1 + 3 * entries.len() as i64)?;
+            for (k, v) in entries {
+                if !a.contains_key(&k) {
+                    a.insert(k, v)?;
+                }
+            }
+            Ok(x.clone())
+        }
+        (Value::Set(a), Value::Set(b)) => {
+            let items = b.values();
+            h.ctx().charge(1 + items.len() as i64)?;
+            for v in items {
+                a.insert(v)?;
+            }
+            Ok(x.clone())
+        }
+        (Value::Set(a), _) => {
+            a.insert(y.clone())?;
+            Ok(x.clone())
+        }
+        _ => add(h, x, y),
+    }
+}
+
+/// New map: entries of `a`, then those of `b` whose key is absent from `a`.
+pub fn map_merge(ram: &crate::budget::Ram, a: &Map, b: &Map) -> Result<Rc<Map>, RuntimeError> {
+    let r = Map::from_entries(ram, a.entries())?;
+    for (k, v) in b.entries() {
+        if !r.contains_key(&k) {
+            r.insert(k, v)?;
+        }
+    }
+    Ok(r)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArithOp {
+    Add,
+    Sub,
+    Mul,
+}
+
+fn arith(ctx: &mut Ctx, op: ArithOp, x: &Value, y: &Value) -> Result<Value, RuntimeError> {
+    if is_big(x) || is_big(y) {
+        let a = to_big(ctx, x)?;
+        let b = to_big(ctx, y)?;
+        let bop = match op {
+            ArithOp::Add => BigOp::Add,
+            ArithOp::Sub => BigOp::Sub,
+            ArithOp::Mul => BigOp::Mul,
+        };
+        return bigops::binop(ctx, bop, &a, &b);
+    }
+    if is_real(x) || is_real(y) {
+        let a = real(ctx, x)?;
+        let b = real(ctx, y)?;
+        return Ok(Value::Real(match op {
+            ArithOp::Add => a + b,
+            ArithOp::Sub => a - b,
+            ArithOp::Mul => a * b,
+        }));
+    }
+    let a = longint(ctx, x)?;
+    let b = longint(ctx, y)?;
+    Ok(Value::Int(match op {
+        ArithOp::Add => a.wrapping_add(b),
+        ArithOp::Sub => a.wrapping_sub(b),
+        ArithOp::Mul => a.wrapping_mul(b),
+    }))
+}
+
+/// `x - y` (semantics §4.2).
+pub fn sub(ctx: &mut Ctx, x: &Value, y: &Value) -> Result<Value, RuntimeError> {
+    arith(ctx, ArithOp::Sub, x, y)
+}
+
+/// `x * y` (semantics §4.2).
+pub fn mul(ctx: &mut Ctx, x: &Value, y: &Value) -> Result<Value, RuntimeError> {
+    arith(ctx, ArithOp::Mul, x, y)
+}
+
+/// `x / y` (semantics §4.3, v2+): always `real(x) / real(y)`.
+pub fn div(ctx: &mut Ctx, x: &Value, y: &Value) -> Result<Value, RuntimeError> {
+    let a = real(ctx, x)?;
+    let b = real(ctx, y)?;
+    Ok(Value::Real(a / b))
+}
+
+/// `x \ y` (semantics §4.4): truncating integer division; by zero is fatal.
+pub fn intdiv(ctx: &mut Ctx, x: &Value, y: &Value) -> Result<Value, RuntimeError> {
+    if is_big(x) || is_big(y) {
+        let a = to_big(ctx, x)?;
+        let b = to_big(ctx, y)?;
+        return bigops::binop(ctx, BigOp::Div, &a, &b);
+    }
+    let a = longint(ctx, x)?;
+    let b = longint(ctx, y)?;
+    if b == 0 {
+        return Err(RuntimeError::interrupted("/ by zero"));
+    }
+    Ok(Value::Int(a.wrapping_div(b)))
+}
+
+/// `x % y` (semantics §4.5).
+pub fn rem(ctx: &mut Ctx, x: &Value, y: &Value) -> Result<Value, RuntimeError> {
+    if is_big(x) || is_big(y) {
+        let a = to_big(ctx, x)?;
+        let b = to_big(ctx, y)?;
+        return bigops::binop(ctx, BigOp::Rem, &a, &b);
+    }
+    if is_real(x) || is_real(y) {
+        let a = real(ctx, x)?;
+        let b = real(ctx, y)?;
+        return Ok(Value::Real(a % b));
+    }
+    let a = longint(ctx, x)?;
+    let b = longint(ctx, y)?;
+    if b == 0 {
+        return Err(RuntimeError::interrupted("/ by zero"));
+    }
+    Ok(Value::Int(a.wrapping_rem(b)))
+}
+
+/// `x ** y` (semantics §4.6).
+pub fn pow(ctx: &mut Ctx, x: &Value, y: &Value) -> Result<Value, RuntimeError> {
+    if is_big(x) || is_big(y) {
+        let base = to_big(ctx, x)?;
+        let e = longint(ctx, y)?;
+        if e < 0 {
+            return bigops::make(ctx, BigInt::zero());
+        }
+        let e32 = e as i32;
+        if e32 < 0 {
+            return Err(RuntimeError::interrupted("Negative exponent"));
+        }
+        return bigops::pow(ctx, &base, e32 as u32);
+    }
+    if is_real(x) || is_real(y) {
+        let a = real(ctx, x)?;
+        let b = real(ctx, y)?;
+        return Ok(Value::Real(java_pow(a, b)));
+    }
+    let a = longint(ctx, x)?;
+    let b = longint(ctx, y)?;
+    Ok(Value::Int(trunc(java_pow(a as f64, b as f64))))
+}
+
+/// Unary `-x` (semantics §4.8).
+pub fn neg(ctx: &mut Ctx, x: &Value) -> Result<Value, RuntimeError> {
+    match x {
+        Value::Int(i) => Ok(Value::Int(i.wrapping_neg())),
+        Value::Real(r) => Ok(Value::Real(-r)),
+        Value::Big(b) => bigops::neg(ctx, &b.value),
+        other => Ok(Value::Int(longint(ctx, other)?.wrapping_neg())),
+    }
+}
+
+/// `!x`.
+pub fn not(x: &Value) -> Value {
+    Value::Bool(!truthy(x))
+}
+
+/// `~x` (semantics §4.8).
+pub fn bit_not(ctx: &mut Ctx, x: &Value) -> Result<Value, RuntimeError> {
+    match x {
+        Value::Big(b) => bigops::not(ctx, &b.value),
+        other => Ok(Value::Int(!longint(ctx, other)?)),
+    }
+}
+
+/// Bitwise and shift operators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BitOp {
+    /// `&`
+    And,
+    /// `|`
+    Or,
+    /// `^`
+    Xor,
+    /// `<<`
+    Shl,
+    /// `>>` (arithmetic)
+    Shr,
+    /// `>>>` (logical; `>>` on big integers)
+    UShr,
+}
+
+/// Bitwise operators and shifts (semantics §4.7).
+pub fn bit_op(ctx: &mut Ctx, op: BitOp, x: &Value, y: &Value) -> Result<Value, RuntimeError> {
+    if is_big(x) || is_big(y) {
+        let a = to_big(ctx, x)?;
+        return match op {
+            BitOp::And | BitOp::Or | BitOp::Xor => {
+                let b = to_big(ctx, y)?;
+                let bop = match op {
+                    BitOp::And => BigOp::And,
+                    BitOp::Or => BigOp::Or,
+                    _ => BigOp::Xor,
+                };
+                bigops::binop(ctx, bop, &a, &b)
+            }
+            BitOp::Shl | BitOp::Shr | BitOp::UShr => {
+                let n = match y {
+                    Value::Big(b) => crate::convert::big_to_i64_saturating(&b.value),
+                    other => longint(ctx, other)?,
+                };
+                // Spec §2.4.4: shift counts are clamped to the i32 range.
+                let n = n.clamp(i32::MIN as i64, i32::MAX as i64);
+                let n = if op == BitOp::Shl { n } else { -n };
+                bigops::shift_left(ctx, &a, n)
+            }
+        };
+    }
+    let a = longint(ctx, x)?;
+    let b = longint(ctx, y)?;
+    let s = (b & 63) as u32;
+    Ok(Value::Int(match op {
+        BitOp::And => a & b,
+        BitOp::Or => a | b,
+        BitOp::Xor => a ^ b,
+        BitOp::Shl => a.wrapping_shl(s),
+        BitOp::Shr => a.wrapping_shr(s),
+        BitOp::UShr => ((a as u64) >> s) as i64,
+    }))
+}
+
+/// `a ?? b` once both are known: `a` unless it is null.
+pub fn null_coalesce(a: Value, b: Value) -> Value {
+    if a.is_null() { b } else { a }
+}
+
+/// `a xor b` = `bool(a) != bool(b)`.
+pub fn xor(a: &Value, b: &Value) -> Value {
+    Value::Bool(truthy(a) != truthy(b))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ordering comparisons
+
+fn integer_like(v: &Value) -> Option<BigInt> {
+    match v {
+        Value::Int(i) => Some(BigInt::from(*i)),
+        Value::Big(b) => Some(b.value.clone()),
+        Value::Bool(b) => Some(BigInt::from(*b as i64)),
+        _ => None,
+    }
+}
+
+/// Numeric ordering used by `< <= > >=` (semantics §4.9); `None` when NaN is involved.
+pub fn compare(ctx: &mut Ctx, x: &Value, y: &Value) -> Result<Option<Ordering>, RuntimeError> {
+    if let (Value::Int(a), Value::Int(b)) = (x, y) {
+        return Ok(Some(a.cmp(b)));
+    }
+    if (is_big(x) || is_big(y))
+        && let (Some(a), Some(b)) = (integer_like(x), integer_like(y))
+    {
+        return Ok(Some(a.cmp(&b)));
+    }
+    let a = real(ctx, x)?;
+    let b = real(ctx, y)?;
+    Ok(a.partial_cmp(&b))
+}
+
+/// `x < y`.
+pub fn lt(ctx: &mut Ctx, x: &Value, y: &Value) -> Result<bool, RuntimeError> {
+    Ok(compare(ctx, x, y)? == Some(Ordering::Less))
+}
+
+/// `x <= y`.
+pub fn le(ctx: &mut Ctx, x: &Value, y: &Value) -> Result<bool, RuntimeError> {
+    Ok(matches!(
+        compare(ctx, x, y)?,
+        Some(Ordering::Less | Ordering::Equal)
+    ))
+}
+
+/// `x > y`.
+pub fn gt(ctx: &mut Ctx, x: &Value, y: &Value) -> Result<bool, RuntimeError> {
+    Ok(compare(ctx, x, y)? == Some(Ordering::Greater))
+}
+
+/// `x >= y`.
+pub fn ge(ctx: &mut Ctx, x: &Value, y: &Value) -> Result<bool, RuntimeError> {
+    Ok(matches!(
+        compare(ctx, x, y)?,
+        Some(Ordering::Greater | Ordering::Equal)
+    ))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Equality
+
+/// v4+ `==` / `===` (`equals_equals`, semantics §4.10): strict equality.
+pub fn strict_eq(ctx: &mut Ctx, x: &Value, y: &Value) -> Result<bool, RuntimeError> {
+    strict_eq_d(ctx, x, y, 0)
+}
+
+/// v4+ `!=` / `!==`.
+pub fn strict_ne(ctx: &mut Ctx, x: &Value, y: &Value) -> Result<bool, RuntimeError> {
+    Ok(!strict_eq(ctx, x, y)?)
+}
+
+/// The `==` operator for a version: strict in v4+ (v1–3 would use [`loose_eq`]).
+pub fn equals(ctx: &mut Ctx, x: &Value, y: &Value) -> Result<bool, RuntimeError> {
+    if ctx.v(4) {
+        strict_eq(ctx, x, y)
+    } else {
+        loose_eq(ctx, x, y)
+    }
+}
+
+fn strict_eq_d(ctx: &mut Ctx, x: &Value, y: &Value, d: usize) -> Result<bool, RuntimeError> {
+    if x.is_null() || y.is_null() {
+        return Ok(x.is_null() && y.is_null());
+    }
+    match (x, y) {
+        (Value::Int(a), Value::Int(b)) => Ok(a == b),
+        (Value::Str(a), Value::Str(b)) => Ok(a == b),
+        (Value::Bool(a), Value::Bool(b)) => Ok(a == b),
+        (Value::Real(a), Value::Real(b)) => Ok(a == b),
+        (Value::Object(_), Value::Object(_))
+        | (Value::Instance(_), _)
+        | (_, Value::Instance(_)) => Ok(x.same_ref(y)),
+        _ => {
+            if x.type_id() != y.type_id() {
+                return Ok(false);
+            }
+            loose_eq_d(ctx, x, y, d)
+        }
+    }
+}
+
+/// Loose equality `eq` (semantics §4.10): `switch`, element-wise container comparisons.
+pub fn loose_eq(ctx: &mut Ctx, x: &Value, y: &Value) -> Result<bool, RuntimeError> {
+    loose_eq_d(ctx, x, y, 0)
+}
+
+fn num_is_zero(v: &Value) -> bool {
+    match v {
+        Value::Int(i) => *i == 0,
+        Value::Real(r) => *r == 0.0,
+        Value::Big(b) => b.value.is_zero(),
+        _ => false,
+    }
+}
+
+fn num_as_f64(v: &Value) -> f64 {
+    match v {
+        Value::Int(i) => *i as f64,
+        Value::Real(r) => *r,
+        Value::Big(b) => crate::numfmt::bigint_to_f64(&b.value),
+        _ => 0.0,
+    }
+}
+
+fn num_eq_one(v: &Value) -> bool {
+    match v {
+        Value::Int(i) => *i == 1,
+        Value::Real(r) => *r == 1.0,
+        Value::Big(b) => b.value == BigInt::from(1),
+        _ => false,
+    }
+}
+
+/// `"false"`, `"0"`, `""` mean false; any other string means true.
+fn string_truth(s: &LStr) -> bool {
+    !(s.is_empty() || s.eq_str("0") || s.eq_str("false"))
+}
+
+/// Number (left) against a string (right), semantics §4.10 step 3.
+fn number_vs_string(
+    ctx: &mut Ctx,
+    x: &Value,
+    s: &LStr,
+    mirror: bool,
+) -> Result<bool, RuntimeError> {
+    if s.is_empty() || s.eq_str("false") || s.eq_str("0") {
+        return Ok(num_is_zero(x));
+    }
+    if s.eq_str("true") {
+        return Ok(!num_is_zero(x));
+    }
+    if s.eq_str("1") {
+        return Ok(num_eq_one(x));
+    }
+    ctx.charge(s.len() as i64)?;
+    if mirror || matches!(x, Value::Real(_)) {
+        return Ok(match parse_java_double(s.units()) {
+            Some(p) => num_as_f64(x) == p,
+            None => false,
+        });
+    }
+    Ok(match parse_int(s.units()) {
+        Some(p) => match x {
+            Value::Int(i) => *i == p as i64,
+            Value::Big(b) => b.value == BigInt::from(p),
+            _ => false,
+        },
+        None => false,
+    })
+}
+
+fn loose_eq_d(ctx: &mut Ctx, x: &Value, y: &Value, d: usize) -> Result<bool, RuntimeError> {
+    if d > MAX_NATIVE_DEPTH {
+        return Err(stack_overflow());
+    }
+    // 1.
+    if let (Value::Int(a), Value::Int(b)) = (x, y) {
+        return Ok(a == b);
+    }
+    if x.is_null() {
+        return Ok(y.is_null());
+    }
+    // 2.
+    if (is_big(x) && matches!(y, Value::Big(_) | Value::Int(_) | Value::Bool(_)))
+        || (is_big(y) && matches!(x, Value::Int(_) | Value::Bool(_)))
+    {
+        return Ok(integer_like(x) == integer_like(y));
+    }
+    match x {
+        // 3.
+        Value::Int(_) | Value::Real(_) | Value::Big(_) => match y {
+            Value::Int(_) | Value::Real(_) | Value::Big(_) => Ok(num_as_f64(x) == num_as_f64(y)),
+            Value::Bool(b) => Ok(if *b { !num_is_zero(x) } else { num_is_zero(x) }),
+            Value::Str(s) => number_vs_string(ctx, x, s, false),
+            Value::Null => Ok(false),
+            other => Ok(num_as_f64(x) == real(ctx, other)?),
+        },
+        // 4.
+        Value::Bool(a) => match y {
+            Value::Str(s) => Ok(*a == string_truth(s)),
+            Value::Int(_) | Value::Real(_) | Value::Big(_) => Ok(*a == !num_is_zero(y)),
+            Value::Function(_) => Ok(*a),
+            Value::Bool(b) => Ok(a == b),
+            _ => Ok(false),
+        },
+        // 5.
+        Value::Array(a) => match y {
+            Value::Array(b) => {
+                ctx.charge(1)?;
+                if a.len() != b.len() {
+                    return Ok(false);
+                }
+                let n = a.len();
+                if n > 0 {
+                    ctx.charge(n as i64)?;
+                }
+                for i in 0..n {
+                    let (ea, eb) = match (a.get(i), b.get(i)) {
+                        (Some(ea), Some(eb)) => (ea, eb),
+                        _ => return Ok(false),
+                    };
+                    if !loose_eq_d(ctx, &ea, &eb, d + 1)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        },
+        // 6.
+        Value::Map(a) => match y {
+            Value::Map(b) => {
+                ctx.charge(1)?;
+                if a.len() != b.len() {
+                    return Ok(false);
+                }
+                let n = a.len();
+                if n > 0 {
+                    ctx.charge(2 * n as i64)?;
+                }
+                for (k, va) in a.entries() {
+                    ctx.charge_unchecked(2);
+                    match b.get(&k) {
+                        Some(vb) if b.contains_key(&k) => {
+                            if !loose_eq_d(ctx, &va, &vb, d + 1)? {
+                                return Ok(false);
+                            }
+                        }
+                        _ => return Ok(false),
+                    }
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        },
+        // 7.
+        Value::Set(a) => match y {
+            Value::Set(b) => {
+                ctx.charge(1)?;
+                // Spec §3.2 (operations): "Container equality: set — C(1); then C(2n)" — the
+                // second charge is applied unconditionally, n being the left set's size.
+                ctx.charge(2 * a.len() as i64)?;
+                if a.len() != b.len() {
+                    return Ok(false);
+                }
+                Ok(a.values().iter().all(|v| b.contains(v)))
+            }
+            _ => Ok(false),
+        },
+        // 8.
+        Value::Function(f) => match y {
+            Value::Bool(b) => Ok(*b),
+            Value::Function(g) => Ok(f.same(g)),
+            _ => Ok(false),
+        },
+        // 9.
+        Value::Str(s) => match y {
+            Value::Str(t) => {
+                ctx.charge(s.len().min(t.len()) as i64)?;
+                Ok(s == t)
+            }
+            Value::Int(_) | Value::Real(_) | Value::Big(_) => number_vs_string(ctx, y, s, true),
+            Value::Bool(b) => Ok(string_truth(s) == *b),
+            _ => Ok(false),
+        },
+        // 10.
+        _ => Ok(x.native_eq(y)),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// in / instanceof
+
+/// `v in c` (semantics §4.12; operations §3.2 charges).
+pub fn contains(h: &mut dyn Host, v: &Value, c: &Value) -> Result<bool, RuntimeError> {
+    match c {
+        Value::Array(a) => {
+            let ctx = h.ctx();
+            ctx.charge_unchecked(1);
+            let items = a.to_vec();
+            for (i, e) in items.iter().enumerate() {
+                if strict_eq(ctx, v, e)? {
+                    ctx.charge(i as i64)?;
+                    return Ok(true);
+                }
+            }
+            ctx.charge(items.len() as i64)?;
+            Ok(false)
+        }
+        Value::Map(m) => Ok(m.contains_key(v)),
+        Value::Set(s) => Ok(s.contains(v)),
+        Value::Interval(iv) => {
+            h.ctx().charge(1)?;
+            interval_contains(h.ctx(), iv, v)
+        }
+        Value::Object(o) => {
+            h.ctx().charge(1)?;
+            Ok(match v {
+                Value::Str(name) => o
+                    .field(name)
+                    .is_some_and(|f| f.visibility == Visibility::Public),
+                _ => false,
+            })
+        }
+        Value::Instance(inst) => {
+            h.ctx().charge(1)?;
+            Ok(match v {
+                Value::Str(name) => {
+                    let name = name.to_string_lossy();
+                    inst.class
+                        .all_fields()
+                        .iter()
+                        .any(|f| *f.name == *name && f.visibility == Visibility::Public)
+                }
+                _ => false,
+            })
+        }
+        _ => {
+            h.ctx().charge(1)?;
+            log_error(
+                h,
+                ErrorCode::OperatorInOnInvalidContainer,
+                std::slice::from_ref(c),
+            )?;
+            Ok(false)
+        }
+    }
+}
+
+/// Interval membership: an integer is tested exactly on integer intervals, anything else
+/// through `real(v)`.
+pub fn interval_contains(
+    ctx: &mut Ctx,
+    iv: &crate::value::Interval,
+    v: &Value,
+) -> Result<bool, RuntimeError> {
+    match v {
+        Value::Int(i) if iv.is_int() => Ok(iv.contains_int(*i)),
+        other => {
+            let x = real(ctx, other)?;
+            Ok(iv.contains_real(x))
+        }
+    }
+}
+
+/// `v instanceof c` (semantics §4.13): `C(2)`; a non-class right side logs
+/// `INSTANCEOF_MUST_BE_CLASS`.
+pub fn instance_of(h: &mut dyn Host, v: &Value, c: &Value) -> Result<bool, RuntimeError> {
+    h.ctx().charge(2)?;
+    match c {
+        Value::Class(class) => {
+            let vc = h.ctx().classes.class_of(v);
+            Ok(vc.is_subclass_of(class))
+        }
+        _ => {
+            log_error(h, ErrorCode::InstanceofMustBeClass, &[])?;
+            Ok(false)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cloning
+
+/// `clone(v, depth)` (semantics §2.10.4; charges operations §3.3).
+pub fn clone_value(ctx: &mut Ctx, v: &Value, depth: i32) -> Result<Value, RuntimeError> {
+    clone_d(ctx, v, depth, 0)
+}
+
+fn clone_d(ctx: &mut Ctx, v: &Value, depth: i32, guard: usize) -> Result<Value, RuntimeError> {
+    if depth == 0 {
+        return Ok(v.clone());
+    }
+    if guard > MAX_NATIVE_DEPTH {
+        return Err(stack_overflow());
+    }
+    let next = depth.wrapping_sub(1);
+    let ram = ctx.ram.clone();
+    match v {
+        Value::Array(a) => {
+            let items = a.to_vec();
+            ctx.charge(1 + items.len() as i64)?;
+            let mut out = Vec::with_capacity(items.len());
+            for e in items {
+                out.push(clone_d(ctx, &e, next, guard + 1)?);
+            }
+            Ok(Value::Array(Array::from_vec(&ram, out)?))
+        }
+        Value::Map(m) => {
+            let entries = m.entries();
+            ctx.charge(1 + entries.len() as i64)?;
+            let r = Map::new(&ram)?;
+            for (k, val) in entries {
+                let c = clone_d(ctx, &val, next, guard + 1)?;
+                r.insert(k, c)?;
+            }
+            Ok(Value::Map(r))
+        }
+        Value::Set(s) => {
+            let items = s.values();
+            ctx.charge(1 + items.len() as i64)?;
+            let r = Set::new(&ram)?;
+            for e in items {
+                let c = clone_d(ctx, &e, next, guard + 1)?;
+                r.insert(c)?;
+            }
+            Ok(Value::Set(r))
+        }
+        Value::Object(o) => {
+            let fields = o.fields();
+            ctx.charge(1)?;
+            ctx.charge(fields.len() as i64)?;
+            let r = Object::new(&ram)?;
+            for (name, f) in fields {
+                ctx.charge(1)?;
+                let c = clone_d(ctx, &f.value, next, guard + 1)?;
+                r.set_field(
+                    name,
+                    ObjectField {
+                        value: c,
+                        visibility: f.visibility,
+                        is_final: f.is_final,
+                    },
+                )?;
+            }
+            Ok(Value::Object(r))
+        }
+        Value::Instance(inst) => {
+            let values = inst.values();
+            ctx.charge(1 + values.len() as i64)?;
+            let mut out = Vec::with_capacity(values.len());
+            for e in values {
+                out.push(clone_d(ctx, &e, next, guard + 1)?);
+            }
+            Ok(Value::Instance(Instance::new(
+                &ram,
+                inst.class.clone(),
+                out,
+            )?))
+        }
+        other => Ok(other.clone()),
+    }
+}
+
+/// Saturating conversion of a 64-bit value to `usize` index space (helper).
+pub fn to_index(i: i64) -> Option<usize> {
+    i.to_usize()
+}

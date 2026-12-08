@@ -1,0 +1,252 @@
+//! Per-AI runtime state ([`Ctx`]) and the interpreter interface ([`Host`]).
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use crate::budget::{Ops, Ram};
+use crate::error::{ErrorCode, Log, LogEntry, LogLevel, RuntimeError};
+use crate::random::JavaRandom;
+use crate::value::{BuiltinClass, ClassDef, Value};
+
+/// A LeekScript language version. This crate implements versions 4 and 5; the value is kept
+/// open so that v1–v3 behaviour can be added later where the runtime gates on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Version(pub u8);
+
+impl Version {
+    /// Version 4 (default public version).
+    pub const V4: Version = Version(4);
+    /// Version 5 (gated).
+    pub const V5: Version = Version(5);
+
+    /// Whether the version is at least `n`.
+    pub fn at_least(self, n: u8) -> bool {
+        self.0 >= n
+    }
+}
+
+/// The AI's clock (semantics §9.2): in a fight, the fight creation date. Injected by the host
+/// so the library stays deterministic and WASM-clean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Clock {
+    /// Unix time in milliseconds.
+    pub timestamp_ms: i64,
+    /// Offset of the host time zone from UTC, in seconds, at that instant.
+    pub utc_offset_seconds: i32,
+}
+
+/// The built-in class values, created once per AI.
+#[derive(Debug, Clone)]
+pub struct BuiltinClasses {
+    classes: HashMap<BuiltinClass, Rc<ClassDef>>,
+}
+
+impl Default for BuiltinClasses {
+    fn default() -> Self {
+        BuiltinClasses::new()
+    }
+}
+
+impl BuiltinClasses {
+    /// Builds the hierarchy of semantics §2.11.2.
+    pub fn new() -> Self {
+        let mut classes: HashMap<BuiltinClass, Rc<ClassDef>> = HashMap::new();
+        // Parents before children.
+        let order = [
+            BuiltinClass::Value,
+            BuiltinClass::Json,
+            BuiltinClass::System,
+            BuiltinClass::Math,
+            BuiltinClass::Null,
+            BuiltinClass::Boolean,
+            BuiltinClass::Number,
+            BuiltinClass::Real,
+            BuiltinClass::Integer,
+            BuiltinClass::BigInteger,
+            BuiltinClass::Array,
+            BuiltinClass::Map,
+            BuiltinClass::Interval,
+            BuiltinClass::Set,
+            BuiltinClass::String,
+            BuiltinClass::Object,
+            BuiltinClass::Function,
+            BuiltinClass::Class,
+        ];
+        for b in order {
+            let parent = b.parent().map(|p| classes[&p].clone());
+            let mut def = ClassDef::user(b.name(), parent, Vec::new());
+            def.builtin = Some(b);
+            classes.insert(b, Rc::new(def));
+        }
+        BuiltinClasses { classes }
+    }
+
+    /// The class value of a built-in class.
+    pub fn get(&self, b: BuiltinClass) -> Rc<ClassDef> {
+        self.classes[&b].clone()
+    }
+
+    /// `classOf(v)` / `v.class` (semantics §2.11.1).
+    pub fn class_of(&self, v: &Value) -> Rc<ClassDef> {
+        let b = match v {
+            Value::Null => BuiltinClass::Null,
+            Value::Bool(_) => BuiltinClass::Boolean,
+            Value::Int(_) => BuiltinClass::Integer,
+            Value::Real(_) => BuiltinClass::Real,
+            Value::Big(_) => BuiltinClass::BigInteger,
+            Value::Str(_) => BuiltinClass::String,
+            Value::Array(_) => BuiltinClass::Array,
+            Value::Map(_) => BuiltinClass::Map,
+            Value::Set(_) => BuiltinClass::Set,
+            Value::Interval(_) => BuiltinClass::Interval,
+            Value::Object(_) => BuiltinClass::Object,
+            Value::Function(_) => BuiltinClass::Function,
+            Value::Class(_) => BuiltinClass::Class,
+            Value::Instance(i) => return i.class.clone(),
+        };
+        self.get(b)
+    }
+}
+
+/// Per-AI runtime state shared by every helper: version, strictness, operation counter, RAM,
+/// random generator, log, clock and built-in classes.
+#[derive(Debug, Clone)]
+pub struct Ctx {
+    /// Language version of the running file.
+    pub version: Version,
+    /// Strict mode of the running file.
+    pub strict: bool,
+    /// Operation counter.
+    pub ops: Ops,
+    /// RAM accounting handle.
+    pub ram: Ram,
+    /// The AI's random generator (seeded by the host).
+    pub rng: JavaRandom,
+    /// The AI log.
+    pub log: Log,
+    /// The AI's clock.
+    pub clock: Clock,
+    /// Built-in class values.
+    pub classes: BuiltinClasses,
+}
+
+impl Ctx {
+    /// A context with default budgets (20 000 000 operations, 12 500 000 RAM units), a
+    /// generator seeded with 0 and the Unix epoch as clock.
+    pub fn new(version: Version) -> Self {
+        Ctx {
+            version,
+            strict: false,
+            ops: Ops::default(),
+            ram: Ram::default(),
+            rng: JavaRandom::new(0),
+            log: Log::default(),
+            clock: Clock::default(),
+            classes: BuiltinClasses::new(),
+        }
+    }
+
+    /// Checked charge `C(n)`.
+    pub fn charge(&mut self, n: i64) -> Result<(), RuntimeError> {
+        self.ops.charge(n)
+    }
+
+    /// Unchecked charge `U(n)`.
+    pub fn charge_unchecked(&mut self, n: i64) {
+        self.ops.charge_unchecked(n)
+    }
+
+    /// Whether the version is at least `n`.
+    pub fn v(&self, n: u8) -> bool {
+        self.version.at_least(n)
+    }
+}
+
+/// The interface the interpreter implements so that library code can call back into
+/// LeekScript code. [`Ctx`] itself implements it for contexts without user code (system
+/// function values are still callable).
+pub trait Host {
+    /// The per-AI state.
+    fn ctx(&mut self) -> &mut Ctx;
+
+    /// Calls a function value (user function, lambda, bound method, system function, class
+    /// value) with positional arguments, paying its entry charges (operations §3.13).
+    /// Missing parameters get their defaults; extra arguments are ignored (stdlib §1.7).
+    fn call(&mut self, f: &Value, args: &[Value]) -> Result<Value, RuntimeError>;
+
+    /// Calls the 0-argument `string()` method of a class instance if its class (or an
+    /// ancestor) declares one; `Ok(None)` otherwise (semantics §5.4).
+    fn call_string_method(&mut self, _instance: &Value) -> Result<Option<Value>, RuntimeError> {
+        Ok(None)
+    }
+
+    /// The current LeekScript stack trace for logged errors (`\t▶ AI <file>, line <n>\n` per
+    /// frame, innermost first).
+    fn trace(&mut self) -> String {
+        String::new()
+    }
+
+    /// The calling LeekScript position `(line, file)`, for `getSourceLine` / `getSourceFile`
+    /// called through a function value.
+    fn source_position(&mut self) -> Option<(i64, String)> {
+        None
+    }
+}
+
+impl Host for Ctx {
+    fn ctx(&mut self) -> &mut Ctx {
+        self
+    }
+
+    fn call(&mut self, f: &Value, args: &[Value]) -> Result<Value, RuntimeError> {
+        if let Value::Function(func) = f
+            && let crate::value::FunctionName::System(name) = func.name
+        {
+            return crate::stdlib::call_value(self, name, args);
+        }
+        log_error(self, ErrorCode::CanNotExecuteValue, std::slice::from_ref(f))?;
+        Ok(Value::Null)
+    }
+}
+
+/// Logs a system error (semantics §8.1): charges `C(10 000)` first (an overflow there prevents
+/// the log), then renders the parameters with the internal `string` conversion (which may run
+/// user code and costs operations) and appends the entry.
+pub fn log_error(h: &mut dyn Host, code: ErrorCode, params: &[Value]) -> Result<(), RuntimeError> {
+    log_system(h, true, code, params)
+}
+
+/// Logs a system warning (same costs as [`log_error`]).
+pub fn log_warning(
+    h: &mut dyn Host,
+    code: ErrorCode,
+    params: &[Value],
+) -> Result<(), RuntimeError> {
+    log_system(h, false, code, params)
+}
+
+fn log_system(
+    h: &mut dyn Host,
+    error: bool,
+    code: ErrorCode,
+    params: &[Value],
+) -> Result<(), RuntimeError> {
+    h.ctx().charge(10_000)?;
+    let mut rendered = Vec::with_capacity(params.len());
+    for p in params {
+        rendered.push(crate::render::to_lstr(h, p)?.to_string_lossy());
+    }
+    let trace = h.trace();
+    h.ctx().log.push(LogEntry::System {
+        error,
+        code,
+        params: rendered,
+        trace,
+    });
+    Ok(())
+}
+
+/// Appends a console line (no charge; callers charge per their own rules).
+pub fn log_console(ctx: &mut Ctx, level: LogLevel, text: String, color: Option<i32>) {
+    ctx.log.push(LogEntry::Console { level, text, color });
+}

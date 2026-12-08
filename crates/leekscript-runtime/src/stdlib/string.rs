@@ -1,0 +1,315 @@
+//! String functions (stdlib §4; charges operations §3.9). Indices and lengths are UTF-16
+//! code units; non-string string arguments are converted with *to-string*.
+
+use crate::ctx::Host;
+use crate::error::RuntimeError;
+use crate::lstr::LStr;
+use crate::value::{Array, Value};
+
+use super::{int_param, str_param};
+
+/// `search(L, m)` charge helper: 1 if `m = 0` or `m > L`, else `1 + ⌊(L − m + 1)·m / 10⌋`.
+pub fn search_cost(l: usize, m: usize) -> i64 {
+    if m == 0 || m > l {
+        1
+    } else {
+        1 + ((l - m + 1) as i64 * m as i64) / 10
+    }
+}
+
+fn find(hay: &[u16], needle: &[u16], from: usize) -> Option<usize> {
+    if needle.is_empty() {
+        return if from <= hay.len() { Some(from) } else { None };
+    }
+    if needle.len() > hay.len() {
+        return None;
+    }
+    (from..=hay.len() - needle.len()).find(|&i| &hay[i..i + needle.len()] == needle)
+}
+
+/// `length(s)`: `C(1)` dynamic.
+pub fn length(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
+    let s = str_param(h, args, 0)?;
+    h.ctx().charge(1)?;
+    Ok(Value::Int(s.len() as i64))
+}
+
+/// `charAt(s, i)`: one code unit, null out of range.
+pub fn char_at(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
+    let s = str_param(h, args, 0)?;
+    let Some(i) = int_param(h, args, 1)? else {
+        return Ok(Value::Null);
+    };
+    if i < 0 || i as u64 >= s.len() as u64 {
+        return Ok(Value::Null);
+    }
+    Ok(Value::Str(LStr::from_slice(
+        &s.units()[i as usize..i as usize + 1],
+    )))
+}
+
+/// `substring(s, start[, length])` — the third argument is a length.
+pub fn substring(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
+    let s = str_param(h, args, 0)?;
+    let Some(start) = int_param(h, args, 1)? else {
+        return Ok(Value::Null);
+    };
+    let l = s.len() as i64;
+    if args.len() < 3 {
+        h.ctx().charge(1 + l.wrapping_sub(start).max(0) / 10)?;
+        if start < 0 || start >= l {
+            return Ok(Value::Null);
+        }
+        return Ok(Value::Str(LStr::from_slice(&s.units()[start as usize..])));
+    }
+    let Some(len) = int_param(h, args, 2)? else {
+        return Ok(Value::Null);
+    };
+    h.ctx().charge(1 + len.max(0) / 10)?;
+    if start < 0 || start >= l || len < 0 || start as i128 + len as i128 > l as i128 {
+        return Ok(Value::Null);
+    }
+    Ok(Value::Str(LStr::from_slice(
+        &s.units()[start as usize..(start + len) as usize],
+    )))
+}
+
+/// `replace(s, search, replacement)`: literal, all occurrences.
+pub fn replace(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
+    let s = str_param(h, args, 0)?;
+    let a = str_param(h, args, 1)?;
+    let b = str_param(h, args, 2)?;
+    let l = s.len();
+    h.ctx()
+        .charge((l as i64 * b.len().max(1) as i64).max(1) + search_cost(l, a.len()))?;
+    let (s, a, b) = (s.units(), a.units(), b.units());
+    let mut out = Vec::with_capacity(s.len());
+    if a.is_empty() {
+        for &u in s {
+            out.extend_from_slice(b);
+            out.push(u);
+        }
+        out.extend_from_slice(b);
+    } else {
+        let mut i = 0;
+        while i < s.len() {
+            if s[i..].starts_with(a) {
+                out.extend_from_slice(b);
+                i += a.len();
+            } else {
+                out.push(s[i]);
+                i += 1;
+            }
+        }
+    }
+    Ok(Value::Str(LStr::from_units(out)))
+}
+
+/// `indexOf(s, needle[, from])`: `from` clamped to `[0, length]`.
+pub fn index_of(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
+    let s = str_param(h, args, 0)?;
+    let n = str_param(h, args, 1)?;
+    let from = if args.len() > 2 {
+        match int_param(h, args, 2)? {
+            Some(f) => f.clamp(0, s.len() as i64) as usize,
+            None => return Ok(Value::Int(0)),
+        }
+    } else {
+        0
+    };
+    h.ctx().charge(search_cost(s.len() - from, n.len()))?;
+    Ok(Value::Int(
+        find(s.units(), n.units(), from).map_or(-1, |i| i as i64),
+    ))
+}
+
+/// `contains(s, needle)`.
+pub fn contains(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
+    let s = str_param(h, args, 0)?;
+    let n = str_param(h, args, 1)?;
+    h.ctx().charge(search_cost(s.len(), n.len()))?;
+    Ok(Value::Bool(find(s.units(), n.units(), 0).is_some()))
+}
+
+/// `startsWith(s, prefix)`: `C(1 + L)`.
+pub fn starts_with(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
+    let s = str_param(h, args, 0)?;
+    let p = str_param(h, args, 1)?;
+    h.ctx().charge(1 + s.len() as i64)?;
+    Ok(Value::Bool(s.units().starts_with(p.units())))
+}
+
+/// `endsWith(s, suffix)`: `C(1 + L)`.
+pub fn ends_with(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
+    let s = str_param(h, args, 0)?;
+    let p = str_param(h, args, 1)?;
+    h.ctx().charge(1 + s.len() as i64)?;
+    Ok(Value::Bool(s.units().ends_with(p.units())))
+}
+
+/// Java `String.split` with a literal delimiter and a limit.
+pub fn java_split(s: &[u16], d: &[u16], limit: i32) -> Vec<Vec<u16>> {
+    let mut list: Vec<Vec<u16>> = Vec::new();
+    let mut index = 0usize;
+    let limited = limit > 0;
+    // Match positions (start, end), non-overlapping, left to right.
+    let mut matches = Vec::new();
+    if d.is_empty() {
+        for p in 0..=s.len() {
+            matches.push((p, p));
+        }
+    } else {
+        let mut i = 0;
+        while let Some(p) = find(s, d, i) {
+            matches.push((p, p + d.len()));
+            i = p + d.len();
+        }
+    }
+    for (start, end) in matches {
+        if !limited || (list.len() as i64) < limit as i64 - 1 {
+            if index == 0 && start == 0 && start == end {
+                continue;
+            }
+            list.push(s[index..start].to_vec());
+            index = end;
+        } else if list.len() as i64 == limit as i64 - 1 {
+            list.push(s[index..].to_vec());
+            index = end;
+        }
+    }
+    if index == 0 {
+        return vec![s.to_vec()];
+    }
+    if !limited || (list.len() as i64) < limit as i64 {
+        list.push(s[index.min(s.len())..].to_vec());
+    }
+    if limit == 0 {
+        while list.last().is_some_and(Vec::is_empty) {
+            list.pop();
+        }
+    }
+    list
+}
+
+/// `split(s, delimiter[, limit])`: default limit 0 in v4, −1 in v5.
+pub fn split(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
+    let s = str_param(h, args, 0)?;
+    let d = str_param(h, args, 1)?;
+    let limit = if args.len() > 2 {
+        match int_param(h, args, 2)? {
+            Some(l) => l as i32,
+            None => return super::empty_array(h),
+        }
+    } else if h.ctx().v(5) {
+        -1
+    } else {
+        0
+    };
+    let l = s.len();
+    h.ctx()
+        .charge((1 + l as i64).max(search_cost(l, d.len())))?;
+    let parts = java_split(s.units(), d.units(), limit);
+    let items: Vec<Value> = parts
+        .into_iter()
+        .map(|p| Value::Str(LStr::from_units(p)))
+        .collect();
+    let ram = h.ctx().ram.clone();
+    Ok(Value::Array(Array::from_vec(&ram, items)?))
+}
+
+fn map_case(units: &[u16], upper: bool) -> Vec<u16> {
+    let mut out = Vec::with_capacity(units.len());
+    let mut run = String::new();
+    let flush = |run: &mut String, out: &mut Vec<u16>| {
+        if !run.is_empty() {
+            let m = if upper {
+                run.to_uppercase()
+            } else {
+                run.to_lowercase()
+            };
+            out.extend(m.encode_utf16());
+            run.clear();
+        }
+    };
+    for r in char::decode_utf16(units.iter().copied()) {
+        match r {
+            Ok(c) => run.push(c),
+            Err(e) => {
+                flush(&mut run, &mut out);
+                out.push(e.unpaired_surrogate());
+            }
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
+/// `toLower(s)` (full Unicode root-locale mapping): `C(1 + L)`.
+pub fn to_lower(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
+    let s = str_param(h, args, 0)?;
+    h.ctx().charge(1 + s.len() as i64)?;
+    Ok(Value::Str(LStr::from_units(map_case(s.units(), false))))
+}
+
+/// `toUpper(s)`: `C(1 + L)`.
+pub fn to_upper(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
+    let s = str_param(h, args, 0)?;
+    h.ctx().charge(1 + s.len() as i64)?;
+    Ok(Value::Str(LStr::from_units(map_case(s.units(), true))))
+}
+
+/// `trim(s)`: removes leading/trailing code units ≤ U+0020.
+pub fn trim(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
+    let s = str_param(h, args, 0)?;
+    let u = s.units();
+    let mut a = 0;
+    let mut b = u.len();
+    while a < b && u[a] <= 0x20 {
+        a += 1;
+    }
+    while b > a && u[b - 1] <= 0x20 {
+        b -= 1;
+    }
+    Ok(Value::Str(LStr::from_slice(&u[a..b])))
+}
+
+fn code_point_at(u: &[u16], i: usize) -> i64 {
+    let hi = u[i];
+    if (0xD800..0xDC00).contains(&hi)
+        && let Some(&lo) = u.get(i + 1)
+        && (0xDC00..0xE000).contains(&lo)
+    {
+        return 0x10000 + (((hi as i64) - 0xD800) << 10) + ((lo as i64) - 0xDC00);
+    }
+    hi as i64
+}
+
+/// `codePointAt(s[, i])`: 0 out of range or for an empty string.
+pub fn code_point_at_fn(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
+    let s = str_param(h, args, 0)?;
+    let i = if args.len() > 1 {
+        match int_param(h, args, 1)? {
+            Some(i) => i,
+            None => return Ok(Value::Int(0)),
+        }
+    } else {
+        0
+    };
+    if i < 0 || i as u64 >= s.len() as u64 {
+        return Ok(Value::Int(0));
+    }
+    Ok(Value::Int(code_point_at(s.units(), i as usize)))
+}
+
+/// `fromCodePoint(c)`: null for negatives, > 0x10FFFF or surrogates.
+pub fn from_code_point(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
+    let Some(c) = int_param(h, args, 0)? else {
+        return Ok(Value::Null);
+    };
+    if !(0..=0x10FFFF).contains(&c) || (0xD800..=0xDFFF).contains(&c) {
+        return Ok(Value::Null);
+    }
+    let ch = char::from_u32(c as u32).unwrap_or('\0');
+    let mut buf = [0u16; 2];
+    Ok(Value::Str(LStr::from_slice(ch.encode_utf16(&mut buf))))
+}

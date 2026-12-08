@@ -1,0 +1,167 @@
+//! Big-integer arithmetic with the size cap and the operation charges of operations §3.11.
+//!
+// Spec §3.11 lists the big-integer charges tersely. Interpretation used here:
+// * every big result is a *creation*: `C(4 + ⌊bits/1000⌋)` (bits of the result);
+// * add/sub: `C(1 + ⌊bits/1000⌋)` for each operand (two charges);
+// * mul/div/mod: `C(mulCost(bitsA, bitsB))`, mulCost(a, b) = 1 + max(1, a/64)·max(1, b/64)/8;
+// * pow: trivial cases `C(1 + ⌊bits/1000⌋)`, otherwise `C(mulCost(r/2, r/2))`, r = exp × bits;
+// * and/or/xor/not: `C(⌊b/k⌋ + ⌊b/1000⌋)` per operand with k = 128 / 512 / 256 / 256;
+// * shifts: `C(1 + ⌊bits/1000⌋)`, or `C(shift/2000 + ⌊bits/1000⌋)` for shifts ≥ 4000.
+
+use num_bigint::BigInt;
+use num_integer::Integer;
+use num_traits::{One, Signed, Zero};
+
+use crate::ctx::Ctx;
+use crate::error::RuntimeError;
+use crate::render::java_bit_length;
+use crate::value::Value;
+
+/// Maximum size of a big integer, in bits.
+pub const MAX_BIG_BITS: u64 = 1 << 20;
+
+fn bits(b: &BigInt) -> i64 {
+    java_bit_length(b) as i64
+}
+
+fn too_big() -> RuntimeError {
+    RuntimeError::out_of_memory(Some("BigInteger too large".into()))
+}
+
+/// Creates a big-integer value: size check (`OUT_OF_MEMORY` over 2^20 bits), creation charge
+/// `C(4 + ⌊bits/1000⌋)`, RAM `⌊bits/64⌋`.
+pub fn make(ctx: &mut Ctx, v: BigInt) -> Result<Value, RuntimeError> {
+    let b = java_bit_length(&v);
+    if b > MAX_BIG_BITS {
+        return Err(too_big());
+    }
+    ctx.charge(4 + b as i64 / 1000)?;
+    Value::big(&ctx.ram, v)
+}
+
+fn mul_cost(a: i64, b: i64) -> i64 {
+    1 + (a / 64).max(1) * (b / 64).max(1) / 8
+}
+
+/// Binary big-integer operators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BigOp {
+    /// `+`
+    Add,
+    /// `-`
+    Sub,
+    /// `*`
+    Mul,
+    /// `\` (truncating division)
+    Div,
+    /// `%` (remainder, sign of the dividend)
+    Rem,
+    /// `&`
+    And,
+    /// `|`
+    Or,
+    /// `^`
+    Xor,
+}
+
+/// Applies a binary big-integer operator (division by zero is the fatal `AI_INTERRUPTED`
+/// `BigInteger divide by zero`).
+pub fn binop(ctx: &mut Ctx, op: BigOp, a: &BigInt, b: &BigInt) -> Result<Value, RuntimeError> {
+    let (ba, bb) = (bits(a), bits(b));
+    let r = match op {
+        BigOp::Add | BigOp::Sub => {
+            ctx.charge(1 + ba / 1000)?;
+            ctx.charge(1 + bb / 1000)?;
+            if op == BigOp::Add { a + b } else { a - b }
+        }
+        BigOp::Mul => {
+            if (ba + bb) as u64 > MAX_BIG_BITS {
+                return Err(too_big());
+            }
+            ctx.charge(mul_cost(ba, bb))?;
+            a * b
+        }
+        BigOp::Div | BigOp::Rem => {
+            ctx.charge(mul_cost(ba, bb))?;
+            if b.is_zero() {
+                return Err(RuntimeError::interrupted("BigInteger divide by zero"));
+            }
+            if op == BigOp::Div { a / b } else { a % b }
+        }
+        BigOp::And | BigOp::Or | BigOp::Xor => {
+            let k = match op {
+                BigOp::And => 128,
+                BigOp::Or => 512,
+                _ => 256,
+            };
+            ctx.charge(ba / k + ba / 1000)?;
+            ctx.charge(bb / k + bb / 1000)?;
+            match op {
+                BigOp::And => a & b,
+                BigOp::Or => a | b,
+                _ => a ^ b,
+            }
+        }
+    };
+    make(ctx, r)
+}
+
+/// Exact power with a non-negative 32-bit exponent; refuses results predicted over 2^20 bits.
+pub fn pow(ctx: &mut Ctx, base: &BigInt, exp: u32) -> Result<Value, RuntimeError> {
+    let b = bits(base);
+    if exp == 0 || b <= 1 {
+        ctx.charge(1 + b / 1000)?;
+        return make(ctx, num_traits::pow::Pow::pow(base, exp));
+    }
+    let r = exp as i64 * b;
+    if r as u64 > MAX_BIG_BITS {
+        return Err(too_big());
+    }
+    ctx.charge(mul_cost(r / 2, r / 2))?;
+    make(ctx, num_traits::pow::Pow::pow(base, exp))
+}
+
+/// Shift left by `count` (negative = right shift), count already clamped to i32.
+pub fn shift_left(ctx: &mut Ctx, a: &BigInt, count: i64) -> Result<Value, RuntimeError> {
+    let b = bits(a);
+    if count > 0 && (b + count) as u64 > MAX_BIG_BITS {
+        return Err(too_big());
+    }
+    let mag = count.unsigned_abs() as i64;
+    if mag >= 4000 {
+        ctx.charge(mag / 2000 + b / 1000)?;
+    } else {
+        ctx.charge(1 + b / 1000)?;
+    }
+    let r = if count >= 0 {
+        a << (count as usize)
+    } else {
+        floor_shr(a, mag as u64)
+    };
+    make(ctx, r)
+}
+
+/// Arithmetic shift right (floor division by a power of two, Java semantics).
+pub fn floor_shr(a: &BigInt, n: u64) -> BigInt {
+    if n == 0 {
+        return a.clone();
+    }
+    if a.is_negative() {
+        let d = BigInt::one() << (n as usize);
+        a.div_floor(&d)
+    } else {
+        a >> (n as usize)
+    }
+}
+
+/// Bitwise not (`-a - 1`).
+pub fn not(ctx: &mut Ctx, a: &BigInt) -> Result<Value, RuntimeError> {
+    let b = bits(a);
+    ctx.charge(b / 256 + b / 1000)?;
+    make(ctx, -a - 1)
+}
+
+/// Negation.
+pub fn neg(ctx: &mut Ctx, a: &BigInt) -> Result<Value, RuntimeError> {
+    make(ctx, -a)
+}

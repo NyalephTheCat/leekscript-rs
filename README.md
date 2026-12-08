@@ -8,8 +8,9 @@ is a parameter). Part of the project described in
 
 | Crate | Status |
 |---|---|
-| `leekscript-syntax` | lexer, parser, syntax tree, parse diagnostics (in progress) |
-| analysis, runtime, interpreter, stdlib, Cranelift, LSP, formatter | planned |
+| `leekscript-syntax` | lexer, parser, typed syntax tree with spans, parse diagnostics — every in-scope conformance case passes |
+| `leekscript-runtime` | values, operators, printing (Java `Double.toString`-exact), containers, Java-exact TimSort and `java.util.Random`, operation and RAM accounting hooks, the whole non-fight standard library |
+| analysis, interpreter, Cranelift, LSP, formatter | next |
 
 ## Specification and conformance
 
