@@ -200,6 +200,15 @@ pub(crate) struct Vm<'p, 'h> {
 /// Conversion site of `as` ([`Vm::convert_at`]).
 const CAST_SITE: i64 = -1;
 
+/// A conversion refused by the reference's own checks (v5 null to a number, typed contents):
+/// a LeekScript error.
+fn leek_cast(from: &Value, to: &str) -> RuntimeError {
+    RuntimeError::with_params(
+        ErrorCode::ImpossibleCast,
+        vec![from.type_name(), to.to_string()],
+    )
+}
+
 /// A failed typed conversion: a Java `ClassCastException` in the reference.
 fn fatal_cast(from: &Value, to: &str) -> RuntimeError {
     RuntimeError::host(
@@ -418,14 +427,14 @@ impl<'p, 'h> Vm<'p, 'h> {
             Conv::Int(nullable) => match v {
                 Value::Int(_) => v,
                 Value::Null if *nullable => v,
-                Value::Null if v5 => return Err(fatal_cast(&v, "integer")),
+                Value::Null if v5 => return Err(leek_cast(&v, "integer")),
                 Value::Real(r) => Value::Int(convert::trunc(r)),
                 other => Value::Int(longint(&mut self.s.ctx, &other)?),
             },
             Conv::Real(nullable) => match v {
                 Value::Real(_) => v,
                 Value::Null if *nullable => v,
-                Value::Null if v5 => return Err(fatal_cast(&v, "real")),
+                Value::Null if v5 => return Err(leek_cast(&v, "real")),
                 Value::Int(i) => Value::Real(i as f64),
                 other => Value::Real(real(&mut self.s.ctx, &other)?),
             },
@@ -502,6 +511,22 @@ impl<'p, 'h> Vm<'p, 'h> {
         })
     }
 
+    /// [`Expr::Unbox`]: Java's `((Number) r).longValue()` / `.doubleValue()` /
+    /// `((Boolean) r).booleanValue()` on the result of a call through a function value.
+    #[cold]
+    #[inline(never)]
+    fn unbox(&mut self, v: Value, conv: &Conv) -> R<Value> {
+        Ok(match (conv, &v) {
+            (Conv::Bool(_), Value::Bool(_)) => v,
+            (Conv::Bool(_), _) => return Err(fatal_cast(&v, "boolean")),
+            (Conv::Int(_), Value::Int(_)) | (Conv::Real(_), Value::Real(_)) => v,
+            (Conv::Int(_), Value::Real(r)) => Value::Int(convert::trunc(*r)),
+            (Conv::Real(_), Value::Int(i)) => Value::Real(*i as f64),
+            (Conv::Int(_) | Conv::Real(_), Value::Big(_)) => self.convert(v, conv)?,
+            _ => return Err(fatal_cast(&v, "java.lang.Number")),
+        })
+    }
+
     /// A value that is not of the container type `conv` reaching a container conversion: the
     /// failure is logged first — `IMPOSSIBLE_CAST_VALUES(value, type, target)` for `as`,
     /// `WRONG_ARGUMENT_TYPE(site, value, type, target)` elsewhere — then the fatal
@@ -547,7 +572,7 @@ impl<'p, 'h> Vm<'p, 'h> {
             && !conv_nullable(conv)
             && let Some(name) = conv_name(conv, &self.prog.classes)
         {
-            return Err(fatal_cast(&v, &name));
+            return Err(leek_cast(&v, &name));
         }
         self.convert(v, conv)
     }
@@ -628,7 +653,7 @@ impl<'p, 'h> Vm<'p, 'h> {
             Ok(())
         } else {
             let name = conv_name(conv, &self.prog.classes).unwrap_or_default();
-            Err(fatal_cast(x, &name))
+            Err(leek_cast(x, &name))
         }
     }
 
@@ -2077,6 +2102,10 @@ impl<'p, 'h> Vm<'p, 'h> {
             Expr::Cast(x, conv) => {
                 let v = self.eval(x, f)?;
                 self.convert(v, conv)
+            }
+            Expr::Unbox(x, conv) => {
+                let v = self.eval(x, f)?;
+                self.unbox(v, conv)
             }
             Expr::As(x, conv) => {
                 let v = self.eval(x, f)?;

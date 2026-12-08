@@ -505,6 +505,10 @@ pub enum Expr {
     CheckElem(Box<Expr>, Conv),
     /// `x!`.
     NonNull(Box<Expr>, Conv),
+    /// The result of calling a value statically typed as a function returning `integer`,
+    /// `real` or `boolean` (`Conv::Int/Real/Bool`): unboxed as the reference's generated Java
+    /// does (`((Number) r).longValue()`…), failing on another kind (semantics §6.5.3).
+    Unbox(Box<Expr>, Conv),
     /// `x == null` shortcut: constant false without evaluating `x`.
     IsNullFalse,
     /// String concatenation of a v5 template.

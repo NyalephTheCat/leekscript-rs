@@ -2429,9 +2429,22 @@ impl<'a> Lowerer<'a> {
                 tc + ic + ac,
             );
         }
+        let ret = match self.an.type_of(callee) {
+            Type::Function(ft) => match ft.ret {
+                Type::Int => Some(Conv::Int(false)),
+                Type::Real => Some(Conv::Real(false)),
+                Type::Bool => Some(Conv::Bool(false)),
+                _ => None,
+            },
+            _ => None,
+        };
         let (c, cc) = self.expr(callee);
         let (xs, ac) = self.value_args(args);
-        (Expr::Call(Callee::Value(Box::new(c)), xs), cc + ac)
+        let call = Expr::Call(Callee::Value(Box::new(c)), xs);
+        match ret {
+            Some(conv) => (Expr::Unbox(Box::new(call), conv), cc + ac),
+            None => (call, cc + ac),
+        }
     }
 }
 

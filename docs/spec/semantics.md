@@ -686,6 +686,14 @@ rendering and **never shrinks**:
      `test:TestFunction.java:465`); **Open:** the exact cast rules for typed lambda parameters
      (e.g. an integer passed to a `real` parameter) were not traced;
    * anything else → log CAN_NOT_EXECUTE_VALUE(value), null.
+
+   When the called value is statically typed as a function returning `integer`, `real` or
+   `boolean` (`Function<integer => integer> f`; not a nullable return), the result is unboxed as
+   Java does: `integer`/`real` take any number (a real is truncated for `integer`, an integer
+   widened for `real`, a big integer converted) and anything else — null included — is the fatal
+   IMPOSSIBLE_CAST(type, `java.lang.Number`); `boolean` requires a boolean, else
+   IMPOSSIBLE_CAST(type, `boolean`) (`test:TestFunction.java:465`: a `void` function passed for a
+   `Function<integer => integer>` fails when called, in every version).
 4. `o["m"](args)` on an object/instance looks up a method by name and argument count, falling back
    to a field holding a function (`LeekValueManager.java:178-213`).
 5. **Recursion** is native Java recursion. Exhausting the JVM thread stack raises
