@@ -1,4 +1,4 @@
-# leekscript
+# leekscript-rs
 
 An **unofficial** Rust toolchain for LeekScript, the language of [Leek Wars](https://leekwars.com):
 parser, analyzer, reference interpreter with exact operation counting, Cranelift compilation,

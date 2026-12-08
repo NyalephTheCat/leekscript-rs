@@ -1,9 +1,9 @@
 [book]
-title = "leekscript"
+title = "leekscript-rs"
 authors = ["NyalephTheCat"]
 language = "en"
 src = "docs"
 
 [output.html]
-git-repository-url = "https://github.com/NyalephTheCat/leekscript"
-edit-url-template = "https://github.com/NyalephTheCat/leekscript/edit/main/{path}"
+git-repository-url = "https://github.com/NyalephTheCat/leekscript-rs"
+edit-url-template = "https://github.com/NyalephTheCat/leekscript-rs/edit/main/{path}"
