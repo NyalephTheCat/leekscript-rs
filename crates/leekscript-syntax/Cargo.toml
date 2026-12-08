@@ -1,0 +1,20 @@
+[package]
+name = "leekscript-syntax"
+description = "LeekScript lexer, parser and syntax tree (v4 and v5), with the official parse diagnostics (unofficial)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["leekscript", "leekwars", "parser"]
+categories = ["parser-implementations"]
+
+[dependencies]
+
+[dev-dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

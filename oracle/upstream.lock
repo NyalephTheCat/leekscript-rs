@@ -1,0 +1,4 @@
+# Upstream LeekScript the oracle is built from (fetched at build time, never committed).
+# `cargo xtask oracle build --pin` rewrites `commit` to the commit it built.
+url = https://github.com/leek-wars/leekscript
+commit = 14f4d107cd8151167208009cff33d06723e154e1

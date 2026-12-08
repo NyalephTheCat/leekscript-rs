@@ -1,0 +1,6 @@
+# Runtime dependencies of upstream `src/main` (mirrors the `dependencies` block of its build.gradle:
+# jackson-bom 3.0.3). Downloaded from Maven Central into oracle/build/lib and checked by SHA-256.
+# group:artifact:version sha256
+tools.jackson.core:jackson-core:3.0.3 4149bb2b3bbffb5339089174e26f454081e6a01a104d24b22f78a16b948799eb
+tools.jackson.core:jackson-databind:3.0.3 dfbb79130910decf063125c1e693a39c5ec8fb8b478d7f39671901d47ce7f6a2
+com.fasterxml.jackson.core:jackson-annotations:2.20 959a2ffb2d591436f51f183c6a521fc89347912f711bf0cae008cdf045d95319

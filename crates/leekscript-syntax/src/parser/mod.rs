@@ -1,0 +1,298 @@
+//! The two-pass parser (spec §3–§6).
+
+mod expr;
+mod first_pass;
+mod flow;
+mod stmt;
+mod tree;
+mod types;
+
+use std::collections::HashSet;
+
+use crate::ast::{Hoisted, Stmt};
+use crate::diagnostic::{Diagnostic, ErrorCode};
+use crate::span::Span;
+use crate::token::{RESERVED_WORDS, Token, TokenKind};
+use crate::version::Version;
+
+pub(crate) use expr::ExprFlags;
+
+/// A fatal parse error: the diagnostic has been recorded and parsing stops (spec §3.1).
+#[derive(Debug)]
+pub(crate) struct Fatal;
+
+pub(crate) type PResult<T> = Result<T, Fatal>;
+
+/// Kinds of statement blocks, as far as the parser cares (control-flow placement, main-block
+/// checks, error recovery).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BlockKind {
+    /// The main (top-level) block.
+    Main,
+    /// A named function body.
+    Function,
+    /// A method or constructor body.
+    Method,
+    /// An anonymous function or lambda body.
+    Lambda,
+    /// `if` / `else` body.
+    Conditional,
+    /// Loop body (`while`, `for`, `do`).
+    Loop,
+    /// `switch` clause body.
+    Case,
+    /// v5 scope block.
+    Scope,
+}
+
+impl BlockKind {
+    fn is_function_boundary(self) -> bool {
+        matches!(
+            self,
+            BlockKind::Function | BlockKind::Method | BlockKind::Lambda
+        )
+    }
+}
+
+/// A block being filled by the statement loop.
+pub(crate) struct BlockState {
+    kind: BlockKind,
+    stmts: Vec<Stmt>,
+    /// End code of the block so far (spec §9.1): 0 = falls through, 1 = return, 2 =
+    /// break/continue, 3 = both.
+    end: u8,
+}
+
+/// Class context, for `super` checks (spec §6.2).
+struct ClassCtx {
+    has_parent: bool,
+}
+
+/// Saved parser position for speculative parsing.
+#[derive(Clone, Copy)]
+pub(crate) struct Mark {
+    pos: usize,
+    diags: usize,
+}
+
+pub(crate) struct Parser<'s> {
+    pub(crate) src: &'s str,
+    pub(crate) toks: Vec<Token>,
+    pub(crate) pos: usize,
+    pub(crate) version: Version,
+    pub(crate) diags: Vec<Diagnostic>,
+    /// Every identifier following `class` (first pass, spec §3.2).
+    pub(crate) class_names: HashSet<String>,
+    /// Classes defined by the first pass.
+    user_classes: HashSet<String>,
+    /// Globals registered by the first pass.
+    globals: HashSet<String>,
+    /// Functions registered by the first pass.
+    fp_functions: HashSet<String>,
+    pub(crate) hoisted: Hoisted,
+    blocks: Vec<BlockState>,
+    classes: Vec<ClassCtx>,
+    /// Variables declared directly in the main block so far (second pass).
+    main_vars: HashSet<String>,
+    /// Functions declared so far (second pass).
+    declared_functions: HashSet<String>,
+    /// v5 type variables in scope.
+    pub(crate) type_vars: Vec<String>,
+    /// v5: package headers are still allowed (nothing else was parsed yet).
+    headers_allowed: bool,
+}
+
+impl<'s> Parser<'s> {
+    pub(crate) fn new(
+        src: &'s str,
+        toks: Vec<Token>,
+        version: Version,
+        diags: Vec<Diagnostic>,
+    ) -> Self {
+        Self {
+            src,
+            toks,
+            pos: 0,
+            version,
+            diags,
+            class_names: HashSet::new(),
+            user_classes: HashSet::new(),
+            globals: HashSet::new(),
+            fp_functions: HashSet::new(),
+            hoisted: Hoisted::default(),
+            blocks: Vec::new(),
+            classes: Vec::new(),
+            main_vars: HashSet::new(),
+            declared_functions: HashSet::new(),
+            type_vars: Vec::new(),
+            headers_allowed: true,
+        }
+    }
+
+    /// Runs the first pass then the second pass; returns the top-level statements.
+    pub(crate) fn run(&mut self) -> Vec<Stmt> {
+        self.blocks.push(BlockState {
+            kind: BlockKind::Main,
+            stmts: Vec::new(),
+            end: 0,
+        });
+        if self.first_pass().is_err() {
+            return Vec::new();
+        }
+        self.pos = 0;
+        loop {
+            if self.diags.len() > 10_000 {
+                let span = self.eof_span();
+                self.error(ErrorCode::TooMuchErrors, span);
+                break;
+            }
+            if self.at_eof() {
+                break;
+            }
+            let before = self.pos;
+            if self.parse_statement().is_err() {
+                break;
+            }
+            if self.pos == before && !self.at_eof() {
+                self.pos += 1;
+            }
+        }
+        std::mem::take(&mut self.blocks[0].stmts)
+    }
+
+    // -- token access ------------------------------------------------------------------------
+
+    pub(crate) fn tok(&self, i: usize) -> &Token {
+        let last = self.toks.len() - 1;
+        &self.toks[i.min(last)]
+    }
+
+    pub(crate) fn cur(&self) -> &Token {
+        self.tok(self.pos)
+    }
+
+    pub(crate) fn peek(&self, n: usize) -> &Token {
+        self.tok(self.pos + n)
+    }
+
+    pub(crate) fn at_eof(&self) -> bool {
+        self.cur().kind == TokenKind::Eof
+    }
+
+    pub(crate) fn bump(&mut self) -> Token {
+        let t = self.cur().clone();
+        if t.kind != TokenKind::Eof {
+            self.pos += 1;
+        }
+        t
+    }
+
+    /// Span of the last consumed token (empty at the start).
+    pub(crate) fn prev_span(&self) -> Span {
+        if self.pos == 0 {
+            Span::empty(0)
+        } else {
+            self.tok(self.pos - 1).span
+        }
+    }
+
+    pub(crate) fn eof_span(&self) -> Span {
+        self.toks[self.toks.len() - 1].span
+    }
+
+    /// Span from `start` to the end of the last consumed token.
+    pub(crate) fn span_from(&self, start: Span) -> Span {
+        let end = self.prev_span();
+        if end.end < start.start {
+            start
+        } else {
+            start.to(end)
+        }
+    }
+
+    pub(crate) fn mark(&self) -> Mark {
+        Mark {
+            pos: self.pos,
+            diags: self.diags.len(),
+        }
+    }
+
+    /// Rewinds to `mark`, discarding the diagnostics emitted since.
+    pub(crate) fn reset(&mut self, mark: Mark) {
+        self.pos = mark.pos;
+        self.diags.truncate(mark.diags);
+    }
+
+    /// `true` when token `b` starts right where token `a` ends (spec §6.3 rule 1).
+    pub(crate) fn adjacent(&self, a: usize, b: usize) -> bool {
+        let (a, b) = (self.tok(a), self.tok(b));
+        !a.synthetic && !b.synthetic && a.span.end == b.span.start && a.kind != TokenKind::Eof
+    }
+
+    /// `true` when a line break separates the end of token `a` from the start of token `b`.
+    pub(crate) fn newline_between(&self, a: usize, b: usize) -> bool {
+        let (a, b) = (self.tok(a).span, self.tok(b).span);
+        a.end <= b.start && self.src[a.end as usize..b.start as usize].contains('\n')
+    }
+
+    // -- diagnostics ---------------------------------------------------------------------------
+
+    pub(crate) fn error(&mut self, code: ErrorCode, span: Span) {
+        self.diags.push(Diagnostic::error(code, span));
+    }
+
+    pub(crate) fn error_p(&mut self, code: ErrorCode, span: Span, params: Vec<String>) {
+        self.diags
+            .push(Diagnostic::error(code, span).with_params(params));
+    }
+
+    pub(crate) fn warning(&mut self, code: ErrorCode, span: Span, params: Vec<String>) {
+        self.diags
+            .push(Diagnostic::warning(code, span).with_params(params));
+    }
+
+    /// Records a fatal error at `span`.
+    pub(crate) fn fatal(&mut self, code: ErrorCode, span: Span) -> Fatal {
+        self.error(code, span);
+        Fatal
+    }
+
+    /// Records a fatal error at the token after the current one ("reported at the token after",
+    /// spec §0.2 rule 4).
+    pub(crate) fn fatal_after(&mut self, code: ErrorCode) -> Fatal {
+        let span = self.peek(1).span;
+        self.fatal(code, span)
+    }
+
+    /// Requires a token kind, consuming it; otherwise a fatal error at the token after.
+    pub(crate) fn expect_after(&mut self, kind: TokenKind, code: ErrorCode) -> PResult<Token> {
+        if self.cur().kind == kind {
+            Ok(self.bump())
+        } else {
+            Err(self.fatal_after(code))
+        }
+    }
+
+    // -- context -------------------------------------------------------------------------------
+
+    pub(crate) fn top(&mut self) -> &mut BlockState {
+        self.blocks.last_mut().expect("block stack is never empty")
+    }
+
+    pub(crate) fn in_main_block(&self) -> bool {
+        self.blocks
+            .last()
+            .is_some_and(|b| b.kind == BlockKind::Main)
+    }
+
+    /// Inside a function, a nested block or a class (spec §6.1 rule 9).
+    pub(crate) fn nested(&self) -> bool {
+        self.blocks.len() > 1 || !self.classes.is_empty()
+    }
+
+    /// `true` when the "is this a keyword" test of spec §2.4 rule 5 holds for token `t` (v3+:
+    /// not an identifier and its text is a reserved word).
+    pub(crate) fn is_reserved_token(&self, t: &Token) -> bool {
+        t.kind != TokenKind::Ident && RESERVED_WORDS.contains(&t.text.as_str())
+    }
+}
