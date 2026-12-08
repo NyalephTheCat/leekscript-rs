@@ -14,15 +14,22 @@
 //! Pass rates are printed per version × kind and per test file, with the most frequent
 //! failure categories. Minimum rates are asserted to catch regressions.
 //!
+//! When `conformance/oracle.jsonl` exists (the Java oracle's responses to the same cases, produced
+//! by `cargo xtask oracle run`, keyed `"<index>@<version>"`, generator seeded with 0 like
+//! [`RunOptions::default`]), every run is also compared with the oracle's beyond the expected
+//! value, and agreement rates are printed per version for: the outcome (result, run-time error
+//! or compilation error), the diagnostics (codes; codes and positions; codes, positions and
+//! parameters), the operation count (successful runs; every run that executed) and the log.
+//!
 //! Environment: `CONFORMANCE_DUMP=<file>` writes every mismatch as JSON Lines (with the
-//! oracle's response when `conformance/oracle.jsonl` exists — produced by
-//! `cargo xtask oracle run` on the same cases, keyed `"<index>@<version>"`);
+//! oracle's response), and the oracle disagreements to `<file>.<aspect>`;
 //! `CONFORMANCE_FILTER=<substring>` restricts the run to matching case ids.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
-use leekscript_syntax::Version;
+use leekscript_runtime::{LogEntry, LogLevel};
+use leekscript_syntax::{LineIndex, Severity, Version};
 use leekscript_vm::{RunOptions, RunOutcome, run};
 use serde_json::{Value, json};
 
@@ -134,6 +141,227 @@ fn check(out: &RunOutcome, expect: &Value) -> Result<(), String> {
     Err("unknown expectation".into())
 }
 
+/// The aspects compared with the oracle, in report order.
+const ASPECTS: [&str; 7] = [
+    "outcome",
+    "diag-codes",
+    "diag-pos",
+    "diag-full",
+    "ops-ok",
+    "ops-all",
+    "logs",
+];
+
+/// `R:<result>`, `E:<run-time error>` or `C:<first compilation error>`.
+fn outcome_of(out: &RunOutcome) -> String {
+    if let Some(e) = out.compile_error() {
+        return format!("C:{}", e.code.name());
+    }
+    if let Some(e) = &out.error {
+        return format!("E:{}", e.code.name());
+    }
+    format!("R:{}", out.result.as_deref().unwrap_or("?"))
+}
+
+fn oracle_outcome(o: &Value) -> String {
+    if let Some(e) = o["exception"].as_str() {
+        return format!("E:{e}");
+    }
+    if let Some(r) = o["result"].as_str() {
+        return format!("R:{r}");
+    }
+    match o["errors"][0]["code"].as_str() {
+        Some(c) => format!("C:{c}"),
+        None => "?".into(),
+    }
+}
+
+/// One diagnostic as `(severity, code, position, params)`, position in the reference's
+/// convention (1-based lines, 0-based UTF-16 columns, inclusive end).
+type Diag = (String, String, Option<[u64; 4]>, Vec<String>);
+
+fn my_diagnostics(code: &str, out: &RunOutcome) -> Vec<Diag> {
+    let index = LineIndex::new(code);
+    let at = |offset: usize| {
+        let mut o = offset.min(code.len());
+        while !code.is_char_boundary(o) {
+            o -= 1;
+        }
+        index.line_col(code, o)
+    };
+    let mut v: Vec<Diag> = out
+        .diagnostics
+        .iter()
+        .map(|d| {
+            let start = at(d.span.start as usize);
+            let last = if d.span.end > d.span.start {
+                let mut e = d.span.end as usize - 1;
+                while !code.is_char_boundary(e) {
+                    e -= 1;
+                }
+                at(e)
+            } else {
+                start
+            };
+            let sev = match d.severity {
+                Severity::Error => "E",
+                _ => "W",
+            };
+            (
+                sev.to_string(),
+                d.code.name().to_string(),
+                Some([
+                    start.line as u64,
+                    start.column as u64,
+                    last.line as u64,
+                    last.column as u64,
+                ]),
+                d.params.clone(),
+            )
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+fn oracle_diagnostics(o: &Value) -> Vec<Diag> {
+    let mut v = Vec::new();
+    for (key, sev) in [("errors", "E"), ("warnings", "W")] {
+        for d in o[key].as_array().into_iter().flatten() {
+            let pos = d["line"].as_u64().map(|line| {
+                [
+                    line,
+                    d["column"].as_u64().unwrap_or(0),
+                    d["end_line"].as_u64().unwrap_or(0),
+                    d["end_column"].as_u64().unwrap_or(0),
+                ]
+            });
+            let params = d["params"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|p| p.as_str().unwrap_or("").to_string())
+                .collect();
+            v.push((
+                sev.to_string(),
+                d["code"].as_str().unwrap_or("").to_string(),
+                pos,
+                params,
+            ));
+        }
+    }
+    v.sort();
+    v
+}
+
+/// Diagnostics reduced to what an aspect compares (positions only where the oracle has one).
+fn reduce(mine: &[Diag], oracle: &[Diag], aspect: &str) -> (Vec<Diag>, Vec<Diag>) {
+    let keep = |d: &Diag, pos: bool| -> Diag {
+        (
+            d.0.clone(),
+            d.1.clone(),
+            if pos { d.2 } else { None },
+            if aspect == "diag-full" {
+                d.3.clone()
+            } else {
+                Vec::new()
+            },
+        )
+    };
+    let pos = aspect != "diag-codes";
+    let mut m: Vec<Diag> = mine.iter().map(|d| keep(d, pos)).collect();
+    let mut o: Vec<Diag> = oracle.iter().map(|d| keep(d, pos)).collect();
+    if pos {
+        // The oracle may report a diagnostic without a location: compare its code only
+        for (i, d) in oracle.iter().enumerate() {
+            if d.2.is_none()
+                && let Some(j) = m
+                    .iter()
+                    .position(|x| x.0 == d.0 && x.1 == d.1 && x.2.is_some())
+            {
+                m[j].2 = None;
+                o[i].2 = None;
+            }
+        }
+    }
+    m.sort();
+    o.sort();
+    (m, o)
+}
+
+/// The log as the oracle prints it: `[type, text]` for console lines (plus the colour), and
+/// `[type, code, params]` for system entries.
+fn my_logs(out: &RunOutcome) -> Vec<Value> {
+    out.logs
+        .iter()
+        .map(|l| match l {
+            LogEntry::Console { level, text, color } => {
+                let t = match level {
+                    LogLevel::Standard => 1,
+                    LogLevel::Warning => 2,
+                    LogLevel::Error => 3,
+                };
+                match color {
+                    Some(c) => json!([t, text, c]),
+                    None => json!([t, text]),
+                }
+            }
+            LogEntry::System {
+                error,
+                code,
+                params,
+                ..
+            } => json!([if *error { 8 } else { 7 }, code.name(), params]),
+        })
+        .collect()
+}
+
+fn oracle_logs(o: &Value) -> Vec<Value> {
+    let names = o["logged_errors"].as_array().cloned().unwrap_or_default();
+    let mut next_name = names.iter();
+    o["logs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|l| {
+            let t = l[1].as_i64().unwrap_or(0);
+            if t >= 6 && l[3].is_number() {
+                let name = next_name.next().cloned().unwrap_or(Value::Null);
+                json!([t, name, l[4].as_array().cloned().unwrap_or_default()])
+            } else if l.get(3).is_some() {
+                json!([t, l[2], l[3]])
+            } else {
+                json!([t, l[2]])
+            }
+        })
+        .collect()
+}
+
+/// Compares one run with the oracle's response: `(aspect, agrees, mine, oracle)` for every
+/// aspect that applies.
+fn compare(code: &str, out: &RunOutcome, o: &Value) -> Vec<(&'static str, bool, Value, Value)> {
+    let mut r = Vec::new();
+    let (mo, oo) = (outcome_of(out), oracle_outcome(o));
+    r.push(("outcome", mo == oo, json!(mo), json!(oo)));
+    let (md, od) = (my_diagnostics(code, out), oracle_diagnostics(o));
+    for aspect in ["diag-codes", "diag-pos", "diag-full"] {
+        let (m, x) = reduce(&md, &od, aspect);
+        r.push((aspect, m == x, json!(m), json!(x)));
+    }
+    let compiled = out.compile_error().is_none();
+    if let Some(ops) = o["ops"].as_i64()
+        && compiled
+    {
+        if o["exception"].is_null() && out.error.is_none() {
+            r.push(("ops-ok", out.ops == ops, json!(out.ops), json!(ops)));
+        }
+        r.push(("ops-all", out.ops == ops, json!(out.ops), json!(ops)));
+    }
+    let (ml, ol) = (my_logs(out), oracle_logs(o));
+    r.push(("logs", ml == ol, json!(ml), json!(ol)));
+    r
+}
+
 fn kind_of(expect: &Value) -> &'static str {
     for k in ["equals", "error", "warning", "ops", "almost"] {
         if expect.get(k).is_some() {
@@ -162,12 +390,12 @@ fn run_all() {
     let filter = std::env::var("CONFORMANCE_FILTER").ok();
     let dump = std::env::var("CONFORMANCE_DUMP").ok();
     let mut dump_lines = String::new();
-    let mut ops_lines = String::new();
     let mut kinds: BTreeMap<(u32, &str), Tally> = BTreeMap::new();
     let mut overall: BTreeMap<u32, Tally> = BTreeMap::new();
     let mut files: BTreeMap<String, Tally> = BTreeMap::new();
     let mut categories: BTreeMap<String, usize> = BTreeMap::new();
-    let mut ops_vs_oracle = Tally::default();
+    let mut agreement: BTreeMap<(u32, &str), Tally> = BTreeMap::new();
+    let mut disagreements: BTreeMap<&str, String> = BTreeMap::new();
     for (index, case) in cases.iter().enumerate() {
         let id = case["id"].as_str().unwrap_or("?");
         if let Some(f) = &filter
@@ -205,18 +433,16 @@ fn run_all() {
             };
             let key = format!("{index}@{n}");
             let oracle_resp = oracle.get(&key);
-            if let (Ok(out), Some(o)) = (&out, oracle_resp)
-                && let Some(ops) = o["ops"].as_i64()
-                && o["exception"].is_null()
-                && out.compile_error().is_none()
-            {
-                ops_vs_oracle.add(out.ops == ops);
-                if out.ops != ops && dump.is_some() {
-                    let line = json!({"id": id, "key": key, "version": n, "strict": case["strict"],
-                        "code": code, "mine": out.ops, "oracle": ops,
-                        "result": out.result, "oracle_result": o["result"]});
-                    ops_lines.push_str(&line.to_string());
-                    ops_lines.push('\n');
+            if let (Ok(out), Some(o)) = (&out, oracle_resp) {
+                for (aspect, agrees, mine, theirs) in compare(code, out, o) {
+                    agreement.entry((n, aspect)).or_default().add(agrees);
+                    if !agrees && dump.is_some() {
+                        let line = json!({"id": id, "key": key, "strict": case["strict"],
+                            "code": code, "mine": mine, "oracle": theirs});
+                        let text = disagreements.entry(aspect).or_default();
+                        text.push_str(&line.to_string());
+                        text.push('\n');
+                    }
                 }
             }
             let ok = res.is_ok();
@@ -249,8 +475,10 @@ fn run_all() {
     }
     if let Some(path) = &dump {
         std::fs::write(path, dump_lines).expect("write dump");
-        let ops_path = format!("{path}.ops");
-        std::fs::write(ops_path, ops_lines).expect("write ops dump");
+        for aspect in ASPECTS {
+            let text = disagreements.get(aspect).map_or("", String::as_str);
+            std::fs::write(format!("{path}.{aspect}"), text).expect("write dump");
+        }
     }
     println!(
         "{:<8} {:<8} {:>6} {:>6} {:>8}",
@@ -273,13 +501,24 @@ fn run_all() {
             t.rate()
         );
     }
-    if ops_vs_oracle.total > 0 {
-        println!(
-            "ops equal to the oracle's (all successful runs): {}/{} ({:.2}%)",
-            ops_vs_oracle.pass,
-            ops_vs_oracle.total,
-            ops_vs_oracle.rate()
-        );
+    if !agreement.is_empty() {
+        println!("\nagreement with the oracle (conformance/oracle.jsonl):");
+        print!("{:<8}", "version");
+        for aspect in ASPECTS {
+            print!(" {aspect:>18}");
+        }
+        println!();
+        for v in 1..=5 {
+            print!("v{v:<7}");
+            for aspect in ASPECTS {
+                let t = agreement.get(&(v, aspect)).copied().unwrap_or_default();
+                print!(
+                    " {:>18}",
+                    format!("{}/{} {:.2}%", t.pass, t.total, t.rate())
+                );
+            }
+            println!();
+        }
     }
     println!("\nper file:");
     for (f, t) in &files {

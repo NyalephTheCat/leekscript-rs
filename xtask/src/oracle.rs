@@ -55,6 +55,9 @@ pub enum OracleCommand {
         /// Operation limit (default: unlimited, as in the official tests).
         #[arg(long)]
         max_ops: Option<u64>,
+        /// Seed of the AI's random generator.
+        #[arg(long, default_value_t = 0)]
+        seed: i64,
         #[command(flatten)]
         exec: ExecArgs,
     },
@@ -131,10 +134,11 @@ pub fn main(command: OracleCommand) -> Result<()> {
             version,
             strict,
             max_ops,
+            seed,
             exec,
         } => {
-            let mut request =
-                json!({ "id": 0, "code": code, "version": version, "strict": strict });
+            let mut request = json!({ "id": 0, "code": code, "version": version,
+                                      "strict": strict, "seed": seed });
             if let Some(max_ops) = max_ops {
                 request["max_ops"] = json!(max_ops);
             }
