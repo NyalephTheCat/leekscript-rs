@@ -1,6 +1,6 @@
 //! The analysis walk: scopes, resolution, types and diagnostics (spec syntax §7, §9).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use leekscript_host::{ConstValue, FunctionLookup, HostFunction, HostType, ManifestIndex};
 use leekscript_runtime::stdlib::{self, Lookup};
@@ -98,6 +98,10 @@ pub(crate) struct Analyzer<'s> {
     overloads: HashMap<String, Vec<FuncId>>,
     /// Host functions and constants.
     host: Option<&'s ManifestIndex<'s>>,
+    /// Flow narrowings in force (innermost last), keyed by [`Analyzer::narrow_key`].
+    narrowings: Vec<Vec<(String, Type)>>,
+    /// Facts deciding the map-entry narrowings ([`EntryFacts`]).
+    entry_facts: EntryFacts,
 }
 
 /// The analysis type of a host type.
@@ -137,6 +141,8 @@ impl<'s> Analyzer<'s> {
             diags: Vec::new(),
             out: Analysis::default(),
             scopes: Vec::new(),
+            narrowings: vec![Vec::new()],
+            entry_facts: EntryFacts::default(),
             fstack: Vec::new(),
             class_ctx: None,
             prog: HashMap::new(),
@@ -238,6 +244,7 @@ impl<'s> Analyzer<'s> {
 
     pub(crate) fn run(mut self, program: &Program) -> Analysis {
         self.out.strict_container_elements = self.strict && self.v5();
+        self.entry_facts = EntryFacts::scan(&program.statements);
         // Main function.
         self.new_func(FuncKind::Main, String::new(), None);
         self.register(program);
@@ -1378,16 +1385,219 @@ impl<'s> Analyzer<'s> {
 
     fn body(&mut self, b: &Body) {
         self.begin_scope();
+        self.narrowings.push(Vec::new());
         match b {
             Body::Block(block) => self.stmts(&block.statements),
             Body::Single(s) => self.stmt(s),
             Body::Empty(_) => {}
         }
+        self.narrowings.pop();
         self.end_scope();
     }
 
-    fn cond(&mut self, e: &Expr) {
+    /// Analyses a condition and returns the narrowings it implies when true and when false.
+    fn cond(&mut self, e: &Expr) -> (Narrowings, Narrowings) {
         self.expr(e);
+        self.narrowings_of(e)
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Flow narrowing (oracle: `x != null`, `x instanceof C`, `mapContainsKey(m, k)` /
+    // `m.containsKey(k)` refine the type of `x`, `this.f`, `x.f` or `m[k]` where they hold)
+
+    /// The narrowing key of an expression: a variable, a field of `this` or of a variable, or
+    /// a map entry `m[k]` with `m` a variable and `k` a variable or a literal.
+    fn narrow_key(&self, e: &Expr) -> Option<String> {
+        match &e.kind {
+            ExprKind::Paren(x) => self.narrow_key(x),
+            ExprKind::Ident(n) => match self.out.bindings.get(&NodeId::of(e))? {
+                Binding::Local(v) => Some(format!("v{v}")),
+                Binding::Global(g) => Some(format!("g{g}")),
+                Binding::Field(..) => Some(format!("this.{n}")),
+                _ => None,
+            },
+            ExprKind::Member {
+                object,
+                name,
+                optional: false,
+            } => match &object.kind {
+                ExprKind::This => Some(format!("this.{}", name.name)),
+                ExprKind::Ident(_) => {
+                    let base = self.narrow_key(object)?;
+                    (!base.starts_with("this.")).then(|| format!("{base}.{}", name.name))
+                }
+                _ => None,
+            },
+            ExprKind::Index {
+                target,
+                index,
+                optional: false,
+            } => self.entry_key(target, index),
+            _ => None,
+        }
+    }
+
+    /// The narrowing key of the map entry `target[index]`.
+    fn entry_key(&self, target: &Expr, index: &Expr) -> Option<String> {
+        let base = self.narrow_key(target)?;
+        if base.contains('.') {
+            return None;
+        }
+        let key = match &index.kind {
+            ExprKind::Number(n) => format!("n:{}", n.raw),
+            ExprKind::String(s) => format!("s:{}", s.value),
+            ExprKind::Ident(_) => self.narrow_key(index).filter(|k| !k.contains('.'))?,
+            _ => return None,
+        };
+        Some(format!("{base}[{key}]"))
+    }
+
+    /// The narrowed type of an expression, if a narrowing applies to it.
+    fn narrowed(&self, e: &Expr) -> Option<Type> {
+        if self.narrowings.iter().all(Vec::is_empty) {
+            return None;
+        }
+        let key = self.narrow_key(e)?;
+        self.narrowings
+            .iter()
+            .rev()
+            .flat_map(|f| f.iter().rev())
+            .find(|(k, _)| *k == key)
+            .map(|(_, t)| t.clone())
+    }
+
+    /// Forgets the narrowings of an assigned expression (and of what depends on it).
+    fn forget_narrowing(&mut self, e: &Expr) {
+        let Some(key) = self.narrow_key(e) else {
+            return;
+        };
+        let dot = format!("{key}.");
+        let bracket = format!("{key}[");
+        for frame in &mut self.narrowings {
+            frame.retain(|(k, _)| *k != key && !k.starts_with(&dot) && !k.starts_with(&bracket));
+        }
+    }
+
+    /// Runs `f` with narrowings in force.
+    fn narrowed_by<T>(&mut self, n: Narrowings, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.narrowings.push(n);
+        let r = f(self);
+        self.narrowings.pop();
+        r
+    }
+
+    /// Narrowings implied by an analysed condition: `(when true, when false)`.
+    fn narrowings_of(&self, e: &Expr) -> (Narrowings, Narrowings) {
+        use BinaryOp::*;
+        let ty = |x: &Expr| {
+            self.out
+                .types
+                .get(&NodeId::of(x))
+                .cloned()
+                .unwrap_or(Type::Any)
+        };
+        match &e.kind {
+            ExprKind::Paren(x) => self.narrowings_of(x),
+            ExprKind::Unary {
+                op: UnaryOp::Not | UnaryOp::NotKeyword,
+                operand,
+                ..
+            } => {
+                let (t, f) = self.narrowings_of(operand);
+                (f, t)
+            }
+            ExprKind::Binary {
+                op, left, right, ..
+            } => match op {
+                And => {
+                    let (mut t, _) = self.narrowings_of(left);
+                    t.extend(self.narrowings_of(right).0);
+                    (t, Vec::new())
+                }
+                Or => {
+                    let (_, mut f) = self.narrowings_of(left);
+                    f.extend(self.narrowings_of(right).1);
+                    (Vec::new(), f)
+                }
+                Ne | StrictNe | IsNot | Eq | StrictEq | Is => {
+                    let x = match (&left.kind, &right.kind) {
+                        (_, ExprKind::Null) => left,
+                        (ExprKind::Null, _) => right,
+                        _ => return (Vec::new(), Vec::new()),
+                    };
+                    let Some(k) = self.narrow_key(x) else {
+                        return (Vec::new(), Vec::new());
+                    };
+                    let t = ty(x);
+                    if !t.can_be_null() || t.is_any() {
+                        return (Vec::new(), Vec::new());
+                    }
+                    let n = vec![(k, t.without_null())];
+                    if matches!(op, Ne | StrictNe | IsNot) {
+                        (n, Vec::new())
+                    } else {
+                        (Vec::new(), n)
+                    }
+                }
+                Instanceof => match (
+                    self.narrow_key(left),
+                    self.out.bindings.get(&NodeId::of(&**right)),
+                ) {
+                    (Some(k), Some(Binding::Class(c))) => {
+                        (vec![(k, Type::Instance(*c))], Vec::new())
+                    }
+                    _ => (Vec::new(), Vec::new()),
+                },
+                _ => (Vec::new(), Vec::new()),
+            },
+            ExprKind::Call { callee, args } => {
+                let (map, key) = match (&callee.kind, args.as_slice()) {
+                    (ExprKind::Ident(n), [m, k])
+                        if n == "mapContainsKey"
+                            && matches!(
+                                self.out.bindings.get(&NodeId::of(&**callee)),
+                                Some(Binding::System(_)) | None
+                            ) =>
+                    {
+                        (m, k)
+                    }
+                    (ExprKind::Member { object, name, .. }, [k]) if name.name == "containsKey" => {
+                        (&**object, k)
+                    }
+                    _ => return (Vec::new(), Vec::new()),
+                };
+                let Type::Map(_, v) = ty(map) else {
+                    return (Vec::new(), Vec::new());
+                };
+                // Oracle: the entry is the same wherever it is read (map and key variables
+                // never reassigned, the map never losing entries, the key immutable), and it
+                // takes the value type only if the map never holds null.
+                let (ExprKind::Ident(mname), false) = (&strip_parens(map).kind, v.is_any()) else {
+                    return (Vec::new(), Vec::new());
+                };
+                let facts = &self.entry_facts;
+                let key_ok = match &strip_parens(key).kind {
+                    ExprKind::Number(n) => !n.raw.contains(['.', 'e', 'E']),
+                    ExprKind::String(_) => true,
+                    ExprKind::Ident(kn) => {
+                        facts.stable(kn)
+                            && matches!(
+                                ty(key).without_null(),
+                                Type::Int | Type::Real | Type::Bool | Type::Str | Type::Big
+                            )
+                    }
+                    _ => false,
+                };
+                if !key_ok || !facts.stable_map(mname) || !facts.null_free(mname) {
+                    return (Vec::new(), Vec::new());
+                }
+                match self.entry_key(map, key) {
+                    Some(k) if *v != Type::Empty => (vec![(k, *v)], Vec::new()),
+                    _ => (Vec::new(), Vec::new()),
+                }
+            }
+            _ => (Vec::new(), Vec::new()),
+        }
     }
 
     fn stmt(&mut self, s: &Stmt) {
@@ -1732,13 +1942,30 @@ impl<'s> Analyzer<'s> {
     }
 
     fn if_stmt(&mut self, i: &IfStmt) {
-        self.cond(&i.cond);
-        self.body(&i.then_body);
-        if let Some(e) = &i.else_branch {
-            match &e.kind {
-                ElseKind::If(inner) => self.if_stmt(inner),
-                ElseKind::Else(b) => self.body(b),
+        let (t, f) = self.cond(&i.cond);
+        self.narrowed_by(t.clone(), |a| a.body(&i.then_body));
+        match &i.else_branch {
+            Some(e) => {
+                self.narrowed_by(f.clone(), |a| match &e.kind {
+                    ElseKind::If(inner) => a.if_stmt(inner),
+                    ElseKind::Else(b) => a.body(b),
+                });
+                // Oracle: after `if (c) … else exit`, what `c` implies holds.
+                if let ElseKind::Else(b) = &e.kind
+                    && body_exits(b)
+                    && !body_exits(&i.then_body)
+                    && let Some(frame) = self.narrowings.last_mut()
+                {
+                    frame.extend(t);
+                }
             }
+            // Oracle: after `if (c) exit`, what `!c` implies holds.
+            None if body_exits(&i.then_body) => {
+                if let Some(frame) = self.narrowings.last_mut() {
+                    frame.extend(f);
+                }
+            }
+            None => {}
         }
     }
 
@@ -1836,7 +2063,10 @@ impl<'s> Analyzer<'s> {
             }
             ExprKind::Bool(_) => Type::Bool,
             ExprKind::Null => Type::Null,
-            ExprKind::Ident(name) => self.ident(e, name),
+            ExprKind::Ident(name) => {
+                let t = self.ident(e, name);
+                self.narrowed(e).unwrap_or(t)
+            }
             ExprKind::This => {
                 let b = match self.class_ctx {
                     Some(c) if !c.is_static => Binding::This,
@@ -1960,9 +2190,9 @@ impl<'s> Analyzer<'s> {
                 then,
                 otherwise,
             } => {
-                self.cond(cond);
-                let a = self.expr(then);
-                let b = self.expr(otherwise);
+                let (t, f) = self.cond(cond);
+                let a = self.narrowed_by(t, |s| s.expr(then));
+                let b = self.narrowed_by(f, |s| s.expr(otherwise));
                 let a = if a == Type::Void { Type::Null } else { a };
                 let b = if b == Type::Void { Type::Null } else { b };
                 Type::union(vec![a, b])
@@ -1990,6 +2220,9 @@ impl<'s> Analyzer<'s> {
                 let kt = self.expr(index);
                 self.index_checks(target, &ct, Some((index, &kt)));
                 let mut t = index_result(&ct, self.strict);
+                if let Some(n) = self.narrowed(e) {
+                    t = n;
+                }
                 if *optional {
                     t = t.nullable();
                 }
@@ -2026,6 +2259,7 @@ impl<'s> Analyzer<'s> {
                 optional,
             } => {
                 let t = self.member(e, object, name);
+                let t = self.narrowed(e).unwrap_or(t);
                 if *optional { t.nullable() } else { t }
             }
             ExprKind::Function(f) => self.function_expr(e, f),
@@ -2136,9 +2370,9 @@ impl<'s> Analyzer<'s> {
                 Type::Any | Type::Union(_) => None,
                 _ => Some(Type::Void),
             };
-            if let Some(exp) = expected
-                && exp != Type::Empty
-            {
+            // Oracle: the key type of an empty map literal is `void`.
+            let expected = expected.map(|t| if t == Type::Empty { Type::Void } else { t });
+            if let Some(exp) = expected {
                 let cast = exp.accepts(kt, &self.out);
                 if cast == Cast::Incompatible {
                     let params = vec![self.ty(kt), self.ty(&exp)];
@@ -2497,8 +2731,11 @@ impl<'s> Analyzer<'s> {
             ExprKind::Index { target: t, .. } => {
                 let ct = self.out.types.get(&NodeId::of(&**t)).cloned()?;
                 match ct {
+                    // Oracle: elements of empty literals are `void`; a map entry may be null.
+                    Type::Array(e) if *e == Type::Empty => Some(Type::Void),
                     Type::Array(e) if *e != Type::Any => Some(*e),
-                    Type::Map(_, v) if *v != Type::Any => Some(*v),
+                    Type::Map(_, v) if *v == Type::Empty => Some(Type::Null),
+                    Type::Map(_, v) if *v != Type::Any => Some(v.nullable()),
                     // Strict: an element of `null` accepts nothing.
                     Type::Null if self.strict => Some(Type::Void),
                     _ => None,
@@ -2519,7 +2756,15 @@ impl<'s> Analyzer<'s> {
             return self.assignment(e, op, left, right);
         }
         let lt = self.expr(left);
-        let rt = self.expr(right);
+        let rt = match op {
+            // The right operand runs where the left one is true (`&&`) or false (`||`).
+            And | Or => {
+                let (t, f) = self.narrowings_of(left);
+                let n = if op == And { t } else { f };
+                self.narrowed_by(n, |s| s.expr(right))
+            }
+            _ => self.expr(right),
+        };
         match op {
             StrictEq | StrictNe | Eq | Ne | Is | IsNot => {
                 // Legacy spec §1.6: v1–3 neither deprecate `===` nor warn on a loose `==`.
@@ -2588,6 +2833,7 @@ impl<'s> Analyzer<'s> {
         let lt = self.expr(left);
         let rt = self.expr(right);
         let target = strip_non_null(left);
+        self.forget_narrowing(target);
         if self.is_function_name(target) {
             self.pre_err(ErrorCode::CannotRedefineFunction, e.span, vec![]);
             return lt;
@@ -3590,6 +3836,25 @@ fn element_types(t: &Type) -> (Type, Type) {
     }
 }
 
+/// Narrowings: (key, type) pairs ([`Analyzer::narrow_key`]).
+type Narrowings = Vec<(String, Type)>;
+
+/// Whether a body always leaves the enclosing block (`return`, `break`, `continue`, `throw`
+/// as its last statement).
+fn body_exits(b: &Body) -> bool {
+    let last = match b {
+        Body::Block(block) => block.statements.last(),
+        Body::Single(s) => Some(&**s),
+        Body::Empty(_) => None,
+    };
+    last.is_some_and(|s| {
+        matches!(
+            s.kind,
+            StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue
+        )
+    })
+}
+
 /// Static type of `c[k]` (spec syntax §9.9).
 fn index_result(t: &Type, strict: bool) -> Type {
     match t {
@@ -3606,11 +3871,11 @@ fn index_result(t: &Type, strict: bool) -> Type {
             }
         }
         Type::Map(_, v) => {
-            let v = if **v == Type::Empty {
-                Type::Any
-            } else {
-                (**v).clone()
-            };
+            // Oracle: an entry of an empty map literal reads as `null`.
+            if **v == Type::Empty {
+                return Type::Null;
+            }
+            let v = (**v).clone();
             if v.is_any() { v } else { v.nullable() }
         }
         Type::Str => Type::Str,
@@ -3847,5 +4112,332 @@ fn visit_if<'a>(i: &'a IfStmt, f: &mut dyn FnMut(&'a Expr, bool)) {
             ElseKind::If(inner) => visit_if(inner, f),
             ElseKind::Else(b) => visit_body(b, f),
         }
+    }
+}
+
+/// Library functions reading a map without removing a key (their first argument keeps the
+/// map's entries, oracle).
+const MAP_READERS: &[&str] = &[
+    "mapContainsKey",
+    "mapContains",
+    "mapGet",
+    "mapSize",
+    "mapIsEmpty",
+    "mapKeys",
+    "mapKeySet",
+    "mapValues",
+    "mapSearch",
+    "mapMin",
+    "mapMax",
+    "mapSum",
+    "mapAverage",
+    "count",
+];
+
+/// Whole-program facts deciding whether `mapContainsKey(m, k)` makes `m[k]` present, by
+/// variable *name* (a name shared by several variables accumulates their facts, which only
+/// disables narrowings): a map or key variable must never be reassigned, a map's every use
+/// must keep its entries (`m[k]`, iteration, a [`MAP_READERS`] function), and the entry takes
+/// the value type only when the map was initialised by a literal of non-null values and never
+/// had a possibly-null value written.
+#[derive(Debug, Default)]
+pub(crate) struct EntryFacts {
+    reassigned: HashSet<String>,
+    uses: HashMap<String, usize>,
+    preserving: HashMap<String, usize>,
+    null_free_init: HashSet<String>,
+    cells_may_be_null: HashSet<String>,
+}
+
+impl EntryFacts {
+    pub(crate) fn scan(stmts: &[Stmt]) -> Self {
+        let mut f = EntryFacts::default();
+        f.stmts(stmts);
+        f
+    }
+
+    /// `name` designates the same map at every `mapContainsKey` and read.
+    pub(crate) fn stable_map(&self, name: &str) -> bool {
+        !self.reassigned.contains(name)
+            && self.uses.get(name).copied().unwrap_or(0)
+                <= self.preserving.get(name).copied().unwrap_or(0)
+    }
+
+    /// `name` is never reassigned.
+    pub(crate) fn stable(&self, name: &str) -> bool {
+        !self.reassigned.contains(name)
+    }
+
+    /// The entries of map `name` never hold null.
+    pub(crate) fn null_free(&self, name: &str) -> bool {
+        self.null_free_init.contains(name) && !self.cells_may_be_null.contains(name)
+    }
+
+    fn preserve(&mut self, e: &Expr) {
+        if let ExprKind::Ident(n) = &strip_parens(e).kind {
+            *self.preserving.entry(n.clone()).or_default() += 1;
+        }
+    }
+
+    fn reassign(&mut self, e: &Expr) {
+        let e = strip_non_null(e);
+        if let ExprKind::Ident(n) = &strip_parens(e).kind {
+            self.reassigned.insert(n.clone());
+            *self.preserving.entry(n.clone()).or_default() += 1;
+        }
+    }
+
+    fn stmts(&mut self, stmts: &[Stmt]) {
+        for s in stmts {
+            self.stmt(s);
+        }
+    }
+
+    fn body(&mut self, b: &Body) {
+        match b {
+            Body::Block(b) => self.stmts(&b.statements),
+            Body::Single(s) => self.stmt(s),
+            Body::Empty(_) => {}
+        }
+    }
+
+    fn binding(&mut self, b: &ForBinding) {
+        if matches!(b.decl, ForDecl::None) {
+            self.reassigned.insert(b.name.name.clone());
+        }
+    }
+
+    fn items(&mut self, items: &[VarItem]) {
+        for i in items {
+            if let Some(init) = &i.init {
+                if let ExprKind::Map(entries) = &strip_parens(init).kind
+                    && entries.iter().all(|m| null_free(&m.value))
+                {
+                    self.null_free_init.insert(i.name.name.clone());
+                }
+                self.expr(init);
+            }
+        }
+    }
+
+    fn params(&mut self, ps: &[Param]) {
+        for p in ps {
+            if let Some(d) = &p.default {
+                self.expr(d);
+            }
+        }
+    }
+
+    fn stmt(&mut self, s: &Stmt) {
+        match &s.kind {
+            StmtKind::Expr(e) => self.expr(e),
+            StmtKind::Var(v) => self.items(&v.items),
+            StmtKind::Global(g) => self.items(&g.items),
+            StmtKind::Return(r) => {
+                if let Some(e) = &r.value {
+                    self.expr(e);
+                }
+            }
+            StmtKind::If(i) => self.if_stmt(i),
+            StmtKind::While(w) => {
+                self.expr(&w.cond);
+                self.body(&w.body);
+            }
+            StmtKind::DoWhile(d) => {
+                self.body(&d.body);
+                self.expr(&d.cond);
+            }
+            StmtKind::For(x) => {
+                self.binding(&x.binding);
+                self.expr(&x.init);
+                self.expr(&x.cond);
+                self.expr(&x.incr);
+                self.body(&x.body);
+            }
+            StmtKind::ForIn(x) => {
+                if let Some(k) = &x.key {
+                    self.binding(k);
+                }
+                self.binding(&x.value);
+                self.preserve(&x.iterable);
+                self.expr(&x.iterable);
+                self.body(&x.body);
+            }
+            StmtKind::ForIt(x) => {
+                self.preserve(&x.iterable);
+                self.expr(&x.iterable);
+                self.body(&x.body);
+            }
+            StmtKind::Switch(sw) => {
+                self.expr(&sw.subject);
+                for c in &sw.clauses {
+                    for l in &c.labels {
+                        if let SwitchLabel::Case(e) = l {
+                            self.expr(e);
+                        }
+                    }
+                    self.stmts(&c.body);
+                }
+            }
+            StmtKind::Block(b) => self.stmts(&b.statements),
+            StmtKind::Function(f) => {
+                self.params(&f.params);
+                self.stmts(&f.body.statements);
+            }
+            StmtKind::Class(c) => {
+                for m in &c.members {
+                    match &m.kind {
+                        MemberKind::Field { init, .. } => {
+                            if let Some(e) = init {
+                                self.expr(e);
+                            }
+                        }
+                        MemberKind::Method { params, body, .. }
+                        | MemberKind::Constructor { params, body } => {
+                            self.params(params);
+                            self.stmts(&body.statements);
+                        }
+                    }
+                }
+            }
+            StmtKind::Export(ExportDecl::Decl(inner)) => self.stmt(inner),
+            _ => {}
+        }
+    }
+
+    fn if_stmt(&mut self, i: &IfStmt) {
+        self.expr(&i.cond);
+        self.body(&i.then_body);
+        if let Some(e) = &i.else_branch {
+            match &e.kind {
+                ElseKind::If(inner) => self.if_stmt(inner),
+                ElseKind::Else(b) => self.body(b),
+            }
+        }
+    }
+
+    fn expr(&mut self, e: &Expr) {
+        match &e.kind {
+            ExprKind::Ident(n) => *self.uses.entry(n.clone()).or_default() += 1,
+            ExprKind::Index { target, .. } => {
+                self.preserve(target);
+                for x in sub_exprs(e) {
+                    self.expr(x);
+                }
+            }
+            ExprKind::Call { callee, args } => {
+                if let ExprKind::Ident(n) = &callee.kind
+                    && MAP_READERS.contains(&n.as_str())
+                    && let Some(m) = args.first()
+                {
+                    self.preserve(m);
+                }
+                for x in sub_exprs(e) {
+                    self.expr(x);
+                }
+            }
+            ExprKind::Binary {
+                op, left, right, ..
+            } if op.is_assignment() => {
+                let target = strip_parens(strip_non_null(left));
+                match &target.kind {
+                    ExprKind::Ident(_) => self.reassign(target),
+                    ExprKind::Index { target: m, .. }
+                        if *op == BinaryOp::CoalesceAssign
+                            || (*op == BinaryOp::Assign && !null_free(right)) =>
+                    {
+                        if let ExprKind::Ident(n) = &strip_parens(m).kind {
+                            self.cells_may_be_null.insert(n.clone());
+                        }
+                    }
+                    _ => {}
+                }
+                self.expr(left);
+                self.expr(right);
+            }
+            ExprKind::Unary {
+                op: UnaryOp::PreInc | UnaryOp::PreDec,
+                operand,
+                ..
+            }
+            | ExprKind::Postfix {
+                op: PostfixOp::Inc | PostfixOp::Dec,
+                operand,
+                ..
+            } => {
+                self.reassign(operand);
+                self.expr(operand);
+            }
+            ExprKind::Function(f) => {
+                self.params(&f.params);
+                self.stmts(&f.body.statements);
+            }
+            ExprKind::Lambda(l) => match &l.body {
+                LambdaBody::Block(b) => self.stmts(&b.statements),
+                LambdaBody::Expr(x) => self.expr(x),
+            },
+            _ => {
+                for x in sub_exprs(e) {
+                    self.expr(x);
+                }
+            }
+        }
+    }
+}
+
+fn strip_parens(mut e: &Expr) -> &Expr {
+    while let ExprKind::Paren(x) = &e.kind {
+        e = x;
+    }
+    e
+}
+
+/// A value that is never null whatever its type (oracle `isNullFree`): a literal, `new` of a
+/// class, or an operator whose result is a number or a boolean.
+fn null_free(e: &Expr) -> bool {
+    use BinaryOp::*;
+    match &strip_parens(e).kind {
+        ExprKind::Number(_)
+        | ExprKind::String(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Array(_)
+        | ExprKind::Map(_)
+        | ExprKind::Set(_)
+        | ExprKind::Interval(_)
+        | ExprKind::Object(_) => true,
+        ExprKind::Unary { op, .. } => matches!(
+            op,
+            UnaryOp::Neg | UnaryOp::Not | UnaryOp::NotKeyword | UnaryOp::BitNot | UnaryOp::New
+        ),
+        ExprKind::Binary { op, .. } => matches!(
+            op,
+            Add | Sub
+                | Mul
+                | Div
+                | IntDiv
+                | Mod
+                | Pow
+                | Lt
+                | Le
+                | Gt
+                | Ge
+                | Eq
+                | Ne
+                | StrictEq
+                | StrictNe
+                | Instanceof
+                | In
+                | NotIn
+                | And
+                | Or
+                | Xor
+                | BitAnd
+                | BitOr
+                | BitXor
+                | Shl
+                | Shr
+                | UShr
+        ),
+        _ => false,
     }
 }

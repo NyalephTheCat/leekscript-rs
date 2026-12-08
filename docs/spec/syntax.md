@@ -1658,9 +1658,43 @@ union with null, otherwise `A | B | C` **in hash-set order** (unspecified, **Ope
   class, else any. `e as T`: T. `@x`: any. Ternary: union of branches (void → null).
 - Index results: `Array<T>` → `T` (strict) / `T?` (non-strict); `Map<K,V>` → `V?`; string →
   string; `any`/`Object` → any; class instance with a literal string key → that member type.
+  As an assignment target a map entry is `V?` (`m[k] = null` is accepted), an element of an
+  empty array literal `void`, an entry of an empty map literal `null`; reading an entry of an
+  empty map literal gives `null`, and its keys are checked against `void` (`INCOMPATIBLE_TYPE`).
+  The empty map literal displays as `Map<empty>`.
 - Literals: array → `Array<union of elements>` (`Array<empty>` if empty); map, set likewise; `{}`
   → Object; numbers integer/real; `L` literals big_integer; intervals: `[..]` → `Interval<empty>`,
   a real or infinite/absent bound → `Interval<real>`, an integer bound → `Interval<integer>`.
+
+### 9.10 Flow narrowing
+
+(`NarrowingInfo.java`, oracle.) A condition refines the static type of some expressions where
+it is known to hold: in the `then` branch (true), the `else` branch (false), the right operand
+of `&&` (left true) and `||` (left false), ternary branches, a `while` body, and — after
+`if (c) exit` with no `else`, `exit` being a final `return`, `break` or `continue` — the rest of
+the enclosing block (false; symmetrically after `if (c) … else exit`).
+
+1. Narrowable expressions: a variable, `this.f` (or a bare field name in a class), `x.f` with `x`
+   a variable, and a map entry `m[k]`.
+2. `e != null` / `e !== null` / `e is not null` (and the operands swapped): `e` loses `null`
+   when true; `==`, `===`, `is`: when false. `e instanceof C` (C a user class): `e` is `C` when
+   true. `!c` swaps; `a && b` keeps the true narrowings of both, `a || b` the false ones.
+3. `mapContainsKey(m, k)` (v5 `m.containsKey(k)`): `m[k]` takes the map's value type `V` (keeping
+   a nullable `V` nullable) when true, provided that, over the whole program, `m` is a variable
+   never reassigned whose every use keeps its entries (`m[…]`, iteration, `mapContainsKey
+   mapContains mapGet mapSize mapIsEmpty mapKeys mapKeySet mapValues mapSearch mapMin mapMax
+   mapSum mapAverage count`; not `mapRemove`, `mapClear`, an alias `var b = m`, a call argument…),
+   `m` was initialised by a map literal of non-null values (literals, `new`, arithmetic,
+   comparisons…) and never assigned an entry that may be null (`m[k] = <other>`, `??=`); and
+   `k` is an integer or string literal or a never-reassigned variable of a primitive, string or
+   big integer type. (The reference also silences the warnings of such a read when the type
+   cannot be narrowed; not reproduced.)
+4. Assigning a narrowed expression (or the variable it is based on) ends its narrowings.
+
+Narrowed types feed every later check and inference: `x!` on a narrowed `x` warns
+`USELESS_NON_NULL_ASSERTION`, a strict `var x = m[k]` under `mapContainsKey` is an `integer`
+variable (so `x = m[j]` warns `DANGEROUS_CONVERSION_VARIABLE` and converts null to 0), members
+of a `C` narrowed by `instanceof` resolve.
 
 ---
 
