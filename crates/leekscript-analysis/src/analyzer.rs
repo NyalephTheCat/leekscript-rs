@@ -2045,6 +2045,14 @@ impl<'s> Analyzer<'s> {
     }
 
     fn return_stmt(&mut self, r: &ReturnStmt, span: Span) {
+        // Oracle: return diagnostics end with the value (a `;` is not part of the statement).
+        let span = match &r.value {
+            Some(e) => Span {
+                start: span.start,
+                end: e.span.end,
+            },
+            None => span,
+        };
         let t = match &r.value {
             Some(e) => self.expr(e),
             None => Type::Void,
