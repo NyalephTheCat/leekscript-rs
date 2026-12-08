@@ -1443,13 +1443,17 @@ impl<'p, 'h> Vm<'p, 'h> {
                         | AssignOp::Shr
                         | AssignOp::UShr
                 );
-                if static_big_op
-                    && old.is_null()
-                    && let Place::Local(_, Conv::Big(_))
-                    | Place::Boxed(_, Conv::Big(_))
-                    | Place::Capture(_, Conv::Big(_))
-                    | Place::Global(_, Conv::Big(_)) = p
-                {
+                // Oracle: only for plain locals, globals and implicit `this` fields (a captured
+                // variable lives in an untyped wrapper; statics and `this.f` are dynamic).
+                let big_slot = match p {
+                    Place::Local(_, Conv::Big(_)) | Place::Global(_, Conv::Big(_)) => true,
+                    Place::ThisField(n) => match &f.this {
+                        Value::Instance(i) => matches!(self.field_conv(i, n), Conv::Big(_)),
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if static_big_op && old.is_null() && big_slot {
                     let b = to_big(&mut self.s.ctx, &old)?;
                     let ram = self.s.ctx.ram.clone();
                     old = Value::big(&ram, b)?;
@@ -3628,7 +3632,9 @@ impl<'p, 'h> Vm<'p, 'h> {
                         self.convert(v, &fd.init_conv)?
                     }
                     None => {
-                        if fd.default.is_null() && self.s.ctx.v(5) {
+                        // Oracle: a v5 `big_integer` field's 0 is created (charged) per instance.
+                        let big = matches!(fd.conv, Conv::Big(false));
+                        if (fd.default.is_null() || big) && self.s.ctx.v(5) {
                             self.type_default(&fd.conv, false)?
                         } else {
                             fd.default.clone()

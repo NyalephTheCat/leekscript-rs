@@ -110,7 +110,10 @@ influence iteration order.
    for `setBit`, `(length − 2) × 3` for a decimal string, checked before parsing it).
 2. Mixed arithmetic: if either operand of `+ - * %` (and of `\ & | ^ << >> >>>` when the static or
    dynamic type says big) is a big_integer, the other operand is converted (§2.4.3) and the result is
-   a big_integer (`AI.java:1768-1770,1801-1819,1839-1843,1647-1683`).
+   a big_integer (`AI.java:1768-1770,1801-1819,1839-1843,1647-1683`). A compound `\= &= |= ^= <<=
+   >>= >>>=` on a `big_integer?` slot holding null converts the null to a big integer first (a
+   charged creation) only for a plain local, a global or an implicit `this` field (`f |= 5` in a
+   method); a captured variable, a static field or `this.f` keep the dynamic path (oracle).
 3. Conversion to big: real → exact integer part of its decimal value (`BigDecimal.valueOf(x)` then
    truncation; ±∞/NaN → trunc(x)); integer → exact; boolean → 0/1; string → parsed in base 10
    (invalid string → Java NumberFormatException, i.e. a fatal non-LeekScript error, **Open:**);

@@ -273,9 +273,24 @@ pub fn round(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
 
 /// `pow(base, exp)`: two big integers → exact power, otherwise `Math.pow` on reals.
 pub fn pow(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
-    // Oracle: with a big operand, `pow` is the `**` operator (`pow(2L, 10)` is `1024`).
     let (x, y) = (arg(args, 0), arg(args, 1));
-    if matches!(x, Value::Big(_)) || matches!(y, Value::Big(_)) {
+    // Oracle: the big-integer version takes two integers, one of them big; anything else
+    // is the real version (`pow(2L, 2.5)`, `pow(2L, "3")` and `pow(2L, null)` are reals).
+    let integral = |v: &Value| matches!(v, Value::Int(_) | Value::Big(_));
+    if integral(&x) && integral(&y) && (matches!(x, Value::Big(_)) || matches!(y, Value::Big(_))) {
+        // Oracle: the library function converts the other operand to a big integer first
+        // (a creation, charged), unlike the operator (`pow(2L, 10)` costs 4 more than
+        // `2L ** 10`).
+        let big = |h: &mut dyn Host, v: Value| -> Result<Value, RuntimeError> {
+            match v {
+                Value::Big(_) => Ok(v),
+                other => {
+                    let b = crate::convert::to_big(h.ctx(), &other)?;
+                    Value::big(&h.ctx().ram.clone(), b)
+                }
+            }
+        };
+        let (x, y) = (big(h, x)?, big(h, y)?);
         return crate::operators::pow(h.ctx(), &x, &y);
     }
     r2(h, args, java_pow)

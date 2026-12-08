@@ -405,8 +405,11 @@ Versions `(real) → integer`, `(integer) → integer` (`LeekFunctions.java:61-7
 ### 3.7 `pow(base, exp)`
 Versions `(real, real) → real`, `(big, big) → big` (`LeekFunctions.java:79-82`,
 `NumberClass.java:138-146`).
-* Unless **both** arguments are big integers, both are converted to real and Java `Math.pow`
-  is used: `pow(2, 10)` is the real `1024.0`.
+* Unless both arguments are integers with at least one big integer, both are converted to real
+  and Java `Math.pow` is used: `pow(2, 10)` is the real `1024.0`, `pow(2L, 2.5)`, `pow(2L, "3")`
+  and `pow(2L, null)` are reals. With two integers, one big (`pow(2L, 10)`), the other is first
+  converted to a big integer (a creation, `C(4 + ⌊bits/1000⌋)`) and the result is the big
+  integer power below (oracle).
 * Two big integers: exponent negative → `0` (even for base 1); exponent clamped to 2^31−1;
   exponent 0, and bases whose two's-complement bit length is ≤ 1 (−2, −1, 0, 1) are computed
   directly without size check; otherwise

@@ -493,7 +493,8 @@ Source: `SetLeekValue.java:117-400`.
 | `setUnion`, `setIntersection`, `setDifference` | `C(2(n_s + n_t))` |
 | `setDisjunction` | `C(4(n_s + n_t))` |
 | `setFilter`, `setFold`, `setSum`, `setAverage`, `setMin`, `setMax` | `C(1 + 3n)` (+ callbacks) |
-| `setIter`, `setToMap` | `C(1 + 2n)` (+ callbacks) |
+| `setIter` | `C(1 + 2n)` (+ callbacks) |
+| `setToMap` (v5) | `C(1 + 5n)` (oracle) |
 | `setToArray` (v4 and v1-3 variants) | `C(2n)` |
 | `setEvery`, `setSome` | `U(1)`, then `C(2i)` / `C(2n)` |
 

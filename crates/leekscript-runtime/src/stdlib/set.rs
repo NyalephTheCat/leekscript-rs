@@ -280,7 +280,8 @@ pub fn to_map(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
     let Some(s) = set_param(args, 0)? else {
         return Ok(Value::Map(Map::new(&ram)?));
     };
-    h.ctx().charge(1 + 2 * s.len() as i64)?;
+    // Oracle: `C(1 + 5n)`.
+    h.ctx().charge(1 + 5 * s.len() as i64)?;
     let entries = s
         .values()
         .into_iter()
