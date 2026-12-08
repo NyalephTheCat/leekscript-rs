@@ -276,6 +276,12 @@ impl<'a> Lowerer<'a> {
             funcs,
             classes,
             globals: self.an.globals.len(),
+            files: self
+                .sources
+                .files()
+                .iter()
+                .map(|f| f.name.clone())
+                .collect(),
         }
     }
 
@@ -702,6 +708,7 @@ impl<'a> Lowerer<'a> {
             if i + 1 == n
                 && let StmtKind::Expr(e) = &s.kind
             {
+                self.line(s, &mut out);
                 let (x, c) = self.expr(e);
                 out.push(Stmt::Result(x, c));
                 continue;
@@ -740,7 +747,25 @@ impl<'a> Lowerer<'a> {
         Expr::Charge(Box::new(x), cost + extra)
     }
 
+    /// The position marker of a statement (traces).
+    fn line(&self, s: &ast::Stmt, out: &mut Vec<Stmt>) {
+        let loc = self.sources.locate(s.span.start as usize);
+        out.push(Stmt::Line(loc.file as u32, loc.pos.line));
+    }
+
     fn stmt(&mut self, s: &ast::Stmt, out: &mut Vec<Stmt>) {
+        if !matches!(
+            s.kind,
+            StmtKind::Empty
+                | StmtKind::Function(_)
+                | StmtKind::Class(_)
+                | StmtKind::Include(_)
+                | StmtKind::Import(_)
+                | StmtKind::Package(_)
+                | StmtKind::Depends(_)
+        ) {
+            self.line(s, out);
+        }
         match &s.kind {
             StmtKind::Empty
             | StmtKind::Function(_)

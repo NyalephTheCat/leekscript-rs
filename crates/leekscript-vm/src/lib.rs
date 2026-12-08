@@ -333,6 +333,9 @@ pub struct TurnOutcome {
     pub error: Option<RuntimeError>,
     /// Log entries emitted during the run (debug output, logged errors), in order.
     pub logs: Vec<LogEntry>,
+    /// With [`TurnOutcome::error`]: the LeekScript trace where it was raised
+    /// (`\t▶ AI <file>, line <n>\n` per frame, innermost first).
+    pub trace: Option<String>,
 }
 
 /// Returned by [`Ai::new`] for a program that did not compile.
@@ -497,6 +500,7 @@ impl Ai {
 
     fn outcome(&mut self, r: Result<Value, RuntimeError>) -> TurnOutcome {
         self.state.reset_calls();
+        let trace = self.state.error_trace.take();
         let (result, error) = match r {
             Ok(v) => (v, None),
             Err(e) => (Value::Null, Some(e)),
@@ -505,6 +509,7 @@ impl Ai {
             result,
             ops: self.state.ctx.ops.operations(),
             ram: self.state.ctx.ram.used(),
+            trace: error.as_ref().map(|_| trace.unwrap_or_default()),
             error,
             logs: std::mem::take(&mut self.state.ctx.log.entries),
         }

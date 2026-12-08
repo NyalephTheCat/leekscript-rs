@@ -45,6 +45,8 @@ pub struct Program {
     pub classes: Vec<Class>,
     /// Number of globals.
     pub globals: usize,
+    /// Source file names, indexed like [`Stmt::Line`]'s file (traces).
+    pub files: Vec<String>,
 }
 
 /// Kind of a function body (decides the entry charges, operations §2.4).
@@ -569,6 +571,8 @@ pub struct SwitchClause {
 /// A statement.
 #[derive(Debug)]
 pub enum Stmt {
+    /// Position of the next statement: file index and 1-based line (traces, no charge).
+    Line(u32, u32),
     /// Expression statement with its post-charge.
     Expr(Expr, i64),
     /// The program's last expression: its value is the result.

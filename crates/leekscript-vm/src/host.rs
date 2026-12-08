@@ -69,6 +69,13 @@ pub trait HostVm {
     /// The declared parameter count of a function value (`None` when not a function).
     fn param_count(&mut self, f: &Value) -> Option<usize>;
 
+    /// The trace recorded where the last fatal error was raised (`\t▶ AI <file>, line
+    /// <n>\n` per frame, innermost first), taken: a host that handles the error of a
+    /// [`HostVm::call`] itself (instead of propagating it) reads it here.
+    fn take_error_trace(&mut self) -> Option<String> {
+        None
+    }
+
     /// Runs `f` with the AI as a runtime-library [`Host`] (e.g. `render::to_lstr`, which may
     /// call a `string()` method), the host lent back for the duration.
     fn with_runtime(

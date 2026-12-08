@@ -140,6 +140,10 @@ pub(crate) struct VmState {
     v1: bool,
     /// Static initialisation done.
     pub(crate) initialised: bool,
+    /// Current position (file, line) of each running LeekScript frame, outermost first.
+    lines: Vec<(u32, u32)>,
+    /// The trace at the point a fatal error was raised (taken by the outcome).
+    pub(crate) error_trace: Option<String>,
 }
 
 impl VmState {
@@ -169,6 +173,8 @@ impl VmState {
             ret_cell_pending: false,
             v1,
             initialised: false,
+            lines: Vec::new(),
+            error_trace: None,
         }
     }
 
@@ -182,6 +188,7 @@ impl VmState {
         self.arg_refs.clear();
         self.ret_cell = false;
         self.ret_cell_pending = false;
+        self.lines.clear();
     }
 
     /// The value of a named user function (identity kept across turns).
@@ -696,7 +703,10 @@ impl<'p, 'h> Vm<'p, 'h> {
         let main = &self.prog.funcs[0];
         let mut frame = Frame::new(main.slots, Rc::new(Vec::new()), Value::Null, None);
         let prog = self.prog;
-        match self.exec_block(&prog.funcs[0].body, &mut frame)? {
+        self.s.lines.push((0, 0));
+        let r = self.exec_block(&prog.funcs[0].body, &mut frame);
+        self.leave_frame(r.is_err());
+        match r? {
             Flow::Return(v) => Ok(v),
             _ => Ok(Value::Null),
         }
@@ -716,8 +726,40 @@ impl<'p, 'h> Vm<'p, 'h> {
         self.s.ctx.charge(n)
     }
 
+    /// Pops the current frame's position; on an error, records the trace first (innermost
+    /// frame first) unless an inner frame already did.
+    fn leave_frame(&mut self, error: bool) {
+        if error && self.s.error_trace.is_none() {
+            self.s.error_trace = Some(self.trace_text());
+        }
+        self.s.lines.pop();
+    }
+
+    /// `\t▶ AI <file>, line <n>\n` per frame with a known position, innermost first.
+    fn trace_text(&self) -> String {
+        let mut out = String::new();
+        for &(file, line) in self.s.lines.iter().rev() {
+            if line == 0 {
+                continue;
+            }
+            let name = self
+                .prog
+                .files
+                .get(file as usize)
+                .map_or("", String::as_str);
+            out.push_str(&format!("\t\u{25b6} AI {name}, line {line}\n"));
+        }
+        out
+    }
+
     fn exec(&mut self, s: &Stmt, f: &mut Frame) -> R<Flow> {
         match s {
+            Stmt::Line(file, line) => {
+                if let Some(top) = self.s.lines.last_mut() {
+                    *top = (*file, *line);
+                }
+                Ok(Flow::Normal)
+            }
             Stmt::Expr(e, cost) => {
                 self.eval(e, f)?;
                 if *cost > 0 {
@@ -3321,9 +3363,11 @@ impl<'p, 'h> Vm<'p, 'h> {
         let saved_ctor = std::mem::replace(&mut self.s.in_ctor, ctor);
         // Deep LeekScript recursion: grow the native stack on demand (bounded by the
         // `max_depth` limit, after which STACKOVERFLOW is raised).
+        self.s.lines.push((0, 0));
         let r = stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
             self.exec_block(&func.body, &mut frame)
         });
+        self.leave_frame(r.is_err());
         self.s.in_ctor = saved_ctor;
         self.s.depth -= 1;
         if self.s.v1 {
@@ -3644,6 +3688,16 @@ impl Host for Vm<'_, '_> {
         &mut self.s.ctx
     }
 
+    fn trace(&mut self) -> String {
+        self.trace_text()
+    }
+
+    fn source_position(&mut self) -> Option<(i64, String)> {
+        let &(file, line) = self.s.lines.iter().rev().find(|l| l.1 != 0)?;
+        let name = self.prog.files.get(file as usize)?.clone();
+        Some((i64::from(line), name))
+    }
+
     fn returned_cell(&mut self) -> bool {
         self.s.ret_cell
     }
@@ -3813,6 +3867,10 @@ impl HostVm for Vm<'_, '_> {
 
     fn param_count(&mut self, f: &Value) -> Option<usize> {
         Host::param_count(self, f)
+    }
+
+    fn take_error_trace(&mut self) -> Option<String> {
+        self.s.error_trace.take()
     }
 
     fn with_runtime(
