@@ -1,5 +1,13 @@
 //! LeekScript lowering and reference interpreter (unofficial, clean-room), for language
-//! versions 4 and 5.
+//! versions 1 to 5.
+//!
+//! Versions 1–3 (`docs/spec/legacy.md`) are selected at lowering time: legacy array
+//! literals, loose `==`, v1 division and `^=`, and the v1 cell model expressed as explicit
+//! IR operations — [`ir::Expr::Copy`] / [`ir::Expr::CopyResult`] where a value read from a
+//! cell is stored into another cell, [`ir::Expr::CellReturn`] / [`ir::Expr::PassReturn`]
+//! for functions returning a cell, [`ir::Expr::RefArg`] for arguments passed with their
+//! cell (aliased by `@` parameters) and [`ir::Expr::Alias`]. Version 4/5 programs never
+//! contain these nodes.
 //!
 //! Pipeline: [`leekscript_syntax::parse`] → [`leekscript_analysis::analyze`] → lowering to
 //! [`ir::Program`] (resolved slots, typed conversions, static operation charges attached to

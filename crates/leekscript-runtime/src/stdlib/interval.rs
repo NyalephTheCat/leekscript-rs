@@ -7,7 +7,7 @@ use crate::convert::{bound_to_real, real};
 use crate::ctx::{Host, log_error};
 use crate::error::{ErrorCode, RuntimeError};
 use crate::operators::interval_contains;
-use crate::value::{Array, Bounds, Interval, Set, Value};
+use crate::value::{Bounds, Interval, Set, Value};
 
 use super::{arg, interval_param};
 
@@ -355,11 +355,10 @@ fn to_array_impl(h: &mut dyn Host, i: &Rc<Interval>, step: &Value) -> Result<Val
     let Some(items) = elements(h, i, step, false)? else {
         return Ok(Value::Null);
     };
-    let ram = h.ctx().ram.clone();
     let n = items.len() as i64;
-    let a = Array::from_vec(&ram, items)?;
+    let a = crate::legacy::list(h, items)?;
     h.ctx().charge(2 * n)?;
-    Ok(Value::Array(a))
+    Ok(a)
 }
 
 fn to_set_impl(h: &mut dyn Host, i: &Rc<Interval>, step: &Value) -> Result<Value, RuntimeError> {

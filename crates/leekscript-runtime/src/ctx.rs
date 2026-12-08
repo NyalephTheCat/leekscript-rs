@@ -8,8 +8,9 @@ use crate::error::{ErrorCode, Log, LogEntry, LogLevel, RuntimeError};
 use crate::random::JavaRandom;
 use crate::value::{BuiltinClass, ClassDef, Value};
 
-/// A LeekScript language version. This crate implements versions 4 and 5; the value is kept
-/// open so that v1–v3 behaviour can be added later where the runtime gates on it.
+/// A LeekScript language version (1 to 5). Versions 1–3 use legacy arrays
+/// ([`crate::legacy`]) and the legacy library implementations; version 1 also prints reals
+/// in the fr_FR `DecimalFormat` form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Version(pub u8);
 
@@ -95,7 +96,7 @@ impl BuiltinClasses {
             Value::Real(_) => BuiltinClass::Real,
             Value::Big(_) => BuiltinClass::BigInteger,
             Value::Str(_) => BuiltinClass::String,
-            Value::Array(_) => BuiltinClass::Array,
+            Value::Array(_) | Value::Legacy(_) => BuiltinClass::Array,
             Value::Map(_) => BuiltinClass::Map,
             Value::Set(_) => BuiltinClass::Set,
             Value::Interval(_) => BuiltinClass::Interval,
@@ -173,6 +174,39 @@ pub trait Host {
     /// value) with positional arguments, paying its entry charges (operations §3.13).
     /// Missing parameters get their defaults; extra arguments are ignored (stdlib §1.7).
     fn call(&mut self, f: &Value, args: &[Value]) -> Result<Value, RuntimeError>;
+
+    /// The declared parameter count of a function value (legacy callbacks dispatch on it);
+    /// `None` when unknown.
+    fn param_count(&mut self, f: &Value) -> Option<usize> {
+        if let Value::Function(func) = f
+            && let crate::value::FunctionName::System(name) = func.name
+        {
+            return crate::stdlib::FUNCTIONS
+                .iter()
+                .find(|d| d.name == name)
+                .map(|d| d.max_args);
+        }
+        None
+    }
+
+    /// v1: calls `f` with `args` where `args[index]` is passed as a cell: the element `key`
+    /// of `array` when given (an `@` parameter aliases the element), else a fresh cell
+    /// (a plain parameter copies it, an `@` parameter takes it for free).
+    fn call_element(
+        &mut self,
+        f: &Value,
+        args: &[Value],
+        index: usize,
+        element: Option<(&std::rc::Rc<crate::legacy::LegacyArray>, &Value)>,
+    ) -> Result<Value, RuntimeError> {
+        let _ = (index, element);
+        self.call(f, args)
+    }
+
+    /// v1: whether the last user function call returned a cell (legacy spec §4.4).
+    fn returned_cell(&mut self) -> bool {
+        false
+    }
 
     /// Calls the 0-argument `string()` method of a class instance if its class (or an
     /// ancestor) declares one; `Ok(None)` otherwise (semantics §5.4).

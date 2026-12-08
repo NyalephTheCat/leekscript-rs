@@ -10,7 +10,7 @@ use num_traits::Signed;
 use crate::ctx::{Host, log_error};
 use crate::error::{ErrorCode, RuntimeError};
 use crate::lstr::{LStr, push_str};
-use crate::numfmt::real_to_string;
+use crate::numfmt::{real_to_string, real_to_string_v1};
 use crate::value::{Bounds, Value};
 
 /// Maximum length of a string built by concatenation helpers, `join`, `string`, JSON.
@@ -81,10 +81,15 @@ pub fn int_to_string(h: &mut dyn Host, i: i64) -> Result<String, RuntimeError> {
     Ok(i.to_string())
 }
 
-/// Real rendering, charging `U(3)`.
+/// Real rendering, charging `U(3)` (v1: the fr_FR `DecimalFormat` form, legacy spec §5.1).
 pub fn real_to_lstring(h: &mut dyn Host, r: f64) -> String {
-    h.ctx().charge_unchecked(3);
-    real_to_string(r)
+    let ctx = h.ctx();
+    ctx.charge_unchecked(3);
+    if ctx.version.0 == 1 {
+        real_to_string_v1(r)
+    } else {
+        real_to_string(r)
+    }
 }
 
 /// Java `BigInteger.bitLength()` (two's complement, sign excluded).
@@ -189,6 +194,26 @@ fn render_into(
                     push_str(buf, ", ");
                 }
                 render_child(h, e, Mode::Export, buf, visited)?;
+                check_cap(buf)?;
+            }
+            buf.push(b']' as u16);
+        }
+        // Legacy spec §3.8: `[v, …]` when the keys are 0..n−1 in order, else `[k : v, …]`;
+        // keys and values follow the mode (raw in the internal form).
+        Value::Legacy(a) => {
+            let entries = a.entries();
+            h.ctx().charge(1 + 2 * entries.len() as i64)?;
+            let in_order = a.is_in_order();
+            buf.push(b'[' as u16);
+            for (i, (k, val)) in entries.iter().enumerate() {
+                if i > 0 {
+                    push_str(buf, ", ");
+                }
+                if !in_order {
+                    render_child(h, k, mode, buf, visited)?;
+                    push_str(buf, " : ");
+                }
+                render_child(h, val, mode, buf, visited)?;
                 check_cap(buf)?;
             }
             buf.push(b']' as u16);

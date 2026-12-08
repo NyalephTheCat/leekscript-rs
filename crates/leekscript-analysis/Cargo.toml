@@ -1,6 +1,6 @@
 [package]
 name = "leekscript-analysis"
-description = "LeekScript name resolution, static types and analysis diagnostics (v4 and v5) (unofficial)"
+description = "LeekScript name resolution, static types and analysis diagnostics (v1 to v5) (unofficial)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,6 +1,7 @@
 //! Java-exact number formatting and parsing.
 //!
 //! * `Double.toString` (JDK ≥ 19 algorithm, semantics §5.2),
+//! * the version 1 real rendering (`DecimalFormat` fr_FR `#,##0.###`, `legacy.md` §5.1),
 //! * the number syntax predicates `isInt` / `isLong` / `isReal` and the corresponding parsers
 //!   (`Integer.parseInt`, `Long.parseLong`, `Double.parseDouble`, semantics §3.6),
 //! * correctly rounded conversion of arbitrary-precision integers to `f64`.
@@ -206,6 +207,148 @@ pub fn real_to_string(x: f64) -> String {
         return if x > 0.0 { "∞" } else { "-∞" }.to_string();
     }
     java_double_to_string(x)
+}
+
+/// Maximum number of fraction digits printed by [`real_to_string_v1`].
+const V1_MAX_FRACTION_DIGITS: i32 = 3;
+
+/// Grouping separator of the fr_FR locale (U+202F NARROW NO-BREAK SPACE).
+const V1_GROUPING_SEPARATOR: char = '\u{202F}';
+
+/// The shortest decimal digits of a positive double with their position and how they relate to
+/// the exact binary value, as a `java.text.DigitList` holds them.
+struct DigitList {
+    /// Significant digits, without leading or trailing zeros.
+    digits: Vec<u8>,
+    /// Position of the decimal point: the value is `0.d1d2… × 10^decimal_at`.
+    decimal_at: i32,
+    /// The digits are above the exact value (the shortest conversion rounded up).
+    rounded_up: bool,
+    /// The digits are exactly the binary value.
+    exact: bool,
+}
+
+impl DigitList {
+    fn new(x: f64) -> Self {
+        let (digits, e) = shortest_digits(x);
+        let scale = e - digits.len() as i32 + 1;
+        let (num, den) = scaled(x, scale);
+        let decimal = digits_to_biguint(&digits) * den;
+        DigitList {
+            decimal_at: e + 1,
+            rounded_up: decimal > num,
+            exact: decimal == num,
+            digits,
+        }
+    }
+
+    /// `DigitList.shouldRoundUp` for HALF_EVEN, at digit index `pos`.
+    fn should_round_up(&self, pos: usize) -> bool {
+        let Some(&digit) = self.digits.get(pos) else {
+            return false;
+        };
+        match digit.cmp(&5) {
+            Ordering::Greater => true,
+            Ordering::Less => false,
+            Ordering::Equal if pos + 1 < self.digits.len() => {
+                self.digits[pos + 1..].iter().any(|&d| d != 0)
+            }
+            Ordering::Equal if self.rounded_up => false,
+            Ordering::Equal if !self.exact => true,
+            Ordering::Equal => pos > 0 && self.digits[pos - 1] % 2 == 1,
+        }
+    }
+
+    /// Rounds to `max_fraction` digits after the decimal point (fixed-point `DigitList.set`).
+    fn round_fixed(&mut self, max_fraction: i32) {
+        if -self.decimal_at > max_fraction {
+            self.digits.clear();
+            return;
+        }
+        if -self.decimal_at == max_fraction {
+            if self.should_round_up(0) {
+                self.digits = vec![1];
+                self.decimal_at += 1;
+            } else {
+                self.digits.clear();
+            }
+            return;
+        }
+        let pos = (max_fraction + self.decimal_at) as usize;
+        if pos >= self.digits.len() {
+            return;
+        }
+        let up = self.should_round_up(pos);
+        self.digits.truncate(pos);
+        if up {
+            // Propagate the carry; an all-nines prefix becomes a single `1` one place higher.
+            while let Some(&9) = self.digits.last() {
+                self.digits.pop();
+            }
+            match self.digits.last_mut() {
+                Some(d) => *d += 1,
+                None => {
+                    self.digits.push(1);
+                    self.decimal_at += 1;
+                }
+            }
+        }
+        while self.digits.last() == Some(&0) {
+            self.digits.pop();
+        }
+    }
+}
+
+/// LeekScript real rendering in version 1: Java `DecimalFormat` with the fr_FR default pattern
+/// `#,##0.###` (semantics `legacy.md` §5.1).
+///
+/// At most 3 fraction digits (HALF_EVEN rounding of the shortest decimal digits, ties decided by
+/// the exact binary value), trailing zeros removed, `,` as decimal separator, the integer part
+/// grouped by 3 digits with U+202F, no exponent notation (digits beyond the shortest
+/// representation are zeros), `-0` for negative values that round to zero, `NaN`, `∞`, `-∞`.
+pub fn real_to_string_v1(x: f64) -> String {
+    if x.is_nan() {
+        return "NaN".to_string();
+    }
+    let mut out = String::new();
+    if x.is_sign_negative() {
+        out.push('-');
+    }
+    if x.is_infinite() {
+        out.push('∞');
+        return out;
+    }
+    let mut list = if x == 0.0 {
+        DigitList {
+            digits: Vec::new(),
+            decimal_at: 0,
+            rounded_up: false,
+            exact: true,
+        }
+    } else {
+        DigitList::new(x.abs())
+    };
+    list.round_fixed(V1_MAX_FRACTION_DIGITS);
+    let ch = |d: u8| (b'0' + d) as char;
+    let int_len = list.decimal_at.max(0) as usize;
+    if int_len == 0 || list.digits.is_empty() {
+        out.push('0');
+    } else {
+        for i in 0..int_len {
+            if i > 0 && (int_len - i).is_multiple_of(3) {
+                out.push(V1_GROUPING_SEPARATOR);
+            }
+            out.push(ch(list.digits.get(i).copied().unwrap_or(0)));
+        }
+    }
+    if list.digits.len() > int_len {
+        out.push(',');
+        for _ in list.decimal_at..0 {
+            out.push('0');
+        }
+        out.extend(list.digits[int_len..].iter().map(|&d| ch(d)));
+    }
+    out
 }
 
 /// Zero code points of the BMP decimal-digit blocks accepted by Java `Character.digit(c, 10)`.
@@ -455,6 +598,108 @@ mod tests {
             "9.223372036854776E18"
         );
         assert_eq!(real_to_string(f64::NEG_INFINITY), "-∞");
+    }
+
+    /// `real_to_string_v1` with `_` standing for U+202F.
+    fn v1(x: f64) -> String {
+        real_to_string_v1(x).replace('\u{202F}', "_")
+    }
+
+    #[test]
+    fn formats_v1_special_values() {
+        assert_eq!(v1(f64::NAN), "NaN");
+        assert_eq!(v1(f64::INFINITY), "∞");
+        assert_eq!(v1(f64::NEG_INFINITY), "-∞");
+        assert_eq!(v1(0.0), "0");
+        assert_eq!(v1(-0.0), "-0");
+        assert_eq!(v1(5.0), "5");
+        assert_eq!(v1(1e-10), "0");
+        assert_eq!(v1(-1e-10), "-0");
+        assert_eq!(v1(-0.0004), "-0");
+        assert_eq!(v1(-0.0005), "-0,001");
+        assert_eq!(v1(5e-324), "0");
+        assert_eq!(v1(1.5e-3), "0,002");
+        assert_eq!(v1(std::f64::consts::PI), "3,142");
+        assert_eq!(v1(1.21), "1,21");
+        assert_eq!(v1(-0.5), "-0,5");
+        assert_eq!(v1(1e3), "1_000");
+        assert_eq!(real_to_string_v1(1e3), "1\u{202F}000");
+    }
+
+    #[test]
+    fn formats_v1_large_values_without_exponent() {
+        assert_eq!(v1(1e20), "100_000_000_000_000_000_000");
+        assert_eq!(v1(1e22), "10_000_000_000_000_000_000_000");
+        assert_eq!(v1(2f64.powi(70)), "1_180_591_620_717_411_300_000");
+        assert_eq!(v1(12345678901234567890.0), "12_345_678_901_234_567_000");
+        assert_eq!(v1(2.82879384806159e17), "282_879_384_806_159_000");
+        assert_eq!(v1(-17179869184.0), "-17_179_869_184");
+        assert_eq!(v1(1.3520384766386751e19), "13_520_384_766_386_751_000");
+        assert_eq!(v1(123456789.123456), "123_456_789,123");
+        assert_eq!(v1(9999999.9995), "10_000_000");
+        assert_eq!(v1(999999999999.9995), "1_000_000_000_000");
+        let max = v1(f64::MAX);
+        assert!(max.starts_with("179_769_313_486_231_570_000_"));
+        assert_eq!(max.len(), 309 + 102);
+    }
+
+    #[test]
+    fn rounds_v1_ties_like_the_oracle() {
+        let cases = [
+            (0.0005, "0,001"),
+            (0.0015, "0,002"),
+            (0.0025, "0,003"),
+            (0.0035, "0,004"),
+            (0.0045, "0,004"),
+            (0.0625, "0,062"),
+            (0.1875, "0,188"),
+            (1.0005, "1"),
+            (2.0005, "2,001"),
+            (3.0005, "3,001"),
+            (9.9995, "9,999"),
+            (10.0005, "10,001"),
+            (99.9995, "99,999"),
+            (100.0005, "100,001"),
+            (999.9995, "1_000"),
+            (1.0015, "1,002"),
+            (0.9995, "1"),
+            (0.0009995, "0,001"),
+            (0.5225, "0,522"),
+            (737913873.1515, "737_913_873,151"),
+            (63921357.9815, "63_921_357,981"),
+            (8588116.6875, "8_588_116,688"),
+            (-2243530591.5625, "-2_243_530_591,562"),
+            (-0.0625, "-0,062"),
+        ];
+        for (x, want) in cases {
+            assert_eq!(v1(x), want, "{x:?}");
+        }
+    }
+
+    #[test]
+    fn rounds_v1_shortest_digits_not_exact_value() {
+        // The JDK rounds the shortest decimal digits, not the exact binary value.
+        let cases = [
+            (1125899906976628.8, "1_125_899_906_976_628,8"),
+            (140737488376556.3, "140_737_488_376_556,3"),
+            (140737488366401.84, "140_737_488_366_401,84"),
+            (38369565.3203125, "38_369_565,32"),
+            (842708.9994999998, "842_708,999"),
+            (-7107.012500000003, "-7_107,013"),
+            (183975037.51850003, "183_975_037,519"),
+            (26074702842.899696, "26_074_702_842,9"),
+            (-996468584.1194999, "-996_468_584,119"),
+            (-0.25550000000000017, "-0,256"),
+            (-15592.595134782963, "-15_592,595"),
+            (0.0009765625, "0,001"),
+            (0.0007055336541533815, "0,001"),
+            (-0.0007834919129214595, "-0,001"),
+            (5.591696898322422e-05, "0"),
+            (0.1 + 0.2, "0,3"),
+        ];
+        for (x, want) in cases {
+            assert_eq!(v1(x), want, "{x:?}");
+        }
     }
 
     #[test]

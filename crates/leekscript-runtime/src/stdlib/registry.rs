@@ -5,6 +5,7 @@ use std::f64::consts;
 
 use crate::value::Value;
 
+use super::legacy as lg;
 use super::{FnDef, NativeFn, Receiver, array, interval, map, number, set, string, system, value};
 
 const fn f(name: &'static str, min: usize, max: usize, cost: i64, imp: NativeFn) -> FnDef {
@@ -21,16 +22,18 @@ const fn f(name: &'static str, min: usize, max: usize, cost: i64, imp: NativeFn)
         alias: None,
         imp: Some(imp),
         value_imp: None,
+        legacy: None,
     }
 }
 
-/// A v1–3-only function not implemented by this crate (legacy arrays).
+/// A v1–3-only function (legacy arrays).
 const fn legacy(
     name: &'static str,
     min: usize,
     max: usize,
     cost: i64,
     replacement: Option<&'static str>,
+    imp: NativeFn,
 ) -> FnDef {
     FnDef {
         name,
@@ -43,8 +46,9 @@ const fn legacy(
         receiver: None,
         free_v5: true,
         alias: None,
-        imp: None,
+        imp: Some(imp),
         value_imp: None,
+        legacy: None,
     }
 }
 
@@ -90,6 +94,10 @@ impl FnDef {
     }
     const fn cls(self, class: &'static str) -> Self {
         self.on(class, None, true)
+    }
+    const fn leg(mut self, imp: NativeFn) -> Self {
+        self.legacy = Some(imp);
+        self
     }
     const fn via_value(mut self, imp: NativeFn) -> Self {
         self.value_imp = Some(imp);
@@ -169,16 +177,22 @@ pub static FUNCTIONS: &[FnDef] = &[
     f("codePointAt", 1, 2, 1, string::code_point_at_fn).strf(),
     f("fromCodePoint", 1, 1, 6, string::from_code_point).on("String", None, false),
     // Array (v4+ arrays)
-    f("count", 1, 1, 1, array::count).arr(),
-    f("isEmpty", 1, 1, 2, array::is_empty).arr(),
-    f("push", 2, 2, 2, array::push).arr(),
-    f("pushAll", 2, 2, 0, array::push_all).arr(),
-    f("unshift", 2, 2, 0, array::unshift).arr(),
-    f("insert", 3, 3, 0, array::insert).arr(),
-    f("pop", 1, 1, 2, array::pop).arr(),
-    f("shift", 1, 1, 0, array::shift).arr(),
-    f("remove", 2, 2, 0, array::remove).arr(),
-    f("removeElement", 2, 2, 0, array::remove_element).arr(),
+    f("count", 1, 1, 1, array::count).arr().leg(lg::count),
+    f("isEmpty", 1, 1, 2, array::is_empty)
+        .arr()
+        .leg(lg::is_empty),
+    f("push", 2, 2, 2, array::push).arr().leg(lg::push),
+    f("pushAll", 2, 2, 0, array::push_all)
+        .arr()
+        .leg(lg::push_all),
+    f("unshift", 2, 2, 0, array::unshift).arr().leg(lg::unshift),
+    f("insert", 3, 3, 0, array::insert).arr().leg(lg::insert),
+    f("pop", 1, 1, 2, array::pop).arr().leg(lg::pop),
+    f("shift", 1, 1, 0, array::shift).arr().leg(lg::shift),
+    f("remove", 2, 2, 0, array::remove).arr().leg(lg::remove),
+    f("removeElement", 2, 2, 0, array::remove_element)
+        .arr()
+        .leg(lg::remove_element),
     f("arrayRemoveAll", 2, 2, 0, array::remove_all)
         .arr()
         .since(4)
@@ -187,20 +201,29 @@ pub static FUNCTIONS: &[FnDef] = &[
         .arr()
         .since(4)
         .alias("clear"),
-    f("fill", 2, 3, 0, array::fill).arr(),
-    f("reverse", 1, 1, 0, array::reverse).arr(),
-    f("sort", 1, 2, 0, array::sort).arr(),
-    f("shuffle", 1, 1, 0, array::shuffle).arr(),
+    f("fill", 2, 3, 0, array::fill).arr().leg(lg::fill),
+    f("reverse", 1, 1, 0, array::reverse).arr().leg(lg::reverse),
+    f("sort", 1, 2, 0, array::sort).arr().leg(lg::sort),
+    f("shuffle", 1, 1, 0, array::shuffle).arr().leg(lg::shuffle),
     f("arraySort", 1, 2, 0, array::array_sort)
         .arr()
+        .leg(lg::array_sort)
         .alias("sorted"),
-    f("search", 2, 3, 0, array::search).arr(),
-    f("inArray", 2, 2, 0, array::in_array).arr(),
-    f("join", 2, 2, 0, array::join).arr(),
-    f("sum", 1, 1, 0, array::sum).arr(),
-    f("average", 1, 1, 0, array::average).arr(),
-    f("arrayMin", 1, 1, 0, array::array_min).arr().alias("min"),
-    f("arrayMax", 1, 1, 0, array::array_max).arr().alias("max"),
+    f("search", 2, 3, 0, array::search).arr().leg(lg::search),
+    f("inArray", 2, 2, 0, array::in_array)
+        .arr()
+        .leg(lg::in_array),
+    f("join", 2, 2, 0, array::join).arr().leg(lg::join),
+    f("sum", 1, 1, 0, array::sum).arr().leg(lg::sum),
+    f("average", 1, 1, 0, array::average).arr().leg(lg::average),
+    f("arrayMin", 1, 1, 0, array::array_min)
+        .arr()
+        .leg(lg::array_min)
+        .alias("min"),
+    f("arrayMax", 1, 1, 0, array::array_max)
+        .arr()
+        .leg(lg::array_max)
+        .alias("max"),
     f("arraySlice", 2, 4, 0, array::slice)
         .arr()
         .since(4)
@@ -211,10 +234,15 @@ pub static FUNCTIONS: &[FnDef] = &[
         .alias("get"),
     f("arrayConcat", 2, 2, 0, array::concat)
         .arr()
+        .leg(lg::array_concat)
         .alias("concat"),
-    f("arrayMap", 2, 2, 0, array::map).arr().alias("map"),
+    f("arrayMap", 2, 2, 0, array::map)
+        .arr()
+        .leg(lg::array_map)
+        .alias("map"),
     f("arrayFilter", 2, 2, 0, array::filter)
         .arr()
+        .leg(lg::array_filter)
         .alias("filter"),
     f("arrayFind", 2, 2, 0, array::find)
         .arr()
@@ -228,18 +256,25 @@ pub static FUNCTIONS: &[FnDef] = &[
         .arr()
         .since(4)
         .alias("every"),
-    f("arrayIter", 2, 2, 0, array::iter).arr().alias("iter"),
+    f("arrayIter", 2, 2, 0, array::iter)
+        .arr()
+        .leg(lg::array_iter)
+        .alias("iter"),
     f("arrayFoldLeft", 3, 3, 0, array::fold_left)
         .arr()
+        .leg(lg::fold_left)
         .alias("foldLeft"),
     f("arrayFoldRight", 3, 3, 0, array::fold_right)
         .arr()
+        .leg(lg::fold_right)
         .alias("foldRight"),
     f("arrayPartition", 2, 2, 0, array::partition)
         .arr()
+        .leg(lg::array_partition)
         .alias("partition"),
     f("arrayFlatten", 1, 2, 0, array::flatten)
         .arr()
+        .leg(lg::array_flatten)
         .alias("flatten"),
     f("arrayRandom", 1, 2, 0, array::random)
         .arr()
@@ -262,11 +297,11 @@ pub static FUNCTIONS: &[FnDef] = &[
         .since(4)
         .alias("rotate"),
     f("arrayToSet", 1, 1, 0, array::to_set).arr().alias("toSet"),
-    legacy("subArray", 3, 3, 0, Some("arraySlice")),
-    legacy("assocSort", 1, 2, 0, None),
-    legacy("keySort", 1, 2, 0, None),
-    legacy("removeKey", 2, 2, 0, Some("mapRemove")),
-    legacy("assocReverse", 1, 1, 0, None),
+    legacy("subArray", 3, 3, 0, Some("arraySlice"), lg::sub_array),
+    legacy("assocSort", 1, 2, 0, None, lg::assoc_sort),
+    legacy("keySort", 1, 2, 0, None, lg::key_sort),
+    legacy("removeKey", 2, 2, 0, Some("mapRemove"), lg::remove_key),
+    legacy("assocReverse", 1, 1, 0, None, lg::assoc_reverse),
     // Map (v4+)
     f("mapSize", 1, 1, 1, map::size).mapf().alias("size"),
     f("mapIsEmpty", 1, 1, 2, map::is_empty)

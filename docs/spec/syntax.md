@@ -1099,9 +1099,10 @@ ObjectLit   ::= '{' ( Ident ':' Expr [','] )* '}'                            (* 
    or `[`; `:` → **fatal** `ASSOCIATIVE_ARRAY`, `,` → **fatal** `SIMPLE_ARRAY`, else **fatal**
    `PARENTHESIS_EXPECTED_AFTER_PARAMETERS` (sic). An interval starting with `]` and a bound needs
    `..` after it (else error `DOT_DOT_EXPECTED` at the `]`). The upper bound is read in interval
-   mode: a `[` there closes the interval unless it is adjacent to a non-empty index whose
-   matching `]` is followed by `]` or `[` with no `,`/`;`/statement keyword inside
-   (`[t[0]..t[1]]`, `[0..t[i][`) (`WordCompiler.java:179-209`). Closed infinite ends are an
+   mode: a `[` there closes the interval unless it is adjacent to the previous token and to
+   the next one and opens a non-empty index whose matching `]` is followed by `]` or `[` with
+   no `,`/`;`/statement keyword inside (`[t[0]..t[1]]`, `[0..t[i][`; oracle: `[[0..n[ t][0]`
+   closes at `[ `, `[0..a[ 1]]` is a parse error) (`WordCompiler.java:179-209`). Closed infinite ends are an
    analysis error (`INTERVAL_INFINITE_CLOSED`, §9).
 4. Sets: `<` in the operand state; elements read in set mode (a bare `>` ends an element;
    `>=` and others do not); `a..b` items are integer ranges; element starting with `)`/`}`/`;` →

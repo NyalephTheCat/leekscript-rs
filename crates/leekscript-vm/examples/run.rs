@@ -1,4 +1,4 @@
-//! Runs a snippet: `cargo run -p leekscript-vm --example run -- [5] [strict] 'code'`.
+//! Runs a snippet: `cargo run -p leekscript-vm --example run -- [1|2|3|4|5] [strict] 'code'`.
 
 use leekscript_syntax::Version;
 use leekscript_vm::{RunOptions, run};
@@ -8,6 +8,10 @@ fn main() {
     let mut options = RunOptions::default();
     while let Some(a) = args.first() {
         match a.as_str() {
+            "1" => options.version = Version::V1,
+            "2" => options.version = Version::V2,
+            "3" => options.version = Version::V3,
+            "4" => options.version = Version::V4,
             "5" => options.version = Version::V5,
             "strict" => options.strict = true,
             _ => break,

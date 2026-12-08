@@ -53,6 +53,9 @@ pub struct Param {
     pub default: Option<(Expr, i64)>,
     /// `@p` on a named-function parameter: the argument is shallow-copied on entry.
     pub copy: bool,
+    /// v1 `@p`: the parameter aliases the caller's variable or element (legacy spec §4.2);
+    /// a plain v1 parameter receives a copy instead.
+    pub by_ref: bool,
 }
 
 /// A function body.
@@ -255,6 +258,14 @@ pub enum BinOp {
     Eq,
     /// `!=` / `!==`.
     Ne,
+    /// v1–3 `==`: loose equality.
+    LooseEq,
+    /// v1–3 `!=`.
+    LooseNe,
+    /// v1 `/`: division by zero logs and yields null.
+    DivV1,
+    /// v1 `%` on operands not statically integers: modulo by zero logs and yields null.
+    ModV1,
     /// `xor`.
     Xor,
     /// `in`.
@@ -294,6 +305,10 @@ pub enum AssignOp {
     BitOr,
     /// `^=`.
     BitXor,
+    /// v1 `/=` on a variable (division by zero logs and yields null).
+    DivV1,
+    /// v1 `%=` on a variable.
+    ModV1,
 }
 
 /// Interval kind decided at compile time (semantics §7.4.1).
@@ -393,6 +408,10 @@ pub enum Expr {
     Array(Vec<Expr>),
     /// Map literal.
     Map(Vec<(Expr, Expr)>),
+    /// Legacy array literal `[e, …]` (v1–3).
+    LegacyArray(Vec<Expr>),
+    /// Legacy key/value literal `[k : v, …]` (v1–3).
+    LegacyMap(Vec<(Expr, Expr)>),
     /// Set literal.
     Set(Vec<SetElem>),
     /// Interval literal.
@@ -469,6 +488,25 @@ pub enum Expr {
     Match(Box<Expr>, Vec<(Option<Vec<Expr>>, Expr)>),
     /// `<<<`: evaluates to the left operand only.
     Left(Box<Expr>),
+    /// v1 copy of a value read from a cell (legacy spec §4.2): legacy arrays deeply, sets
+    /// one level.
+    Copy(Box<Expr>),
+    /// v1 copy of a user-function result when the callee returned a cell.
+    CopyResult(Box<Expr>),
+    /// v1 `x = @y` where `x` is a captured variable and `y` a local of the current frame:
+    /// both names now share `x`'s cell (legacy spec §4.2, alias).
+    Alias(Box<Place>, usize),
+    /// v1 element write on a typed (`Array` / `Map`) variable: a null value is the fatal
+    /// `IMPOSSIBLE_CAST(null, type)` (legacy spec §4.6).
+    TypedTarget(Box<Expr>, &'static str),
+    /// v1 `return <cell>`: the function returns the cell (its caller may copy it).
+    CellReturn(Box<Expr>),
+    /// v1 `return <call>`: the function returns whatever the callee returned (a cell or
+    /// a plain value).
+    PassReturn(Box<Expr>),
+    /// v1 argument that is a variable or an element: passed with its cell so that an `@`
+    /// parameter aliases it.
+    RefArg(Box<Place>),
 }
 
 /// A `switch` lowering (operations §2.5).
@@ -574,6 +612,8 @@ pub enum Stmt {
         decl_cost: i64,
         /// Cells to create for boxed declared loop variables.
         fresh_boxes: Vec<usize>,
+        /// Charge per element (1, plus v1 loop-variable cells).
+        elem_cost: i64,
         /// Body.
         body: Vec<Stmt>,
     },

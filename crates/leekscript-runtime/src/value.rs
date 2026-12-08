@@ -102,6 +102,8 @@ pub enum Value {
     Array(Rc<Array>),
     /// An insertion-ordered map (v4+).
     Map(Rc<Map>),
+    /// A legacy array (v1–3): ordered hash with integer and string keys.
+    Legacy(Rc<crate::legacy::LegacyArray>),
     /// An insertion-ordered set.
     Set(Rc<Set>),
     /// An integer or real interval.
@@ -127,6 +129,7 @@ impl fmt::Debug for Value {
             Value::Str(s) => write!(f, "{s:?}"),
             Value::Array(a) => write!(f, "<array len={}>", a.len()),
             Value::Map(m) => write!(f, "<map len={}>", m.len()),
+            Value::Legacy(a) => write!(f, "<legacy array len={}>", a.len()),
             Value::Set(s) => write!(f, "<set len={}>", s.len()),
             Value::Interval(i) => write!(f, "<interval {:?}>", i),
             Value::Object(o) => write!(f, "<object fields={}>", o.len()),
@@ -171,7 +174,7 @@ impl Value {
             Value::Bool(_) => TYPE_BOOLEAN,
             Value::Int(_) | Value::Real(_) | Value::Big(_) => TYPE_NUMBER,
             Value::Str(_) => TYPE_STRING,
-            Value::Array(_) => TYPE_ARRAY,
+            Value::Array(_) | Value::Legacy(_) => TYPE_ARRAY,
             Value::Function(_) => TYPE_FUNCTION,
             Value::Class(_) => TYPE_CLASS,
             Value::Object(_) | Value::Instance(_) => TYPE_OBJECT,
@@ -190,7 +193,7 @@ impl Value {
             Value::Real(_) => "real".into(),
             Value::Big(_) => "big_integer".into(),
             Value::Str(_) => "string".into(),
-            Value::Array(_) => "Array".into(),
+            Value::Array(_) | Value::Legacy(_) => "Array".into(),
             Value::Map(_) => "Map".into(),
             Value::Set(_) => "Set".into(),
             Value::Interval(i) => match i.bounds {
@@ -219,7 +222,12 @@ impl Value {
     pub fn is_container(&self) -> bool {
         matches!(
             self,
-            Value::Array(_) | Value::Map(_) | Value::Set(_) | Value::Object(_) | Value::Instance(_)
+            Value::Array(_)
+                | Value::Map(_)
+                | Value::Set(_)
+                | Value::Object(_)
+                | Value::Instance(_)
+                | Value::Legacy(_)
         )
     }
 
@@ -229,6 +237,7 @@ impl Value {
         match self {
             Value::Array(a) => Some(Rc::as_ptr(a) as *const u8 as usize),
             Value::Map(m) => Some(Rc::as_ptr(m) as *const u8 as usize),
+            Value::Legacy(a) => Some(Rc::as_ptr(a) as *const u8 as usize),
             Value::Set(s) => Some(Rc::as_ptr(s) as *const u8 as usize),
             Value::Object(o) => Some(Rc::as_ptr(o) as *const u8 as usize),
             Value::Instance(i) => Some(Rc::as_ptr(i) as *const u8 as usize),

@@ -1,5 +1,6 @@
 //! LeekScript analysis (unofficial, clean-room): name resolution, static types and the
-//! analysis-level diagnostics of the reference compiler, for language versions 4 and 5.
+//! analysis-level diagnostics of the reference compiler, for language versions 1 to 5
+//! (v1–3 differences: `docs/spec/legacy.md` §1.5, §1.6, §6).
 //!
 //! Source of truth: `docs/spec/syntax.md` §7 (name resolution) and §9 (analysis diagnostics and
 //! the static type system).
@@ -266,6 +267,18 @@ pub struct Analysis {
     pub it_vars: HashMap<NodeId, VarId>,
     /// v5 strict mode: incompatible container elements make container casts incompatible.
     pub strict_container_elements: bool,
+    /// v1–3 function names turned into variables by a plain assignment somewhere in the
+    /// program (legacy spec §1.5.4): the global holding them and its initial function.
+    pub redefined: Vec<(GlobalId, Redefined)>,
+}
+
+/// The function a redefined name initially holds (legacy spec §1.5.4).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Redefined {
+    /// A named user function.
+    Function(FuncId),
+    /// A library or host function.
+    System(String),
 }
 
 impl Analysis {

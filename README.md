@@ -2,8 +2,8 @@
 
 An **unofficial** Rust toolchain for LeekScript, the language of [Leek Wars](https://leekwars.com):
 parser, analyzer, reference interpreter with exact operation counting, Cranelift compilation,
-language server and formatter. Versions **4 and 5** are implemented from the start (the version
-is a parameter). Part of the project described in
+language server and formatter. Versions **1 to 5** are implemented (the version is a
+parameter). Part of the project described in
 [leekwars-dev](https://github.com/NyalephTheCat/leekwars-dev).
 
 | Crate | Status |
@@ -11,8 +11,8 @@ is a parameter). Part of the project described in
 | `leekscript-syntax` | lexer, parser, typed syntax tree with spans, parse diagnostics — every in-scope conformance case passes |
 | `leekscript-runtime` | values, operators, printing (Java `Double.toString`-exact), containers, Java-exact TimSort and `java.util.Random`, operation and RAM accounting hooks, the whole non-fight standard library |
 | `leekscript-analysis` | name resolution, type inference, every analysis diagnostic with official codes and order |
-| `leekscript-vm` | lowering to an IR with static charges placed, reference interpreter with exact operation counts and RAM, host-function table — conformance v4 99.74%, v5 99.80%, ops exact on every `ops` case |
-| v1–v3 runtime/analysis/VM, Cranelift, LSP, formatter | next |
+| `leekscript-vm` | lowering to an IR with static charges placed, reference interpreter with exact operation counts and RAM, host-function table — conformance v1 99.96%, v2 99.94%, v3 99.89%, v4 99.76%, v5 99.82%, ops exact on every `ops` case |
+| Cranelift, LSP, formatter | next |
 
 ## Specification and conformance
 
@@ -20,8 +20,8 @@ The language is specified clean-room in [`docs/spec/`](docs/spec/) (syntax, sema
 operation counting, standard library), from the official implementation's behaviour with
 source citations.
 
-Conformance is measured against cases extracted from the official test suite (≈ 5,750 for v4,
-≈ 5,300 for v5). The cases and the official implementation are fetched locally, never committed:
+Conformance is measured against cases extracted from the official test suite (≈ 2,300 for v1,
+3,250 for v2, 3,500 for v3, 5,450 for v4, 5,050 for v5). The cases and the official implementation are fetched locally, never committed:
 
 ```sh
 cargo xtask conformance --upstream <checkout of leek-wars/leekscript>   # -> conformance/cases.json

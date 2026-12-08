@@ -178,9 +178,14 @@ pub fn object_set(
 pub fn index_get(h: &mut dyn Host, c: &Value, key: &Value) -> Result<Value, RuntimeError> {
     match c {
         Value::Array(a) => array_get(h, a, key),
+        Value::Legacy(a) => crate::legacy::get(h.ctx(), a, key),
         Value::Map(m) => map_get(h, m, key),
+        // Oracle: v1 reads null from a string (literal or variable), without charge.
+        Value::Str(_) if h.ctx().version.0 == 1 => Ok(Value::Null),
         Value::Str(s) => string_get(h, s, key),
         Value::Object(o) => object_index(h, o, key),
+        // Legacy spec §3.2: indexing a non-container is silent in v1–2.
+        _ if !h.ctx().v(3) => Ok(Value::Null),
         _ => {
             log_error(h, ErrorCode::ValueIsNotAnArray, std::slice::from_ref(c))?;
             Ok(Value::Null)

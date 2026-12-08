@@ -23,6 +23,7 @@ pub fn truthy(v: &Value) -> bool {
         Value::Big(b) => !b.value.is_zero(),
         Value::Str(s) => !(s.is_empty() || s.eq_str("0") || s.eq_str("false")),
         Value::Array(a) => !a.is_empty(),
+        Value::Legacy(a) => !a.is_empty(),
         Value::Map(m) => !m.is_empty(),
         Value::Set(s) => !s.is_empty(),
         Value::Object(o) => !o.is_empty(),
@@ -73,6 +74,7 @@ pub fn longint(ctx: &mut Ctx, v: &Value) -> Result<i64, RuntimeError> {
             }
         },
         Value::Array(a) => a.len() as i64,
+        Value::Legacy(a) => a.len() as i64,
         Value::Map(m) => m.len() as i64,
         Value::Set(s) => s.len() as i64,
         Value::Object(o) => o.len() as i64,

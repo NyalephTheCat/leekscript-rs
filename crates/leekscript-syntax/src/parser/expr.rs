@@ -692,10 +692,16 @@ impl Parser<'_> {
     }
 
     /// Spec §6.9 rule 3: in interval mode, a `[` at `i` is an index when it is adjacent to the
-    /// previous token, non-empty, and its matching `]` is followed by `]` or `[` with no `,`,
-    /// `;` or statement keyword inside.
+    /// previous token and to the next one, non-empty, and its matching `]` is followed by `]`
+    /// or `[` with no `,`, `;` or statement keyword inside.
+    // Oracle: `[[0..n[ t][0]` closes the interval at `[` (→ `[0..3[` for n = 3, also for an
+    // array n), `[[0..n[t][0]` indexes `n`, `[0..a[ 1]]` is a parse error.
     fn interval_index_follows(&self, i: usize) -> bool {
-        if i == 0 || !self.adjacent(i - 1, i) || self.tok(i + 1).kind == TokenKind::RBracket {
+        if i == 0
+            || !self.adjacent(i - 1, i)
+            || !self.adjacent(i, i + 1)
+            || self.tok(i + 1).kind == TokenKind::RBracket
+        {
             return false;
         }
         let mut depth = 0usize;

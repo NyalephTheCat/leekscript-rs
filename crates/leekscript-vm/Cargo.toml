@@ -1,6 +1,6 @@
 [package]
 name = "leekscript-vm"
-description = "LeekScript lowering and reference interpreter with exact operation counting (v4 and v5) (unofficial)"
+description = "LeekScript lowering and reference interpreter with exact operation counting (v1 to v5) (unofficial)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

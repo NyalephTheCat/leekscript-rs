@@ -894,3 +894,25 @@ conf: `testArray_filter_v1_0` (v1), `testArray_filter_v1_1` (2–3), `testArray_
 7. Captured-variable aliasing in v1 (`x = @e` making two variables share one cell, §4.2) was verified for
    numbers through one closure only; deeper chains (alias of an alias, aliasing a foreach variable) are
    untested.
+
+## Corrections found while implementing (oracle-verified)
+
+These points supersede the sections they name; each was checked with the Java oracle while
+building the v1–v3 interpreter.
+
+- **§5.1 (v1 number printing):** the "Open" rounding cases (`3.0005`, `10.0005`, `999.9995`) are
+  not ties in binary; plain shortest-digit rounding to 3 decimals reproduces them (25,509 values,
+  100% agreement). The point is closed.
+- **§3.2 (v1 strings):** indexing a string held in a variable also yields null, at no charge. A
+  plain write `x[k] = v` on a non-container logs an error in v1 and v2 as well.
+- **§4.2 (v1 parameters):** anonymous functions copy an argument only when it is read from a
+  variable or an element; a missing parameter costs C(1); an `@` parameter bound to a variable
+  is free.
+- **§3.5 (v1 `+`):** the non-array operand is copied. `+=` extends legacy arrays in place on any
+  target; sets use `+`.
+- **§5.9.4 (v2–v3 classes):** among methods of equal arity, the last declaration wins. `[]` on an
+  instance reads only fields and methods; only `keys()` exists.
+- **§8 (charges):** three-argument `search` has no dynamic charge; `pop` charges even on an empty
+  array; `removeKey` adds a lookup; `arraySort` with a comparator charges the sort once; in v1,
+  `arrayFlatten` copies each pushed value.
+- **§4.6:** in v1, a typed variable without an initialiser holds null whatever its type.

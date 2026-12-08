@@ -30,6 +30,10 @@ pub const BUILTIN_CLASSES: &[&str] = &[
 
 /// `true` when `name` is a built-in class in this version (spec syntax §7.7 rule 1).
 pub fn is_builtin_class(name: &str, version: u32) -> bool {
+    // Legacy spec §5.9.1: no built-in class name in v1, only `Class` in v2.
+    if version < 2 || (version == 2 && name != "Class") {
+        return false;
+    }
     match name {
         "Map" => version >= 4,
         "Math" => version >= 5,

@@ -4,7 +4,7 @@
 use crate::ctx::Host;
 use crate::error::RuntimeError;
 use crate::lstr::LStr;
-use crate::value::{Array, Value};
+use crate::value::Value;
 
 use super::{int_param, str_param};
 
@@ -215,8 +215,7 @@ pub fn split(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
         .into_iter()
         .map(|p| Value::Str(LStr::from_units(p)))
         .collect();
-    let ram = h.ctx().ram.clone();
-    Ok(Value::Array(Array::from_vec(&ram, items)?))
+    crate::legacy::list(h, items)
 }
 
 fn map_case(units: &[u16], upper: bool) -> Vec<u16> {

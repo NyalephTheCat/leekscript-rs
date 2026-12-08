@@ -372,6 +372,36 @@ impl<'s> Analyzer<'s> {
                 }
             }
         }
+        // v1–3: a plain assignment to a function name turns it into a variable for the whole
+        // program (legacy spec §1.5.4), initialised with the function.
+        if self.version < 4 {
+            let mut names = Vec::new();
+            collect_function_assignments(&program.statements, &mut names);
+            names.sort();
+            names.dedup();
+            for name in names {
+                let target = match self.prog.get(&name).copied() {
+                    Some(ProgName::Function(f)) => Redefined::Function(f),
+                    Some(_) => continue,
+                    None if stdlib::FUNCTIONS.iter().any(|d| d.name == name)
+                        || (self.externals)(&name).is_some() =>
+                    {
+                        Redefined::System(name.clone())
+                    }
+                    None => continue,
+                };
+                let id = self.out.globals.len();
+                self.out.globals.push(GlobalInfo {
+                    name: name.clone(),
+                    declared: None,
+                    ty: Type::Any,
+                    uses: 0,
+                });
+                self.unused_ok_globals.push(id);
+                self.prog.insert(name, ProgName::Global(id));
+                self.out.redefined.push((id, target));
+            }
+        }
         // Class parents, then members (types may refer to any class).
         for s in &top {
             if let StmtKind::Class(c) = &s.kind {
@@ -712,10 +742,13 @@ impl<'s> Analyzer<'s> {
         foreach: bool,
     ) -> VarId {
         if check {
-            let program_name = matches!(
-                self.prog.get(&name.name),
-                Some(ProgName::Global(_) | ProgName::Function(_))
-            );
+            // Legacy spec §1.5.2: v1 locals may take the name of a global or a function;
+            // names redefined by assignment (§1.5.4) are never taken.
+            let program_name = match self.prog.get(&name.name) {
+                Some(ProgName::Global(g)) => !self.out.redefined.iter().any(|r| r.0 == *g),
+                Some(ProgName::Function(_)) => true,
+                _ => false,
+            } && self.version >= 2;
             let class_name = matches!(
                 self.prog.get(&name.name),
                 Some(ProgName::Class(_) | ProgName::Builtin(_))
@@ -1789,6 +1822,20 @@ impl<'s> Analyzer<'s> {
                 self.out.bindings.insert(NodeId::of(e), b);
                 t
             }
+            // Legacy spec §6.3: v1–3 literals are (untyped) legacy arrays.
+            ExprKind::Array(items) if self.version < 4 => {
+                for x in items {
+                    self.expr(x);
+                }
+                Type::Array(Box::new(Type::Any))
+            }
+            ExprKind::Map(entries) if self.version < 4 => {
+                for en in entries {
+                    self.expr(&en.key);
+                    self.expr(&en.value);
+                }
+                Type::Array(Box::new(Type::Any))
+            }
             ExprKind::Array(items) => {
                 let ts: Vec<Type> = items.iter().map(|x| self.expr(x)).collect();
                 Type::Array(Box::new(if ts.is_empty() {
@@ -2168,7 +2215,9 @@ impl<'s> Analyzer<'s> {
                 }
             }
             UnaryOp::Ref => {
-                self.pre_warn(ErrorCode::ReferenceDeprecated, op_span, vec![]);
+                if self.version >= 2 {
+                    self.pre_warn(ErrorCode::ReferenceDeprecated, op_span, vec![]);
+                }
                 self.expr(operand);
                 Type::Any
             }
@@ -2417,10 +2466,12 @@ impl<'s> Analyzer<'s> {
         let rt = self.expr(right);
         match op {
             StrictEq | StrictNe | Eq | Ne | Is | IsNot => {
-                if matches!(op, StrictEq | StrictNe) {
+                // Legacy spec §1.6: v1–3 neither deprecate `===` nor warn on a loose `==`.
+                if matches!(op, StrictEq | StrictNe) && self.version >= 4 {
                     self.warn(ErrorCode::TripleEqualsDeprecated, op_span, vec![]);
                 }
-                if lt.accepts(&rt, &self.out) == Cast::Incompatible {
+                let loose = self.version < 4 && matches!(op, Eq | Ne);
+                if !loose && lt.accepts(&rt, &self.out) == Cast::Incompatible {
                     let code = if matches!(op, StrictEq | Eq | Is) {
                         ErrorCode::ComparisonAlwaysFalse
                     } else {
@@ -3101,6 +3152,12 @@ impl<'s> Analyzer<'s> {
         }
         match stdlib::lookup(name, self.version as u8) {
             Lookup::Found(def) => {
+                // Legacy spec §1.6: v1–2 only warn and run the call (missing arguments are
+                // null, extra ones ignored).
+                if (n < def.min_args || n > def.max_args) && self.version < 3 {
+                    self.warn(ErrorCode::InvalidParameterCount, e.span, vec![]);
+                    return signatures::return_type(name, arg_ts);
+                }
                 if n < def.min_args || n > def.max_args {
                     self.err(ErrorCode::InvalidParameterCount, callee.span, vec![]);
                     self.diag(
@@ -3518,6 +3575,50 @@ fn sub_exprs(e: &Expr) -> Vec<&Expr> {
             v
         }
         _ => Vec::new(),
+    }
+}
+
+/// Names assigned with a plain `name = …` anywhere in the program, function bodies
+/// included (legacy spec §1.5.4).
+fn collect_function_assignments(stmts: &[Stmt], out: &mut Vec<String>) {
+    for s in stmts {
+        if let StmtKind::Function(f) = &s.kind {
+            collect_function_assignments(&f.body.statements, out);
+        }
+    }
+    let mut nested: Vec<&Expr> = Vec::new();
+    visit_stmts(stmts, &mut |e, _| match &e.kind {
+        ExprKind::Binary {
+            op: BinaryOp::Assign,
+            left,
+            ..
+        } => {
+            let mut l = &**left;
+            while let ExprKind::Paren(x) = &l.kind {
+                l = x;
+            }
+            if let ExprKind::Ident(n) = &l.kind {
+                out.push(n.clone());
+            }
+        }
+        ExprKind::Function(_) | ExprKind::Lambda(_) => nested.push(e),
+        _ => {}
+    });
+    for e in nested {
+        match &e.kind {
+            ExprKind::Function(f) => collect_function_assignments(&f.body.statements, out),
+            ExprKind::Lambda(l) => match &l.body {
+                LambdaBody::Block(b) => collect_function_assignments(&b.statements, out),
+                LambdaBody::Expr(x) => {
+                    let st = Stmt {
+                        kind: StmtKind::Expr((**x).clone()),
+                        span: x.span,
+                    };
+                    collect_function_assignments(std::slice::from_ref(&st), out);
+                }
+            },
+            _ => {}
+        }
     }
 }
 

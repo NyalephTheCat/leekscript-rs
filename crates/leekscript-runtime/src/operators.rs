@@ -66,6 +66,9 @@ pub fn add(h: &mut dyn Host, x: &Value, y: &Value) -> Result<Value, RuntimeError
         h.ctx().charge((a.len() + b.len()) as i64)?;
         return Ok(Value::Str(a.concat(&b)));
     }
+    if matches!(x, Value::Legacy(_)) || matches!(y, Value::Legacy(_)) {
+        return crate::legacy::add(h.ctx(), x, y);
+    }
     let ram = h.ctx().ram.clone();
     match (x, y) {
         (Value::Array(a), Value::Array(b)) => {
@@ -151,6 +154,7 @@ pub fn add_assign(h: &mut dyn Host, x: &Value, y: &Value) -> Result<Value, Runti
             a.insert(y.clone())?;
             Ok(x.clone())
         }
+        (Value::Legacy(a), _) => crate::legacy::add_assign(h.ctx(), a, y),
         _ => add(h, x, y),
     }
 }
@@ -217,6 +221,32 @@ pub fn div(ctx: &mut Ctx, x: &Value, y: &Value) -> Result<Value, RuntimeError> {
     let a = real(ctx, x)?;
     let b = real(ctx, y)?;
     Ok(Value::Real(a / b))
+}
+
+/// v1 `x / y` (legacy spec §5.4): `real(y) == 0` logs `DIVISION_BY_ZERO` and yields null.
+pub fn div_v1(h: &mut dyn Host, x: &Value, y: &Value) -> Result<Value, RuntimeError> {
+    let a = real(h.ctx(), x)?;
+    let b = real(h.ctx(), y)?;
+    if b == 0.0 {
+        log_error(h, ErrorCode::DivisionByZero, &[])?;
+        return Ok(Value::Null);
+    }
+    Ok(Value::Real(a / b))
+}
+
+/// v1 `x % y` on operands not statically integers (legacy spec §5.4): the integer path logs
+/// `DIVISION_BY_ZERO` and yields null when `longint(y) == 0`.
+pub fn rem_v1(h: &mut dyn Host, x: &Value, y: &Value) -> Result<Value, RuntimeError> {
+    if !is_big(x) && !is_big(y) && !is_real(x) && !is_real(y) {
+        let a = longint(h.ctx(), x)?;
+        let b = longint(h.ctx(), y)?;
+        if b == 0 {
+            log_error(h, ErrorCode::DivisionByZero, &[])?;
+            return Ok(Value::Null);
+        }
+        return Ok(Value::Int(a.wrapping_rem(b)));
+    }
+    rem(h.ctx(), x, y)
 }
 
 /// `x \ y` (semantics §4.4): truncating integer division; by zero is fatal.
@@ -558,9 +588,11 @@ fn loose_eq_d(ctx: &mut Ctx, x: &Value, y: &Value, d: usize) -> Result<bool, Run
         return Ok(integer_like(x) == integer_like(y));
     }
     match x {
+        Value::Legacy(a) => legacy_eq(ctx, a, y, d),
         // 3.
         Value::Int(_) | Value::Real(_) | Value::Big(_) => match y {
             Value::Int(_) | Value::Real(_) | Value::Big(_) => Ok(num_as_f64(x) == num_as_f64(y)),
+            Value::Legacy(b) => legacy_eq(ctx, b, x, d),
             Value::Bool(b) => Ok(if *b { !num_is_zero(x) } else { num_is_zero(x) }),
             Value::Str(s) => number_vs_string(ctx, x, s, false),
             Value::Null => Ok(false),
@@ -568,6 +600,7 @@ fn loose_eq_d(ctx: &mut Ctx, x: &Value, y: &Value, d: usize) -> Result<bool, Run
         },
         // 4.
         Value::Bool(a) => match y {
+            Value::Legacy(b) => legacy_eq(ctx, b, x, d),
             Value::Str(s) => Ok(*a == string_truth(s)),
             Value::Int(_) | Value::Real(_) | Value::Big(_) => Ok(*a == !num_is_zero(y)),
             Value::Function(_) => Ok(*a),
@@ -639,6 +672,10 @@ fn loose_eq_d(ctx: &mut Ctx, x: &Value, y: &Value, d: usize) -> Result<bool, Run
             _ => Ok(false),
         },
         // 8.
+        Value::Function(_) if matches!(y, Value::Legacy(_)) => match y {
+            Value::Legacy(b) => legacy_eq(ctx, b, x, d),
+            _ => Ok(false),
+        },
         Value::Function(f) => match y {
             Value::Bool(b) => Ok(*b),
             Value::Function(g) => Ok(f.same(g)),
@@ -650,6 +687,19 @@ fn loose_eq_d(ctx: &mut Ctx, x: &Value, y: &Value, d: usize) -> Result<bool, Run
                 ctx.charge(s.len().min(t.len()) as i64)?;
                 Ok(s == t)
             }
+            // Legacy spec §3.3.3: string on the left.
+            Value::Legacy(b) => {
+                if s.is_empty() || s.eq_str("false") {
+                    return Ok(b.is_empty());
+                }
+                if b.len() == 1 || s.eq_str("true") {
+                    return match b.value_at(0) {
+                        Some(v) => loose_eq_d(ctx, x, &v, d + 1),
+                        None => Ok(false),
+                    };
+                }
+                Ok(false)
+            }
             Value::Int(_) | Value::Real(_) | Value::Big(_) => number_vs_string(ctx, y, s, true),
             Value::Bool(b) => Ok(string_truth(s) == *b),
             _ => Ok(false),
@@ -657,6 +707,59 @@ fn loose_eq_d(ctx: &mut Ctx, x: &Value, y: &Value, d: usize) -> Result<bool, Run
         // 10.
         _ => Ok(x.native_eq(y)),
     }
+}
+
+/// Loose equality with a legacy array `a` on one side (legacy spec §3.3; `other` is the other
+/// operand, `a` is taken as the left one).
+fn legacy_eq(
+    ctx: &mut Ctx,
+    a: &crate::legacy::LegacyArray,
+    other: &Value,
+    d: usize,
+) -> Result<bool, RuntimeError> {
+    if let Value::Legacy(b) = other {
+        ctx.charge(1)?;
+        if a.len() != b.len() {
+            return Ok(false);
+        }
+        let n = a.len();
+        if n > 0 {
+            ctx.charge(n as i64)?;
+        }
+        for i in 0..n {
+            let (Some((ka, va)), Some((kb, vb))) = (a.entry_at(i), b.entry_at(i)) else {
+                return Ok(false);
+            };
+            if !ka.native_eq(&kb) || !loose_eq_d(ctx, &va, &vb, d + 1)? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    if a.len() == 1 {
+        let v = a.value_at(0).unwrap_or_default();
+        // `[null] == null` is true in v1 only.
+        if other.is_null() {
+            return Ok(v.is_null() && ctx.version.0 == 1);
+        }
+        return loose_eq_d(ctx, &v, other, d + 1);
+    }
+    Ok(match other {
+        Value::Bool(b) => !a.is_empty() == *b,
+        Value::Str(s) => {
+            if s.is_empty() || s.eq_str("false") {
+                a.is_empty()
+            } else if s.eq_str("true") {
+                !a.is_empty()
+            } else {
+                false
+            }
+        }
+        Value::Int(_) | Value::Real(_) | Value::Big(_) => {
+            a.is_empty() && longint(ctx, other)? as i32 == 0
+        }
+        _ => false,
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -679,6 +782,7 @@ pub fn contains(h: &mut dyn Host, v: &Value, c: &Value) -> Result<bool, RuntimeE
             Ok(false)
         }
         Value::Map(m) => Ok(m.contains_key(v)),
+        Value::Legacy(a) => crate::legacy::contains(h.ctx(), a, v),
         Value::Set(s) => Ok(s.contains(v)),
         Value::Interval(iv) => {
             h.ctx().charge(1)?;
@@ -755,10 +859,16 @@ pub fn instance_of(h: &mut dyn Host, v: &Value, c: &Value) -> Result<bool, Runti
 
 /// `clone(v, depth)` (semantics §2.10.4; charges operations §3.3).
 pub fn clone_value(ctx: &mut Ctx, v: &Value, depth: i32) -> Result<Value, RuntimeError> {
-    clone_d(ctx, v, depth, 0)
+    clone_value_d(ctx, v, depth, 0)
 }
 
-fn clone_d(ctx: &mut Ctx, v: &Value, depth: i32, guard: usize) -> Result<Value, RuntimeError> {
+/// [`clone_value`] with a recursion guard.
+pub fn clone_value_d(
+    ctx: &mut Ctx,
+    v: &Value,
+    depth: i32,
+    guard: usize,
+) -> Result<Value, RuntimeError> {
     if depth == 0 {
         return Ok(v.clone());
     }
@@ -768,12 +878,19 @@ fn clone_d(ctx: &mut Ctx, v: &Value, depth: i32, guard: usize) -> Result<Value, 
     let next = depth.wrapping_sub(1);
     let ram = ctx.ram.clone();
     match v {
+        // Legacy spec §4: v1 copies legacy arrays deeply whatever the depth (≥ 1).
+        Value::Legacy(a) => {
+            let deep = ctx.version.0 == 1;
+            Ok(Value::Legacy(crate::legacy::clone_array(
+                ctx, a, depth, deep, guard,
+            )?))
+        }
         Value::Array(a) => {
             let items = a.to_vec();
             ctx.charge(1 + items.len() as i64)?;
             let mut out = Vec::with_capacity(items.len());
             for e in items {
-                out.push(clone_d(ctx, &e, next, guard + 1)?);
+                out.push(clone_value_d(ctx, &e, next, guard + 1)?);
             }
             Ok(Value::Array(Array::from_vec(&ram, out)?))
         }
@@ -782,7 +899,7 @@ fn clone_d(ctx: &mut Ctx, v: &Value, depth: i32, guard: usize) -> Result<Value, 
             ctx.charge(1 + entries.len() as i64)?;
             let r = Map::new(&ram)?;
             for (k, val) in entries {
-                let c = clone_d(ctx, &val, next, guard + 1)?;
+                let c = clone_value_d(ctx, &val, next, guard + 1)?;
                 r.insert(k, c)?;
             }
             Ok(Value::Map(r))
@@ -792,7 +909,7 @@ fn clone_d(ctx: &mut Ctx, v: &Value, depth: i32, guard: usize) -> Result<Value, 
             ctx.charge(1 + items.len() as i64)?;
             let r = Set::new(&ram)?;
             for e in items {
-                let c = clone_d(ctx, &e, next, guard + 1)?;
+                let c = clone_value_d(ctx, &e, next, guard + 1)?;
                 r.insert(c)?;
             }
             Ok(Value::Set(r))
@@ -804,7 +921,7 @@ fn clone_d(ctx: &mut Ctx, v: &Value, depth: i32, guard: usize) -> Result<Value, 
             let r = Object::new(&ram)?;
             for (name, f) in fields {
                 ctx.charge(1)?;
-                let c = clone_d(ctx, &f.value, next, guard + 1)?;
+                let c = clone_value_d(ctx, &f.value, next, guard + 1)?;
                 r.set_field(
                     name,
                     ObjectField {
@@ -821,7 +938,7 @@ fn clone_d(ctx: &mut Ctx, v: &Value, depth: i32, guard: usize) -> Result<Value, 
             ctx.charge(1 + values.len() as i64)?;
             let mut out = Vec::with_capacity(values.len());
             for e in values {
-                out.push(clone_d(ctx, &e, next, guard + 1)?);
+                out.push(clone_value_d(ctx, &e, next, guard + 1)?);
             }
             Ok(Value::Instance(Instance::new(
                 &ram,

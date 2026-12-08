@@ -20,6 +20,7 @@ use crate::value::{Array, Interval, Map, Set, Value};
 
 pub mod array;
 pub mod interval;
+pub mod legacy;
 pub mod map;
 pub mod number;
 pub mod set;
@@ -95,6 +96,8 @@ pub struct FnDef {
     /// Implementation used when the function is called through a function value, when it
     /// differs (stdlib §1.6).
     pub value_imp: Option<NativeFn>,
+    /// Implementation for versions 1–3 (legacy arrays), when it differs.
+    pub legacy: Option<NativeFn>,
 }
 
 impl std::fmt::Debug for FnDef {
@@ -107,6 +110,15 @@ impl FnDef {
     /// The v5 method / namespace name.
     pub fn method_name(&self) -> &'static str {
         self.alias.unwrap_or(self.name)
+    }
+
+    /// The implementation for a language version (v1–3 use [`FnDef::legacy`] when set).
+    pub fn imp_for(&self, version: u8) -> Option<NativeFn> {
+        if version < 4 && self.legacy.is_some() {
+            self.legacy
+        } else {
+            self.imp
+        }
     }
 
     fn version_ok(&self, version: u8) -> bool {
@@ -193,7 +205,8 @@ pub fn call(h: &mut dyn Host, name: &str, args: &[Value]) -> Result<Value, Runti
             vec![format!("unknown function {name}")],
         ));
     };
-    match def.imp {
+    let version = h.ctx().version.0;
+    match def.imp_for(version) {
         Some(f) => f(h, args),
         None => Ok(Value::Null),
     }
@@ -210,7 +223,8 @@ pub fn call_value(h: &mut dyn Host, name: &str, args: &[Value]) -> Result<Value,
         return Ok(Value::Null);
     }
     let args = &args[..args.len().min(def.max_args)];
-    match def.value_imp.or(def.imp) {
+    let version = h.ctx().version.0;
+    match def.value_imp.or(def.imp_for(version)) {
         Some(f) => f(h, args),
         None => Ok(Value::Null),
     }
@@ -357,6 +371,9 @@ pub fn interval_param(args: &[Value], i: usize) -> Result<Option<Rc<Interval>>, 
 
 /// A new empty array value (default results).
 pub fn empty_array(h: &mut dyn Host) -> Result<Value, RuntimeError> {
+    if !h.ctx().v(4) {
+        return crate::legacy::empty(h.ctx());
+    }
     let ram = h.ctx().ram.clone();
     Ok(Value::Array(Array::new(&ram)?))
 }

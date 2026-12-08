@@ -104,6 +104,32 @@ impl Encoder {
                 }
                 self.out.push(b']' as u16);
             }
+            // Legacy spec §3.9: an in-order legacy array is a JSON array, any other one an
+            // object whose member names are the keys' text, in sequence order.
+            Value::Legacy(a) => {
+                if a.is_in_order() {
+                    self.out.push(b'[' as u16);
+                    for (i, e) in a.values().iter().enumerate() {
+                        if i > 0 {
+                            self.out.push(b',' as u16);
+                        }
+                        self.encode(h, e)?;
+                    }
+                    self.out.push(b']' as u16);
+                } else {
+                    let mut fields = Vec::new();
+                    for (k, val) in a.entries() {
+                        // Java `toString` of the key (no conversion charge).
+                        let key = match &k {
+                            Value::Str(s) => s.units().to_vec(),
+                            Value::Int(i) => LStr::from(i.to_string().as_str()).units().to_vec(),
+                            other => to_lstr(h, other)?.units().to_vec(),
+                        };
+                        fields.push((key, val));
+                    }
+                    self.object(h, fields)?;
+                }
+            }
             // Spec §10.1 (Open): sets are handed to Jackson as host collections; encoded here
             // as JSON arrays of their elements.
             Value::Set(s) => {
@@ -515,10 +541,24 @@ fn to_value(h: &mut dyn Host, n: Node) -> Result<Value, RuntimeError> {
             for it in items {
                 out.push(to_value(h, it)?);
             }
-            Value::Array(Array::from_vec(&ram, out)?)
+            if h.ctx().v(4) {
+                Value::Array(Array::from_vec(&ram, out)?)
+            } else {
+                crate::legacy::build(h.ctx(), out)?
+            }
         }
         Node::Object(mut fields) => {
             fields.sort_by(|a, b| a.0.cmp(&b.0));
+            // Legacy spec §3.9: v1–3 objects decode to legacy arrays with string keys in
+            // sorted key order.
+            if !h.ctx().v(4) {
+                let mut entries = Vec::with_capacity(fields.len());
+                for (k, v) in fields {
+                    let v = to_value(h, v)?;
+                    entries.push((Value::Str(LStr::from_units(k)), v));
+                }
+                return crate::legacy::build_entries(h.ctx(), entries);
+            }
             let o: Rc<Object> = Object::new(&ram)?;
             for (k, v) in fields {
                 let v = to_value(h, v)?;

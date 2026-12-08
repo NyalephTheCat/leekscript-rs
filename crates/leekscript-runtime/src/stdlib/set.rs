@@ -7,7 +7,7 @@ use crate::access::SetCursor;
 use crate::convert::truthy;
 use crate::ctx::Host;
 use crate::error::RuntimeError;
-use crate::value::{Array, Map, Set, Value};
+use crate::value::{Map, Set, Value};
 
 use super::array::{pick_minmax, real_sum};
 use super::{arg, fn_param, set_param};
@@ -164,12 +164,16 @@ pub fn filter(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
 
 /// `setToArray(s)`: `C(2n)`.
 pub fn to_array(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
-    let ram = h.ctx().ram.clone();
     let Some(s) = set_param(args, 0)? else {
-        return Ok(Value::Array(Array::new(&ram)?));
+        return super::empty_array(h);
     };
     h.ctx().charge(2 * s.len() as i64)?;
-    Ok(Value::Array(Array::from_vec(&ram, s.values())?))
+    // Oracle: the legacy result is built like a literal (pre-sized).
+    if !h.ctx().v(4) {
+        let a = crate::legacy::literal(h.ctx(), s.values())?;
+        return Ok(Value::Legacy(a));
+    }
+    crate::legacy::list(h, s.values())
 }
 
 /// `setSum(s)` (v5): `C(1 + 3n)`.

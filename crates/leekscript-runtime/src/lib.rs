@@ -1,8 +1,10 @@
 //! LeekScript runtime (unofficial, clean-room): the value model, operators, conversions and
-//! printing, containers and the non-fight standard library, for language versions 4 and 5.
+//! printing, containers and the non-fight standard library, for language versions 1 to 5.
 //!
 //! Source of truth: `docs/spec/semantics.md`, `docs/spec/stdlib.md` and
-//! `docs/spec/operations.md` (§3 dynamic charges, §5 RAM).
+//! `docs/spec/operations.md` (§3 dynamic charges, §5 RAM); versions 1–3 as differences in
+//! `docs/spec/legacy.md` (legacy arrays in [`legacy`], their library in
+//! [`stdlib::legacy`]).
 //!
 //! # Overview
 //!
@@ -25,6 +27,7 @@ pub mod convert;
 pub mod ctx;
 pub mod error;
 pub mod json;
+pub mod legacy;
 pub mod lstr;
 pub mod numfmt;
 pub mod operators;
@@ -37,6 +40,7 @@ pub mod value;
 pub use budget::{Ops, Ram};
 pub use ctx::{BuiltinClasses, Clock, Ctx, Host, Version, log_error, log_warning};
 pub use error::{ErrorCode, Log, LogEntry, LogLevel, RuntimeError};
+pub use legacy::LegacyArray;
 pub use lstr::LStr;
 pub use random::JavaRandom;
 pub use value::{

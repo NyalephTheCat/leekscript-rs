@@ -73,6 +73,60 @@ impl<'a> Lowerer<'a> {
         self.version >= 5
     }
 
+    /// Versions 1–3: legacy arrays, loose `==`.
+    fn legacy(&self) -> bool {
+        self.version < 4
+    }
+
+    fn v1(&self) -> bool {
+        self.version == 1
+    }
+
+    /// Whether an expression yields a cell in v1 (a variable, a global or an element; not
+    /// `@e`).
+    fn is_cell_expr(&self, e: &ast::Expr) -> bool {
+        match &e.kind {
+            ExprKind::Paren(inner) => self.is_cell_expr(inner),
+            ExprKind::Ident(_) => matches!(
+                self.an.binding(e),
+                Some(Binding::Local(_) | Binding::Global(_))
+            ),
+            ExprKind::Index { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// The v1 value stored into a new cell (`var x = e`, globals): a copy when `e` is a
+    /// cell, or a user-function call that returned a cell (legacy spec §4.2).
+    fn v1_store(&self, e: &ast::Expr, x: Expr) -> Expr {
+        if !self.v1() {
+            return x;
+        }
+        let mut inner = e;
+        while let ExprKind::Paren(i) = &inner.kind {
+            inner = i;
+        }
+        if self.is_cell_expr(inner) {
+            return Expr::Copy(Box::new(x));
+        }
+        if matches!(inner.kind, ExprKind::Call { .. }) {
+            return Expr::CopyResult(Box::new(x));
+        }
+        x
+    }
+
+    /// v1 argument passed with its cell (variables and elements), for `@` parameters.
+    fn v1_ref_arg(&mut self, a: &ast::Expr, x: Expr) -> Expr {
+        if !self.v1() || !self.is_cell_expr(a) {
+            return x;
+        }
+        let (p, _) = self.place(a);
+        match p {
+            Place::Invalid => x,
+            p => Expr::RefArg(Box::new(p)),
+        }
+    }
+
     pub(crate) fn lower(mut self, program: &ast::Program) -> Program {
         let top: Vec<&ast::Stmt> = program
             .statements
@@ -101,8 +155,8 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
-        // Eliminable functions (v2+).
-        for s in &top {
+        // Eliminable functions (v2+, legacy spec §5.6).
+        for s in top.iter().filter(|_| self.version >= 2) {
             if let StmtKind::Function(f) = &s.kind
                 && let Some(id) = self.an.func_of(&**f)
                 && let Some(e) = self.classify(&f.params, &f.body, id)
@@ -135,7 +189,24 @@ impl<'a> Lowerer<'a> {
         // Main block.
         self.cur = 0;
         self.class_ctx = None;
-        let body = self.main_body(&program.statements);
+        let mut body = Vec::new();
+        // v1–3 redefined function names start with their function (legacy spec §1.5.4).
+        for (g, target) in &self.an.redefined {
+            let value = match target {
+                leekscript_analysis::Redefined::Function(f) => Expr::FuncValue(*f),
+                leekscript_analysis::Redefined::System(n) => {
+                    match stdlib::FUNCTIONS.iter().find(|d| d.name == n) {
+                        Some(def) => Expr::SystemValue(def.name),
+                        None => Expr::Const(Value::Null),
+                    }
+                }
+            };
+            body.push(Stmt::Expr(
+                Expr::Assign(Box::new(Place::Global(*g, Conv::None)), Box::new(value)),
+                0,
+            ));
+        }
+        body.extend(self.main_body(&program.statements));
         self.funcs[0] = Some(Func {
             name: "main".into(),
             kind: FuncKind::Main,
@@ -484,16 +555,30 @@ impl<'a> Lowerer<'a> {
             ast::Access::Protected => Visibility::Protected,
             ast::Access::Public => Visibility::Public,
         };
+        let legacy = self.legacy();
         let methods = |list: &[leekscript_analysis::MethodInfo]| {
-            list.iter()
-                .map(|m| MethodDef {
+            let mut out: Vec<MethodDef> = Vec::new();
+            for m in list {
+                let def = MethodDef {
                     name: m.name.clone(),
                     min: m.min,
                     max: m.max,
                     func: m.func,
                     visibility: vis(m.access),
-                })
-                .collect()
+                };
+                // Oracle: in v2–3 a later declaration with the same name and arity replaces
+                // the earlier one.
+                if legacy
+                    && let Some(prev) = out
+                        .iter_mut()
+                        .find(|p| p.name == def.name && p.min == def.min && p.max == def.max)
+                {
+                    *prev = def;
+                    continue;
+                }
+                out.push(def);
+            }
+            out
         };
         Class {
             name: info.name.clone(),
@@ -539,7 +624,11 @@ impl<'a> Lowerer<'a> {
                 boxed: var.captured,
                 conv,
                 default,
-                copy: kind == FuncKind::Named && p.reference.is_some() && !var.captured,
+                copy: kind == FuncKind::Named
+                    && p.reference.is_some()
+                    && !var.captured
+                    && !self.v1(),
+                by_ref: p.reference.is_some(),
             });
         }
         let body = self.stmts(body);
@@ -689,7 +778,7 @@ impl<'a> Lowerer<'a> {
                             if let Some(d) = &declared {
                                 conv = self.store_conv_expr(d, e);
                             }
-                            (Some(x), c)
+                            (Some(self.v1_store(e, x)), c)
                         }
                         None => (None, 0),
                     };
@@ -732,7 +821,7 @@ impl<'a> Lowerer<'a> {
                             if let Some(d) = &declared {
                                 conv = self.store_conv_expr(d, e);
                             }
-                            (Some(x), c)
+                            (Some(self.v1_store(e, x)), c)
                         }
                         None => (None, 0),
                     };
@@ -760,6 +849,14 @@ impl<'a> Lowerer<'a> {
                                 }
                             }
                             _ => x,
+                        };
+                        // Legacy spec §4.4: v1 `return <cell>` returns the cell.
+                        let x = if self.v1() && ret.is_none() && self.is_cell_expr(e) {
+                            Expr::CellReturn(Box::new(x))
+                        } else if self.v1() && ret.is_none() && is_call(e) {
+                            Expr::PassReturn(Box::new(x))
+                        } else {
+                            x
                         };
                         (Some(x), c)
                     }
@@ -846,6 +943,21 @@ impl<'a> Lowerer<'a> {
                     fresh.push(self.an.vars[id].slot);
                 }
                 let value = self.binding_place(&f.value);
+                // Legacy spec §7.1: v1 loop variables are cells (+1 per element each, unless
+                // declared `@`; a captured `@` key still pays).
+                let mut elem_cost = 1;
+                if self.v1() {
+                    if f.value.reference.is_none() {
+                        elem_cost += 1;
+                    }
+                    if let Some(k) = &key {
+                        let captured = matches!(k, Place::Boxed(..) | Place::Capture(..));
+                        let by_ref = f.key.as_ref().is_some_and(|k| k.reference.is_some());
+                        if !by_ref || captured {
+                            elem_cost += 1;
+                        }
+                    }
+                }
                 let body = self.body(&f.body);
                 out.push(Stmt::ForIn {
                     key,
@@ -853,6 +965,7 @@ impl<'a> Lowerer<'a> {
                     iterable: Expr::Charge(Box::new(it), cost),
                     decl_cost,
                     fresh_boxes: fresh,
+                    elem_cost,
                     body,
                 });
             }
@@ -882,6 +995,7 @@ impl<'a> Lowerer<'a> {
                     iterable: Expr::Charge(Box::new(it), cost),
                     decl_cost: 1,
                     fresh_boxes: fresh,
+                    elem_cost: 1,
                     body,
                 });
             }
@@ -1180,6 +1294,7 @@ impl<'a> Lowerer<'a> {
                 }
                 _ => x,
             };
+            let x = self.v1_ref_arg(a, x);
             out.push(x);
         }
         (out, cost)
@@ -1269,6 +1384,13 @@ impl<'a> Lowerer<'a> {
                 let tt = self.an.type_of(&**target);
                 let (kc, vc) = self.elem_convs(&tt);
                 let (t, tc) = self.expr(target);
+                // Legacy spec §4.6: a typed v1 container variable holds null until assigned;
+                // writing an element through it is a cast failure.
+                let t = match self.declared_of(target) {
+                    Some(Type::Array(_)) if self.v1() => Expr::TypedTarget(Box::new(t), "Array"),
+                    Some(Type::Map(..)) if self.v1() => Expr::TypedTarget(Box::new(t), "Map"),
+                    _ => t,
+                };
                 let (i, ic) = self.expr(index);
                 (Place::Index(Box::new(t), Box::new(i), kc, vc), tc + ic)
             }
@@ -1367,6 +1489,9 @@ impl<'a> Lowerer<'a> {
                         x
                     })
                     .collect();
+                if self.legacy() {
+                    return (Expr::LegacyArray(xs), cost);
+                }
                 (Expr::Array(xs), cost)
             }
             ExprKind::Map(entries) => {
@@ -1380,6 +1505,9 @@ impl<'a> Lowerer<'a> {
                         (k, v)
                     })
                     .collect();
+                if self.legacy() {
+                    return (Expr::LegacyMap(xs), cost);
+                }
                 (Expr::Map(xs), cost)
             }
             ExprKind::Set(items) => {
@@ -1630,6 +1758,7 @@ impl<'a> Lowerer<'a> {
                 conv: var.declared.as_ref().map_or(Conv::None, conv_of),
                 default: None,
                 copy: false,
+                by_ref: false,
             });
         }
         let body = match &l.body {
@@ -1863,8 +1992,15 @@ impl<'a> Lowerer<'a> {
                     Add => BinOp::Add,
                     Sub => BinOp::Sub,
                     Mul => BinOp::Mul,
+                    Div if self.v1() => BinOp::DivV1,
                     Div => BinOp::Div,
                     IntDiv => BinOp::IntDiv,
+                    Mod if self.v1()
+                        && !(self.an.type_of(left) == Type::Int
+                            && self.an.type_of(right) == Type::Int) =>
+                    {
+                        BinOp::ModV1
+                    }
                     Mod => BinOp::Mod,
                     Pow => BinOp::Pow,
                     BitAnd => BinOp::BitAnd,
@@ -1877,8 +2013,11 @@ impl<'a> Lowerer<'a> {
                     Le => BinOp::Le,
                     Gt => BinOp::Gt,
                     Ge => BinOp::Ge,
+                    Eq if self.legacy() => BinOp::LooseEq,
+                    Ne if self.legacy() => BinOp::LooseNe,
                     Eq | StrictEq | Is => BinOp::Eq,
                     Ne | StrictNe | IsNot => BinOp::Ne,
+
                     Xor => BinOp::Xor,
                     In => BinOp::In,
                     NotIn => BinOp::NotIn,
@@ -1945,7 +2084,32 @@ impl<'a> Lowerer<'a> {
                 _ => {}
             }
         }
-        let cost = pc + vc + op_cost(op);
+        // Legacy spec §4.2: v1 element writes always copy; global writes copy a cell.
+        let v = match (&p, op) {
+            (Place::Index(..), Assign) if self.v1() => Expr::Copy(Box::new(v)),
+            (Place::Global(..), Assign) => self.v1_store(right, v),
+            _ => v,
+        };
+        let mut cost = pc + vc + op_cost(op);
+        let var_target = matches!(
+            p,
+            Place::Local(..) | Place::Boxed(..) | Place::Capture(..) | Place::Global(..)
+        );
+        // Legacy spec §4.2: v1 `x = @y` on a captured `x` aliases `y`'s cell.
+        if op == Assign
+            && self.v1()
+            && matches!(p, Place::Boxed(..) | Place::Capture(..))
+            && let ExprKind::Unary {
+                op: UnaryOp::Ref,
+                operand,
+                ..
+            } = &right.kind
+            && let Some(Binding::Local(src)) = self.an.binding(&**operand)
+            && self.an.vars[*src].func == self.cur
+        {
+            let slot = self.an.vars[*src].slot;
+            return (Expr::Alias(Box::new(p), slot), cost);
+        }
         let x = match op {
             Assign => Expr::Assign(Box::new(p), Box::new(v)),
             CoalesceAssign => Expr::CoalesceAssign(Box::new(p), Box::new(v)),
@@ -1964,7 +2128,17 @@ impl<'a> Lowerer<'a> {
                     UShrAssign => AssignOp::UShr,
                     BitAndAssign => AssignOp::BitAnd,
                     BitOrAssign => AssignOp::BitOr,
+                    // Legacy spec §5.4: `^=` is power-assign in v1 (+7).
+                    _ if self.v1() => {
+                        cost += op_cost(PowAssign) - op_cost(op);
+                        AssignOp::Pow
+                    }
                     _ => AssignOp::BitXor,
+                };
+                let aop = match aop {
+                    AssignOp::Div if self.v1() && var_target => AssignOp::DivV1,
+                    AssignOp::Mod if self.v1() && var_target => AssignOp::ModV1,
+                    other => other,
                 };
                 Expr::Compound(aop, Box::new(p), Box::new(v))
             }
@@ -1982,6 +2156,20 @@ impl<'a> Lowerer<'a> {
                 x
             })
             .collect();
+        (xs, cost)
+    }
+
+    /// Arguments of a call through a value (v1: variables and elements passed with their
+    /// cells).
+    fn value_args(&mut self, args: &[ast::Expr]) -> (Vec<Expr>, i64) {
+        let mut cost = 0;
+        let mut xs = Vec::with_capacity(args.len());
+        for a in args {
+            let (x, c) = self.expr(a);
+            cost += c;
+            let x = self.v1_ref_arg(a, x);
+            xs.push(x);
+        }
         (xs, cost)
     }
 
@@ -2032,6 +2220,9 @@ impl<'a> Lowerer<'a> {
                         };
                         return (Expr::Const(v), ac + def.cost);
                     }
+                    // v1–2 system calls with extra arguments ignore them (legacy spec §1.6).
+                    let mut xs = xs;
+                    xs.truncate(def.max_args);
                     return (Expr::Call(Callee::System(def), xs), ac + def.cost);
                 }
                 Some(Binding::Class(c)) => {
@@ -2151,14 +2342,14 @@ impl<'a> Lowerer<'a> {
         if let ExprKind::Index { target, index, .. } = &callee.kind {
             let (t, tc) = self.expr(target);
             let (i, ic) = self.expr(index);
-            let (xs, ac) = self.args(args);
+            let (xs, ac) = self.value_args(args);
             return (
                 Expr::Call(Callee::Index(Box::new(t), Box::new(i)), xs),
                 tc + ic + ac,
             );
         }
         let (c, cc) = self.expr(callee);
-        let (xs, ac) = self.args(args);
+        let (xs, ac) = self.value_args(args);
         (Expr::Call(Callee::Value(Box::new(c)), xs), cc + ac)
     }
 }
@@ -2178,6 +2369,14 @@ pub(crate) fn receiver_of_type(t: &Type) -> Option<stdlib::Receiver> {
 
 /// The file name reported by `getSourceFile()` for a snippet.
 pub(crate) const SOURCE_FILE: &str = "/<snippet>";
+
+fn is_call(e: &ast::Expr) -> bool {
+    match &e.kind {
+        ExprKind::Paren(inner) => is_call(inner),
+        ExprKind::Call { .. } => true,
+        _ => false,
+    }
+}
 
 fn is_not(e: &ast::Expr) -> bool {
     matches!(
