@@ -1484,7 +1484,10 @@ the same sequence. They are listed in each rule. **Open:** duplicate counts are 
    for `??=`. INCOMPATIBLE → `ASSIGNMENT_INCOMPATIBLE_TYPE` (E strict / W); strict and downcast →
    `DANGEROUS_CONVERSION_VARIABLE` (W). Params `[rhs text, value type, target text, target type]`,
    whole expression. For `=` the cast may be softened by narrowing (e.g. `m[k]` guarded by
-   `mapContainsKey`).
+   `mapContainsKey`). A global declared without a type is not a checked target (strict mode
+   still gives its slot the initialiser's type at run time). An assignment already refused for
+   its target (`CANNOT_REDEFINE_FUNCTION`, `CANNOT_ASSIGN_FINAL_FIELD`, `CANT_ASSIGN_VALUE`) is
+   still checked against the target's type for `=` (W) (oracle).
 5. `REFERENCE_DEPRECATED` (W, v2+, at `@`): unary `@`. `TRIPLE_EQUALS_DEPRECATED` (W, v4+, at the
    operator): `===`/`!==`.
 
@@ -1508,8 +1511,9 @@ the same sequence. They are listed in each rule. **Open:** duplicate counts are 
 11. Strict and the container type is not entirely indexable (and its narrowed type is not
     either) → `MAY_NOT_BE_INDEXABLE` (W); otherwise if no member type is indexable →
     `NOT_INDEXABLE` (W; the E-in-strict branch is unreachable). At the container, params
-    `[text, type]`. Indexable: string, Array, Map, Object, class instances, class values, any (Set
-    and Interval are not).
+    `[text, type]`. Indexable: string, Array, Map, Object, class instances, class values (Set
+    and Interval are not); `any` counts as possibly not indexable in strict mode (`any a = [1];
+    a[0]` warns, oracle).
 12. Key (or slice start only) vs container key type (Array/string/Interval → integer, Map → K,
     Object/instances/classes → string, any → any, others → none): INCOMPATIBLE →
     `INCOMPATIBLE_TYPE` (W, all modes); strict and UNSAFE_DOWNCAST → `DANGEROUS_CONVERSION` (W).

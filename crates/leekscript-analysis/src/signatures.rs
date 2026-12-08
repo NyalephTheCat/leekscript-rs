@@ -99,6 +99,7 @@ pub fn signatures(name: &str) -> Vec<Sig> {
         "arrayMap" | "arrayFilter" => vec![sig(&[arr(), fun()], arr())],
         "arraySort" => vec![sig(&[arr()], arr()), sig(&[arr(), fun()], arr())],
         "arrayConcat" => vec![sig(&[arr(), arr()], arr())],
+        "getSourceLine" => vec![sig(&[], Int)],
         // Oracle: start and end accept anything (null included), the step is an integer.
         "arraySlice" => vec![
             sig(&[arr(), Any], arr()),

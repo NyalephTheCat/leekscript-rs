@@ -2470,7 +2470,8 @@ impl<'s> Analyzer<'s> {
         let all = flags.iter().all(|f| *f == Some(true));
         let none = flags.iter().all(|f| *f == Some(false));
         let text = self.text(target.span);
-        if self.strict && !all && !ct.is_any() {
+        // Oracle: an `any` container too (`any a = [1]; a[0]`).
+        if self.strict && !all {
             self.warn(
                 ErrorCode::MayNotBeIndexable,
                 target.span,
@@ -2838,9 +2839,9 @@ impl<'s> Analyzer<'s> {
         match &target.kind {
             ExprKind::Ident(_) => match self.out.bindings.get(&NodeId::of(target))? {
                 Binding::Local(v) => inferred(&self.out.vars[*v].declared, &self.out.vars[*v].ty),
-                Binding::Global(g) => {
-                    inferred(&self.out.globals[*g].declared, &self.out.globals[*g].ty)
-                }
+                // Oracle: assignments to an untyped global are not checked (its slot still
+                // takes the initialiser's type in strict mode).
+                Binding::Global(g) => self.out.globals[*g].declared.clone(),
                 Binding::Field(c, n) => self.field_info(*c, n, false)?.1.declared,
                 Binding::StaticField(c, n) => self.field_info(*c, n, true)?.1.declared,
                 _ => None,
