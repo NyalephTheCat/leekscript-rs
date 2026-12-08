@@ -102,6 +102,8 @@ pub(crate) struct Analyzer<'s> {
     narrowings: Vec<Vec<(String, Type)>>,
     /// Facts deciding the map-entry narrowings ([`EntryFacts`]).
     entry_facts: EntryFacts,
+    /// Name spans of variables, globals and named functions (unused warnings).
+    name_spans: HashMap<(u8, usize), Span>,
     /// v5 generic functions: the type variable of the return type and of each parameter.
     generic_fns: HashMap<FuncId, GenericSig>,
     /// v5 generic classes: the type variable of each field typed by one, and of each
@@ -182,6 +184,7 @@ impl<'s> Analyzer<'s> {
             narrowings: vec![Vec::new()],
             entry_facts: EntryFacts::default(),
             generic_fns: HashMap::new(),
+            name_spans: HashMap::new(),
             generic_classes: HashMap::new(),
             fstack: Vec::new(),
             class_ctx: None,
@@ -318,7 +321,8 @@ impl<'s> Analyzer<'s> {
                     && !self.unused_ok_globals.contains(&g)
                 {
                     let name = info.name.clone();
-                    self.warn(ErrorCode::UnusedVariable, Span::default(), vec![name]);
+                    let span = self.name_span(NAME_GLOBAL, g);
+                    self.warn(ErrorCode::UnusedVariable, span, vec![name]);
                 }
             }
             for f in 1..self.out.funcs.len() {
@@ -329,7 +333,8 @@ impl<'s> Analyzer<'s> {
                     && !info.annotations.iter().any(|a| a == "unused")
                 {
                     let name = info.name.clone();
-                    self.warn(ErrorCode::UnusedFunction, Span::default(), vec![name]);
+                    let span = self.name_span(NAME_FUNC, f);
+                    self.warn(ErrorCode::UnusedFunction, span, vec![name]);
                 }
             }
         }
@@ -397,6 +402,7 @@ impl<'s> Analyzer<'s> {
             if let StmtKind::Function(f) = &s.kind {
                 let id = self.new_func(FuncKind::Named, f.name.name.clone(), None);
                 self.out.func_nodes.insert(NodeId::of(&**f), id);
+                self.name_spans.insert((NAME_FUNC, id), f.name.span);
                 if !f.type_params.is_empty() {
                     let ret = match &f.ret {
                         Some(ReturnSpec::Type(t)) => type_var(Some(t), &f.type_params),
@@ -444,6 +450,7 @@ impl<'s> Analyzer<'s> {
                     });
                     self.unused_ok_globals.push(id);
                     self.out.global_decls.insert(NodeId::of(item), id);
+                    self.name_spans.insert((NAME_GLOBAL, id), item.name.span);
                     self.prog
                         .insert(item.name.name.clone(), ProgName::Global(id));
                 }
@@ -457,6 +464,7 @@ impl<'s> Analyzer<'s> {
                         // Duplicate: reported by the parser's first pass.
                         let id = self.prog_global(&item.name.name).unwrap_or(0);
                         self.out.global_decls.insert(NodeId::of(item), id);
+                        self.name_spans.insert((NAME_GLOBAL, id), item.name.span);
                         continue;
                     }
                     let id = self.out.globals.len();
@@ -473,6 +481,7 @@ impl<'s> Analyzer<'s> {
                         self.unused_ok_globals.push(id);
                     }
                     self.out.global_decls.insert(NodeId::of(item), id);
+                    self.name_spans.insert((NAME_GLOBAL, id), item.name.span);
                     self.prog
                         .insert(item.name.name.clone(), ProgName::Global(id));
                 }
@@ -834,7 +843,8 @@ impl<'s> Analyzer<'s> {
             for (name, v) in scope.vars {
                 let info = &self.out.vars[v];
                 if info.uses == 0 && !name.starts_with('_') && !self.unused_ok_vars.contains(&v) {
-                    self.warn(ErrorCode::UnusedVariable, Span::default(), vec![name]);
+                    let span = self.name_span(NAME_VAR, v);
+                    self.warn(ErrorCode::UnusedVariable, span, vec![name]);
                 }
             }
         }
@@ -913,10 +923,19 @@ impl<'s> Analyzer<'s> {
             uses: 0,
         });
         let id = self.out.vars.len() - 1;
+        self.name_spans.insert((NAME_VAR, id), name.span);
         if let Some(s) = self.scopes.last_mut() {
             s.vars.push((name.name.clone(), id));
         }
         id
+    }
+
+    /// The span of a declared name ([`Analyzer::name_spans`]).
+    fn name_span(&self, kind: u8, id: usize) -> Span {
+        self.name_spans
+            .get(&(kind, id))
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Records that the current function uses variable `v` (captures across functions).
@@ -1204,8 +1223,14 @@ impl<'s> Analyzer<'s> {
         for member in &c.members {
             for a in &member.annotations {
                 if a.name.name == "todo" {
-                    let name = member_name(member);
-                    self.warn(ErrorCode::AnnotationTodo, a.name.span, vec![name]);
+                    // Oracle: at the member's name, without parameters.
+                    let span = match &member.kind {
+                        MemberKind::Field { name, .. } | MemberKind::Method { name, .. } => {
+                            name.span
+                        }
+                        MemberKind::Constructor { .. } => member.span,
+                    };
+                    self.warn(ErrorCode::AnnotationTodo, span, vec![]);
                 }
             }
         }
@@ -1368,11 +1393,7 @@ impl<'s> Analyzer<'s> {
         let id = self.out.func_nodes[&NodeId::of(f)];
         for a in &f.annotations {
             if a.name.name == "todo" {
-                self.warn(
-                    ErrorCode::AnnotationTodo,
-                    a.name.span,
-                    vec![f.name.name.clone()],
-                );
+                self.warn(ErrorCode::AnnotationTodo, f.name.span, vec![]);
             }
         }
         self.fstack.push(FCtx {
@@ -1947,11 +1968,7 @@ impl<'s> Analyzer<'s> {
         for item in &v.items {
             for a in &v.annotations {
                 if a.name.name == "todo" {
-                    self.warn(
-                        ErrorCode::AnnotationTodo,
-                        a.name.span,
-                        vec![item.name.name.clone()],
-                    );
+                    self.warn(ErrorCode::AnnotationTodo, item.name.span, vec![]);
                 }
             }
             // A lambda initialiser can refer to the variable itself (spec semantics §6.6.3).
@@ -2010,11 +2027,7 @@ impl<'s> Analyzer<'s> {
         for item in &g.items {
             for a in &g.annotations {
                 if a.name.name == "todo" {
-                    self.warn(
-                        ErrorCode::AnnotationTodo,
-                        a.name.span,
-                        vec![item.name.name.clone()],
-                    );
+                    self.warn(ErrorCode::AnnotationTodo, item.name.span, vec![]);
                 }
             }
             let id = self.out.global_decls.get(&NodeId::of(item)).copied();
@@ -4023,13 +4036,6 @@ pub(crate) fn arity(params: &[Param]) -> (usize, usize) {
     (min, params.len())
 }
 
-fn member_name(m: &ClassMember) -> String {
-    match &m.kind {
-        MemberKind::Field { name, .. } | MemberKind::Method { name, .. } => name.name.clone(),
-        MemberKind::Constructor { .. } => "constructor".into(),
-    }
-}
-
 fn strip_non_null(e: &Expr) -> &Expr {
     match &e.kind {
         ExprKind::Postfix {
@@ -4389,6 +4395,11 @@ fn visit_if<'a>(i: &'a IfStmt, f: &mut dyn FnMut(&'a Expr, bool)) {
         }
     }
 }
+
+/// Kinds of [`Analyzer::name_spans`] keys.
+const NAME_VAR: u8 = 0;
+const NAME_GLOBAL: u8 = 1;
+const NAME_FUNC: u8 = 2;
 
 /// Library functions reading a map without removing a key (their first argument keeps the
 /// map's entries, oracle).
