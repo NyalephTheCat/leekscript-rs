@@ -34,7 +34,10 @@ use leekscript_vm::{RunOptions, RunOutcome, run};
 use serde_json::{Value, json};
 
 /// Minimum overall pass rates (percent) per version (v1 … v5).
-const MIN_RATES: [(u32, f64); 5] = [(1, 99.9), (2, 99.9), (3, 99.85), (4, 99.74), (5, 99.8)];
+///
+/// v1 misses one case (`TestReference.java:37`, a captured variable aliased to an array element,
+/// legacy spec §10 item 7).
+const MIN_RATES: [(u32, f64); 5] = [(1, 99.95), (2, 100.0), (3, 100.0), (4, 100.0), (5, 100.0)];
 /// Minimum exact-ops rate (percent) over the `ops` cases of every version.
 const MIN_OPS_RATE: f64 = 100.0;
 
