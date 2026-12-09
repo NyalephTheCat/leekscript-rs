@@ -252,6 +252,15 @@ pub(crate) struct Vm<'p, 'h> {
     host: Option<&'h mut (dyn HostFunctions + 'h)>,
 }
 
+/// The name of a member place `o.name` (the key of any other place, as a string).
+fn member_name<'a>(p: &'a Place, k: &Value) -> std::borrow::Cow<'a, str> {
+    match (p, k) {
+        (Place::Member(_, n), _) => std::borrow::Cow::Borrowed(n.as_str()),
+        (_, Value::Str(s)) => std::borrow::Cow::Owned(s.to_string_lossy()),
+        _ => std::borrow::Cow::Borrowed(""),
+    }
+}
+
 /// Most buffers kept in each pool of [`VmState`].
 const POOL_MAX: usize = 256;
 
@@ -1320,10 +1329,7 @@ impl<'p, 'h> Vm<'p, 'h> {
                 match p {
                     Place::Index(..) => self.index_get(o, k, f.class),
                     _ => {
-                        let name = match k {
-                            Value::Str(s) => s.to_string_lossy(),
-                            _ => String::new(),
-                        };
+                        let name = member_name(p, k);
                         self.get_member(o, &name, f.class)
                     }
                 }
@@ -1392,10 +1398,7 @@ impl<'p, 'h> Vm<'p, 'h> {
                 self.index_set(o, &k, v, class)
             }
             _ => {
-                let name = match k {
-                    Value::Str(s) => s.to_string_lossy(),
-                    _ => String::new(),
-                };
+                let name = member_name(p, k);
                 self.set_member(o, &name, v, class)
             }
         }
@@ -1409,9 +1412,10 @@ impl<'p, 'h> Vm<'p, 'h> {
                 let k = self.eval(k, f)?;
                 Ok(Some((o, k)))
             }
-            Place::Member(o, n) => {
+            // The name is read from the place itself ([`member_name`]).
+            Place::Member(o, _) => {
                 let o = self.eval(o, f)?;
-                Ok(Some((o, Value::from(n.as_str()))))
+                Ok(Some((o, Value::Null)))
             }
             _ => Ok(None),
         }
@@ -1556,10 +1560,7 @@ impl<'p, 'h> Vm<'p, 'h> {
                 }
             }
             _ => {
-                let name = match &k {
-                    Value::Str(s) => s.to_string_lossy(),
-                    _ => String::new(),
-                };
+                let name = member_name(p, &k);
                 self.compound_member(op, &o, &name, v, f.class)
             }
         }
@@ -1990,10 +1991,7 @@ impl<'p, 'h> Vm<'p, 'h> {
                 }
             },
             _ => {
-                let name = match &k {
-                    Value::Str(s) => s.to_string_lossy(),
-                    _ => String::new(),
-                };
+                let name = member_name(p, &k);
                 self.incdec_member(&o, &name, inc, prefix, f.class)
             }
         }

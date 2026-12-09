@@ -647,7 +647,8 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
 
     fn place_key(&mut self, p: &Place, tk: u32) -> Value {
         match p {
-            Place::Member(_, n) => Value::from(n.as_str()),
+            // The name is read from the place itself.
+            Place::Member(..) => Value::Null,
             _ => self.take(tk),
         }
     }
