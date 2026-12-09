@@ -302,10 +302,12 @@ fn set_slot(slot: &mut Slot, new: Slot) {
     }
 }
 
-/// Drops the values of `slots` in order (as dropping the vector would) and empties it.
+/// Drops the values of `slots` and empties it. They are dropped last first: nothing runs
+/// between these drops (dropping a value only gives its RAM back), so the order is not
+/// observable.
 #[inline]
 fn clear_slots(slots: &mut Vec<Slot>) {
-    for s in slots.drain(..) {
+    while let Some(s) = slots.pop() {
         match s {
             Slot::Val(v) => discard(v),
             other => drop(other),
@@ -367,8 +369,8 @@ impl<'p, 'h> Vm<'p, 'h> {
         }
     }
 
-    /// Drops a frame as dropping it would (its slots in order, then its environment and
-    /// `this`), keeping its slot buffer for the next frames.
+    /// Drops a frame as dropping it would (its slots, then its environment and `this`),
+    /// keeping its slot buffer for the next frames.
     #[inline]
     fn free_frame(&mut self, mut frame: Frame) {
         clear_slots(&mut frame.slots);
@@ -389,10 +391,11 @@ impl<'p, 'h> Vm<'p, 'h> {
         }
     }
 
-    /// Drops the arguments left in `args` (in order) and keeps the buffer for the next calls.
+    /// Drops the arguments left in `args` (last first, as [`clear_slots`]) and keeps the
+    /// buffer for the next calls.
     #[inline]
     fn recycle_args(&mut self, mut args: Vec<Value>) {
-        for v in args.drain(..) {
+        while let Some(v) = args.pop() {
             discard(v);
         }
         if args.capacity() != 0 && args.capacity() <= 64 && self.s.arg_pool.len() < POOL_MAX {
