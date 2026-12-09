@@ -1,0 +1,146 @@
+# Editors
+
+Editor support comes from one binary, `lsc`: a command-line checker, formatter and runner that
+also serves the Language Server Protocol (`lsc lsp`, over stdio). Any LSP-capable editor can use
+it; this page covers VS Code and Neovim.
+
+## Installing the CLI
+
+From the repository root:
+
+```sh
+cargo install --path crates/leekscript-cli          # installs lsc into ~/.cargo/bin
+# or
+cargo build --release -p leekscript-cli             # builds target/release/lsc
+```
+
+Commands:
+
+| Command | Purpose |
+|---|---|
+| `lsc check <files\|dirs> [--version N] [--strict] [--manifest FILE]` | Report diagnostics (official codes) in a compiler-like format; exit code 1 on errors. A directory checks its programs: the files no other file of it includes. |
+| `lsc fmt [--check] <files\|dirs\|->` | Format in place (`-`: stdin to stdout); `--check` only lists the files that would change (exit code 1). |
+| `lsc run <file> [--version N] [--strict] [--max-ops N] [--manifest FILE]` | Compile (includes resolved) and run the main block; prints the log, the result and the operation count. Host functions have no implementation here. |
+| `lsc lsp` | Start the language server on stdio. |
+| `lsc manifest validate <file>` | Validate a host manifest. |
+
+Includes are resolved from the project root (below): `include("lib/x")` names the file
+relative to the including file's folder (a leading `/` starts from the root), as written or
+with a `.leek` / `.ls` extension.
+
+## Project configuration
+
+A `leekscript.toml` file is looked up in the source file's directory and then in each parent;
+the directory that holds it is the project root. Every key is optional:
+
+```toml
+version = 4                              # default version for files without a // @version pragma
+strict = false                           # default strict mode
+manifest = ".leekscript/manifest.json"   # host manifest, relative to this file
+
+[format]
+indent-style = "tabs"                    # or "spaces"
+indent-width = 4
+max-width = 100
+brace-style = "same-line"                # or "next-line"
+```
+
+A `// @version:N` or `// @strict` pragma in a file always wins over these defaults.
+
+### Host manifest
+
+The toolchain knows only LeekScript and its standard library; it knows nothing about Leek Wars.
+The functions and constants a host provides (for Leek Wars, the fight functions such as
+`getCell` or `useWeapon` and constants such as `WEAPON_PISTOL`) come from a host manifest, a JSON
+file. The manifest is chosen in this order:
+
+1. the editor setting (`leekscript.manifestPath`) or the CLI option `--manifest`;
+2. `manifest` in `leekscript.toml`;
+3. `.leekscript/manifest.json` in the project root;
+4. none: only the standard library is known, and host functions are reported as unknown names.
+
+To get the Leek Wars manifest, run this in a checkout of the fight generator
+(`leekwars-generator`):
+
+```sh
+cargo xtask manifest --output <project>/.leekscript/manifest.json
+```
+
+It exports the fight functions and constants. Parameter names come from the latest game-data
+snapshot when one is available (otherwise they stay `arg0`, `arg1`, ...).
+
+## Language server features
+
+- Diagnostics with the official error codes, aware of `include`d files.
+- Hover.
+- Go to definition and find references.
+- Completion and signature help.
+- Document symbols.
+- Semantic tokens.
+- Rename.
+- Formatting (the same formatter as `lsc fmt`, configured by `[format]`).
+
+## VS Code
+
+The extension lives in `editors/vscode/` and is not published on the Marketplace. Build it with
+Node.js:
+
+```sh
+cd editors/vscode
+npm install
+npm run compile
+npx @vscode/vsce package
+code --install-extension leekscript-*.vsix
+```
+
+Instead of packaging, you can link the folder into the extensions directory and reload VS Code:
+`ln -s "$PWD" ~/.vscode/extensions/nyaleph.leekscript`.
+
+It registers the `leekscript` language for `.leek` (the official compiler's package files) and
+`.ls` files, provides TextMate highlighting, and starts `lsc lsp`. Settings:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `leekscript.serverPath` | `"lsc"` | Path to the `lsc` binary. |
+| `leekscript.manifestPath` | `null` | Host manifest; relative paths resolve against the workspace folder. |
+| `leekscript.version` | `4` | Default language version (1 to 5). |
+| `leekscript.strict` | `false` | Default strict mode. |
+| `leekscript.trace.server` | `"off"` | LSP trace in the output channel (`messages`, `verbose`). |
+
+The command **LeekScript: Restart Language Server** restarts the server, for example after
+rebuilding `lsc`.
+
+The extension sends `manifestPath`, `version` and `strict` as initialization options, and the
+whole `leekscript` section through `workspace/didChangeConfiguration` whenever it changes. It
+also notifies the server when a `leekscript.toml` or `.leekscript/manifest.json` file changes.
+
+## Neovim
+
+Neovim 0.11 or later, with its built-in LSP client:
+
+```lua
+vim.filetype.add({ extension = { leek = 'leekscript', ls = 'leekscript' } })
+
+vim.lsp.config('leekscript', {
+  cmd = { 'lsc', 'lsp' },
+  filetypes = { 'leekscript' },
+  root_markers = { 'leekscript.toml', '.leekscript', '.git' },
+  init_options = {
+    manifestPath = nil, -- absolute path, or nil to use leekscript.toml / .leekscript/manifest.json
+    version = 4,
+    strict = false,
+  },
+  settings = {
+    leekscript = { manifestPath = nil, version = 4, strict = false },
+  },
+})
+vim.lsp.enable('leekscript')
+```
+
+Notes:
+
+- `.ls` is also the LiveScript extension; drop `ls = 'leekscript'` if you use LiveScript.
+- Format with `vim.lsp.buf.format()` (or map it, or call it from a `BufWritePre` autocommand).
+- There is no tree-sitter grammar. Highlighting comes from the server's semantic tokens
+  (keywords, strings, numbers, comments, operators and every resolved name), which Neovim
+  applies automatically once the server is attached.

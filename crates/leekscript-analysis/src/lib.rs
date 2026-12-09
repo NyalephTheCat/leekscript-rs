@@ -340,6 +340,16 @@ impl Hierarchy for Analysis {
     }
 }
 
+/// Names of the language constants of a version (`PI`, `SORT_ASC`, …; host constants are not
+/// included), in the order of the specification (stdlib §14.2).
+pub fn constant_names(version: u32) -> Vec<&'static str> {
+    let mut names = analyzer::CONSTANTS.to_vec();
+    if version >= 5 {
+        names.extend_from_slice(analyzer::V5_CONSTANTS);
+    }
+    names
+}
+
 /// Analyses a parsed file. `source` is the text that was parsed (used for diagnostic
 /// parameters quoting source text).
 ///

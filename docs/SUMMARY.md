@@ -10,6 +10,10 @@
 - [Standard library](spec/stdlib.md)
 - [Versions 1 to 3](spec/legacy.md)
 
+# Tools
+
+- [Editors](editors.md)
+
 # Project
 
 - [Conformance](conformance.md)

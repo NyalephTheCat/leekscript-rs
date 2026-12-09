@@ -43,7 +43,7 @@ struct ClassCtx {
 }
 
 /// Language constants known to the analysis (stdlib §14.2).
-const CONSTANTS: &[&str] = &[
+pub(crate) const CONSTANTS: &[&str] = &[
     "PI",
     "E",
     "Infinity",
@@ -72,7 +72,7 @@ const CONSTANTS: &[&str] = &[
 ];
 
 /// Language constants of v5 only (stdlib §14.2): before, the names are free.
-const V5_CONSTANTS: &[&str] = &[
+pub(crate) const V5_CONSTANTS: &[&str] = &[
     "COLOR_BLACK",
     "COLOR_WHITE",
     "COLOR_GRAY",

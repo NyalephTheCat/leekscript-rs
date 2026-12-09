@@ -1,0 +1,119 @@
+{
+  "name": "leekscript",
+  "displayName": "LeekScript",
+  "description": "LeekScript language support (syntax highlighting and the leekscript-rs language server).",
+  "version": "0.1.0",
+  "publisher": "nyaleph",
+  "private": true,
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/NyalephTheCat/leekscript-rs"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Formatters",
+    "Linters"
+  ],
+  "keywords": [
+    "leekscript",
+    "leek wars"
+  ],
+  "main": "./out/extension.js",
+  "activationEvents": [
+    "onLanguage:leekscript",
+    "workspaceContains:**/leekscript.toml"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "leekscript",
+        "aliases": [
+          "LeekScript",
+          "leekscript"
+        ],
+        "extensions": [
+          ".leek",
+          ".ls"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "leekscript",
+        "scopeName": "source.leekscript",
+        "path": "./syntaxes/leekscript.tmLanguage.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "leekscript.restartServer",
+        "title": "Restart Language Server",
+        "category": "LeekScript"
+      }
+    ],
+    "configuration": {
+      "title": "LeekScript",
+      "properties": {
+        "leekscript.serverPath": {
+          "type": "string",
+          "default": "lsc",
+          "markdownDescription": "Path to the `lsc` binary (started as `lsc lsp`). A bare name is looked up on `PATH`.",
+          "scope": "machine-overridable"
+        },
+        "leekscript.manifestPath": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "markdownDescription": "Host manifest JSON declaring the host's functions and constants (for example the Leek Wars fight functions). Relative paths resolve against the workspace folder. When unset, `manifest` in `leekscript.toml` or `.leekscript/manifest.json` in the project root is used.",
+          "scope": "resource"
+        },
+        "leekscript.version": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5,
+          "default": 4,
+          "markdownDescription": "Default language version for files without a `// @version:N` pragma.",
+          "scope": "resource"
+        },
+        "leekscript.strict": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Default strict mode for files without a `// @strict` pragma.",
+          "scope": "resource"
+        },
+        "leekscript.trace.server": {
+          "type": "string",
+          "enum": [
+            "off",
+            "messages",
+            "verbose"
+          ],
+          "default": "off",
+          "description": "Trace the communication between VS Code and the LeekScript language server.",
+          "scope": "window"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "package": "npx @vscode/vsce package"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "~1.85.0",
+    "typescript": "^5.4.0"
+  }
+}

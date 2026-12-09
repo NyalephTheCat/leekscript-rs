@@ -1,0 +1,52 @@
+# LeekScript for VS Code
+
+Syntax highlighting for LeekScript (`.leek`, `.ls`) and a client for the leekscript-rs language
+server (`lsc lsp`): diagnostics, hover, go to definition, references, completion, signature help,
+symbols, semantic tokens, rename and formatting.
+
+## Requirements
+
+The `lsc` binary, on `PATH` or set with `leekscript.serverPath`. From the repository root:
+
+```sh
+cargo install --path crates/leekscript-cli
+```
+
+Without it the extension still highlights syntax but reports that the server could not start.
+
+## Settings
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `leekscript.serverPath` | `"lsc"` | Path to the `lsc` binary. Changing it restarts the server. |
+| `leekscript.manifestPath` | `null` | Host manifest JSON (functions and constants of the host, e.g. the Leek Wars fight functions). Relative paths resolve against the workspace folder. When unset, the server uses `manifest` in `leekscript.toml`, then `.leekscript/manifest.json` in the project root. |
+| `leekscript.version` | `4` | Language version (1 to 5) for files without a `// @version:N` pragma. |
+| `leekscript.strict` | `false` | Strict mode for files without a `// @strict` pragma. |
+| `leekscript.trace.server` | `"off"` | Log the LSP traffic in the "LeekScript" output channel (`messages`, `verbose`). |
+
+The command **LeekScript: Restart Language Server** restarts the server, for example after
+rebuilding `lsc`.
+
+## Building and installing
+
+```sh
+npm install
+npm run compile
+```
+
+Then either package and install it:
+
+```sh
+npx @vscode/vsce package
+code --install-extension leekscript-*.vsix
+```
+
+or link the folder into the extensions directory and reload VS Code:
+
+```sh
+ln -s "$PWD" ~/.vscode/extensions/nyaleph.leekscript
+```
+
+The extension is not published on the Marketplace.
+
+See also the [editor setup guide](../../docs/editors.md).

@@ -85,6 +85,13 @@ impl Parsed {
 /// Pragmas may override the version (1 to 4, or 5 with [`ParseOptions::allow_unreleased`]) and
 /// turn strict mode on (spec §1.2).
 pub fn parse(source: &str, options: &ParseOptions) -> Parsed {
+    parse_with_classes(source, options, &[])
+}
+
+/// Like [`parse`], with `classes` known as user class names (usable as types) besides the
+/// classes the file declares: what a file of a multi-file program, whose other files declare
+/// classes, needs to be parsed alone (formatters, editors).
+pub fn parse_with_classes(source: &str, options: &ParseOptions, classes: &[&str]) -> Parsed {
     let max_version = if options.allow_unreleased { 5 } else { 4 };
     let pragmas = pragma::read_pragmas(source, options.version.number(), max_version);
     let version = pragmas
@@ -96,6 +103,9 @@ pub fn parse(source: &str, options: &ParseOptions) -> Parsed {
     let mut diagnostics = pragmas.diagnostics;
     diagnostics.extend(lexed.diagnostics);
     let mut parser = parser::Parser::new(source, lexed.tokens, version, diagnostics);
+    parser
+        .class_names
+        .extend(classes.iter().map(|c| (*c).to_string()));
     let statements = parser.run();
     let program = Program {
         statements,

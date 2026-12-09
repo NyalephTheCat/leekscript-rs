@@ -1,0 +1,114 @@
+import * as path from "path";
+import * as vscode from "vscode";
+import {
+  LanguageClient,
+  LanguageClientOptions,
+  ServerOptions,
+  TransportKind,
+} from "vscode-languageclient/node";
+
+const SECTION = "leekscript";
+
+let client: LanguageClient | undefined;
+let watchers: vscode.FileSystemWatcher[] = [];
+
+export async function activate(context: vscode.ExtensionContext): Promise<void> {
+  // Project configuration and the default manifest location; the server re-reads them on change.
+  watchers = [
+    vscode.workspace.createFileSystemWatcher("**/leekscript.toml"),
+    vscode.workspace.createFileSystemWatcher("**/.leekscript/manifest.json"),
+  ];
+  context.subscriptions.push(
+    ...watchers,
+    vscode.commands.registerCommand("leekscript.restartServer", async () => {
+      await stopClient();
+      await startClient();
+    }),
+    vscode.workspace.onDidChangeConfiguration(async (event) => {
+      // The server path is only read at start-up; the other settings reach the running server
+      // through workspace/didChangeConfiguration.
+      if (event.affectsConfiguration(`${SECTION}.serverPath`)) {
+        await stopClient();
+        await startClient();
+      }
+    }),
+  );
+  await startClient();
+}
+
+export async function deactivate(): Promise<void> {
+  await stopClient();
+}
+
+async function startClient(): Promise<void> {
+  const config = vscode.workspace.getConfiguration(SECTION);
+  const command = config.get<string>("serverPath") || "lsc";
+
+  const serverOptions: ServerOptions = {
+    run: { command, args: ["lsp"], transport: TransportKind.stdio },
+    debug: { command, args: ["lsp"], transport: TransportKind.stdio },
+  };
+
+  const clientOptions: LanguageClientOptions = {
+    documentSelector: [
+      { scheme: "file", language: "leekscript" },
+      { scheme: "untitled", language: "leekscript" },
+    ],
+    initializationOptions: {
+      manifestPath: resolveManifestPath(config.get<string | null>("manifestPath") ?? null),
+      version: config.get<number>("version", 4),
+      strict: config.get<boolean>("strict", false),
+    },
+    synchronize: {
+      configurationSection: SECTION,
+      fileEvents: watchers,
+    },
+  };
+
+  const newClient = new LanguageClient(SECTION, "LeekScript", serverOptions, clientOptions);
+  client = newClient;
+  try {
+    await newClient.start();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    // Not awaited: activation must not wait for the user to dismiss the message.
+    void vscode.window
+      .showErrorMessage(
+        `LeekScript: could not start the language server "${command} lsp": ${message}. ` +
+          "Install lsc or set leekscript.serverPath.",
+        "Open Settings",
+      )
+      .then((choice) => {
+        if (choice === "Open Settings") {
+          void vscode.commands.executeCommand(
+            "workbench.action.openSettings",
+            `${SECTION}.serverPath`,
+          );
+        }
+      });
+  }
+}
+
+async function stopClient(): Promise<void> {
+  const current = client;
+  client = undefined;
+  if (current) {
+    try {
+      await current.dispose();
+    } catch {
+      // A client that failed to start has nothing left to stop.
+    }
+  }
+}
+
+/** Resolves a relative manifest path against the first workspace folder, when there is one. */
+function resolveManifestPath(value: string | null): string | null {
+  if (!value) {
+    return null;
+  }
+  if (path.isAbsolute(value)) {
+    return value;
+  }
+  const folder = vscode.workspace.workspaceFolders?.[0];
+  return folder ? path.join(folder.uri.fsPath, value) : value;
+}

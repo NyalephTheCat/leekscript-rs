@@ -1,0 +1,1032 @@
+//! The language features, on top of the [`Workspace`].
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use leekscript_analysis::{ClassId, Type, VarKind};
+use leekscript_runtime::stdlib::{FUNCTIONS, Lookup, lookup};
+use leekscript_syntax::Severity;
+use leekscript_syntax::ast::{MemberKind, StmtKind};
+use lsp_types as lsp;
+use lsp_types::{
+    CompletionItem, CompletionItemKind, DocumentSymbol, Hover, HoverContents, InsertTextFormat,
+    Location, MarkupContent, MarkupKind, ParameterInformation, ParameterLabel, Position, Range,
+    SemanticToken, SemanticTokenModifier, SemanticTokenType, SignatureHelp, SignatureInformation,
+    SymbolKind, TextEdit, Uri,
+};
+
+use crate::docs::{self, Signature};
+use crate::index::{Sym, class_of_type};
+use crate::program::Analysed;
+use crate::uri::path_to_uri;
+use crate::workspace::{Entry, Workspace};
+
+/// Semantic token types, in legend order.
+pub const TOKEN_TYPES: [SemanticTokenType; 12] = [
+    SemanticTokenType::FUNCTION,
+    SemanticTokenType::METHOD,
+    SemanticTokenType::CLASS,
+    SemanticTokenType::VARIABLE,
+    SemanticTokenType::PARAMETER,
+    SemanticTokenType::PROPERTY,
+    SemanticTokenType::TYPE,
+    SemanticTokenType::KEYWORD,
+    SemanticTokenType::STRING,
+    SemanticTokenType::NUMBER,
+    SemanticTokenType::COMMENT,
+    SemanticTokenType::OPERATOR,
+];
+
+/// Semantic token modifiers, in legend order (bit `i` is modifier `i`).
+pub const TOKEN_MODIFIERS: [SemanticTokenModifier; 5] = [
+    SemanticTokenModifier::DECLARATION,
+    SemanticTokenModifier::READONLY,
+    SemanticTokenModifier::STATIC,
+    SemanticTokenModifier::DEFAULT_LIBRARY,
+    SemanticTokenModifier::DEPRECATED,
+];
+
+/// Keywords offered by completion, with the first version where they exist.
+const KEYWORDS: &[(&str, u32)] = &[
+    ("var", 1),
+    ("global", 1),
+    ("function", 1),
+    ("return", 1),
+    ("if", 1),
+    ("else", 1),
+    ("while", 1),
+    ("for", 1),
+    ("in", 1),
+    ("do", 1),
+    ("break", 1),
+    ("continue", 1),
+    ("true", 1),
+    ("false", 1),
+    ("null", 1),
+    ("not", 1),
+    ("and", 1),
+    ("or", 1),
+    ("xor", 1),
+    ("include", 1),
+    ("class", 2),
+    ("extends", 2),
+    ("new", 2),
+    ("this", 2),
+    ("super", 2),
+    ("static", 2),
+    ("public", 2),
+    ("private", 2),
+    ("protected", 2),
+    ("constructor", 2),
+    ("instanceof", 2),
+    ("final", 3),
+    ("switch", 3),
+    ("case", 3),
+    ("default", 3),
+    ("as", 4),
+    ("integer", 4),
+    ("real", 4),
+    ("boolean", 4),
+    ("string", 4),
+    ("any", 4),
+    ("void", 4),
+    ("big_integer", 4),
+    ("match", 5),
+];
+
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+/// A position in a file of an entry.
+fn global_offset(e: &Entry, file: usize, pos: Position) -> usize {
+    let f = &e.prog.files[file];
+    e.prog.global_offset(file, f.lines.offset(&f.text, pos))
+}
+
+fn location(p: &Analysed, span: leekscript_syntax::Span) -> Location {
+    let (file, range) = p.span_range(span);
+    Location::new(path_to_uri(&p.files[file].path), range)
+}
+
+/// Converts the diagnostics of every program containing one of `roots`' files, by file.
+pub fn diagnostics(ws: &Workspace, roots: &[PathBuf]) -> Vec<(PathBuf, Vec<lsp::Diagnostic>)> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    for r in roots {
+        if let Some(e) = ws.programs.get(r) {
+            for f in &e.prog.files {
+                if !files.contains(&f.path) {
+                    files.push(f.path.clone());
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for path in files {
+        let mut seen = HashSet::new();
+        let mut diags = Vec::new();
+        let mut entries: Vec<&Entry> = ws
+            .programs
+            .values()
+            .filter(|e| e.prog.file_index(&path).is_some())
+            .collect();
+        entries.sort_by(|a, b| a.prog.root.cmp(&b.prog.root));
+        for e in entries {
+            let p = &e.prog;
+            let fi = p.file_index(&path).unwrap_or(0);
+            for d in p.diagnostics.iter().filter(|d| d.file == fi) {
+                let f = &p.files[fi];
+                let mut end = d.end;
+                if end == d.start {
+                    end = f.text[d.start..]
+                        .chars()
+                        .next()
+                        .filter(|c| *c != '\n')
+                        .map_or(d.start, |c| d.start + c.len_utf8());
+                }
+                let range = f.lines.range(&f.text, d.start, end);
+                let key = (
+                    range.start.line,
+                    range.start.character,
+                    range.end.line,
+                    range.end.character,
+                    d.diagnostic.code.name(),
+                );
+                if !seen.insert(key) {
+                    continue;
+                }
+                diags.push(lsp::Diagnostic {
+                    range,
+                    severity: Some(match d.diagnostic.severity {
+                        Severity::Error => lsp::DiagnosticSeverity::ERROR,
+                        Severity::Warning => lsp::DiagnosticSeverity::WARNING,
+                    }),
+                    code: Some(lsp::NumberOrString::String(
+                        d.diagnostic.code.name().to_string(),
+                    )),
+                    source: Some("leekscript".into()),
+                    message: message(&d.diagnostic),
+                    ..Default::default()
+                });
+            }
+        }
+        out.push((path, diags));
+    }
+    out
+}
+
+/// A readable message: the code in words, then its parameters.
+pub fn message(d: &leekscript_syntax::Diagnostic) -> String {
+    let name = d.code.name();
+    let mut words = name.to_lowercase().replace('_', " ");
+    if let Some(first) = words.get(0..1) {
+        words = first.to_uppercase() + &words[1..];
+    }
+    if d.params.is_empty() {
+        words
+    } else {
+        format!("{words}: {}", d.params.join(", "))
+    }
+}
+
+/// `textDocument/hover`.
+pub fn hover(ws: &mut Workspace, path: &Path, pos: Position) -> Option<Hover> {
+    for (e, fi) in ws.programs_of(path) {
+        let g = global_offset(e, fi, pos);
+        let Some(o) = e.prog.index.occ_at(g) else {
+            continue;
+        };
+        let text = docs::hover(&e.prog, e.manifest.as_deref(), &o.sym, o.ty.as_ref())?;
+        return Some(Hover {
+            contents: HoverContents::Markup(MarkupContent {
+                kind: MarkupKind::Markdown,
+                value: text,
+            }),
+            range: Some(e.prog.span_range(o.span).1),
+        });
+    }
+    None
+}
+
+/// `textDocument/definition`.
+pub fn definition(ws: &mut Workspace, path: &Path, pos: Position) -> Vec<Location> {
+    for (e, fi) in ws.programs_of(path) {
+        let g = global_offset(e, fi, pos);
+        if let Some(o) = e.prog.index.occ_at(g) {
+            let locs: Vec<Location> = e
+                .prog
+                .index
+                .decls(&o.sym)
+                .map(|d| location(&e.prog, d.span))
+                .collect();
+            if !locs.is_empty() {
+                return locs;
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// Every occurrence of the user symbol at a position, over every program containing the file.
+fn occurrences(ws: &mut Workspace, path: &Path, pos: Position, decl: bool) -> Vec<Location> {
+    let mut out: Vec<Location> = Vec::new();
+    for (e, fi) in ws.programs_of(path) {
+        let g = global_offset(e, fi, pos);
+        let Some(o) = e.prog.index.occ_at(g) else {
+            continue;
+        };
+        if !o.sym.is_user() {
+            continue;
+        }
+        for r in e.prog.index.refs(&o.sym) {
+            if !decl && r.decl {
+                continue;
+            }
+            let l = location(&e.prog, r.span);
+            if !out.contains(&l) {
+                out.push(l);
+            }
+        }
+    }
+    out
+}
+
+/// `textDocument/references`.
+pub fn references(ws: &mut Workspace, path: &Path, pos: Position, decl: bool) -> Vec<Location> {
+    occurrences(ws, path, pos, decl)
+}
+
+/// `textDocument/prepareRename`: the range of a renamable name.
+pub fn prepare_rename(ws: &mut Workspace, path: &Path, pos: Position) -> Option<Range> {
+    for (e, fi) in ws.programs_of(path) {
+        let g = global_offset(e, fi, pos);
+        if let Some(o) = e.prog.index.occ_at(g) {
+            return o.sym.is_user().then(|| e.prog.span_range(o.span).1);
+        }
+    }
+    None
+}
+
+/// Whether `name` is a valid new name.
+pub fn valid_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_alphabetic() || first == '_' || first == '$')
+        && chars.all(is_ident_char)
+        && !KEYWORDS.iter().any(|(k, _)| *k == name)
+        && !leekscript_syntax::token::is_reserved_word(name)
+}
+
+/// `textDocument/rename`.
+#[allow(clippy::mutable_key_type)] // `Uri` caches parsed parts; its hash uses the text only.
+pub fn rename(
+    ws: &mut Workspace,
+    path: &Path,
+    pos: Position,
+    new_name: &str,
+) -> Result<lsp::WorkspaceEdit, String> {
+    if !valid_name(new_name) {
+        return Err(format!("`{new_name}` is not a valid name"));
+    }
+    if prepare_rename(ws, path, pos).is_none() {
+        return Err("only names declared in the program can be renamed".into());
+    }
+    let mut changes: HashMap<Uri, Vec<TextEdit>> = HashMap::new();
+    for l in occurrences(ws, path, pos, true) {
+        changes.entry(l.uri).or_default().push(TextEdit {
+            range: l.range,
+            new_text: new_name.to_string(),
+        });
+    }
+    Ok(lsp::WorkspaceEdit {
+        changes: Some(changes),
+        ..Default::default()
+    })
+}
+
+/// `textDocument/formatting`: one edit replacing the whole text, or none.
+pub fn format(ws: &mut Workspace, path: &Path) -> Result<Vec<TextEdit>, String> {
+    let text = ws.read(path).ok_or("file not found")?;
+    let project = ws.project_of(path);
+    let mut config = project.config.format.clone();
+    config.version = project
+        .config
+        .language_version()
+        .unwrap_or(ws.settings.version);
+    // Classes declared by the other files of the project are types in this one.
+    let classes: Vec<String> = ws
+        .project_files(&project.root)
+        .iter()
+        .filter(|f| f.as_path() != path)
+        .filter_map(|f| ws.read(f))
+        .flat_map(|t| leekscript_fmt::declared_classes(&t, config.version))
+        .collect();
+    let classes: Vec<&str> = classes.iter().map(String::as_str).collect();
+    let out =
+        leekscript_fmt::format_with_classes(&text, &config, &classes).map_err(|e| e.to_string())?;
+    if out == text {
+        return Ok(Vec::new());
+    }
+    let lines = crate::lines::LineMap::new(&text);
+    Ok(vec![TextEdit {
+        range: lines.range(&text, 0, text.len()),
+        new_text: out,
+    }])
+}
+
+fn sig_info(s: &Signature, active: usize) -> SignatureInformation {
+    SignatureInformation {
+        label: s.label(),
+        documentation: None,
+        parameters: Some(
+            s.params
+                .iter()
+                .map(|p| ParameterInformation {
+                    label: ParameterLabel::Simple(p.clone()),
+                    documentation: None,
+                })
+                .collect(),
+        ),
+        active_parameter: Some(active as u32),
+    }
+}
+
+/// The class and static-ness of a receiver written before a `.` ending at `dot` (a file
+/// offset), or the name of a built-in class / type for v5 methods.
+enum Receiver {
+    Class(ClassId, bool),
+    Builtin(&'static str, bool),
+}
+
+fn builtin_of(t: &Type) -> Option<&'static str> {
+    Some(match t.without_null() {
+        Type::Array(_) => "Array",
+        Type::Map(..) => "Map",
+        Type::Set(_) => "Set",
+        Type::Interval(_) => "Interval",
+        Type::Str => "String",
+        Type::Int | Type::Real | Type::Big => "Math",
+        _ => return None,
+    })
+}
+
+fn receiver(e: &Entry, fi: usize, text: &str, dot: usize) -> Option<Receiver> {
+    let p = &e.prog;
+    let before = &text[..dot];
+    let trimmed = before.trim_end();
+    let start = trimmed
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| is_ident_char(*c))
+        .last()
+        .map(|(i, _)| i)?;
+    let word = &trimmed[start..];
+    let analysed = &p.files[fi].text;
+    // Positions are only meaningful in the analysed text up to where it equals the current one.
+    let same = analysed.get(..trimmed.len()) == Some(trimmed);
+    let g = p.global_offset(fi, start.min(analysed.len()));
+    if word == "this" {
+        return p.index.class_at(g).map(|c| Receiver::Class(c, false));
+    }
+    if same
+        && let Some(o) = p.index.occ_at(g)
+        && o.span.start as usize == g
+    {
+        match &o.sym {
+            Sym::Class(c) => return Some(Receiver::Class(*c, true)),
+            Sym::BuiltinClass(n) => {
+                let n = if n == "Number" { "Math" } else { n.as_str() };
+                return FUNCTIONS
+                    .iter()
+                    .find_map(|d| (d.class == Some(n)).then(|| d.class.unwrap_or("")))
+                    .map(|c| Receiver::Builtin(c, true));
+            }
+            Sym::Local(v) => {
+                if let Some(t) = p.index.var_types.get(v).or(o.ty.as_ref()) {
+                    return receiver_of_type(t);
+                }
+            }
+            Sym::Global(gl) => {
+                if let Some(t) = p.index.global_types.get(gl).or(o.ty.as_ref()) {
+                    return receiver_of_type(t);
+                }
+            }
+            _ => {
+                if let Some(t) = &o.ty {
+                    return receiver_of_type(t);
+                }
+            }
+        }
+    }
+    // Stale index (the text changed): by name.
+    if let Some(&c) = p.analysis.class_names.get(word) {
+        return Some(Receiver::Class(c, true));
+    }
+    let local = p
+        .index
+        .locals_at(g)
+        .into_iter()
+        .rev()
+        .find(|l| l.name == word)
+        .and_then(|l| p.index.var_types.get(&l.var));
+    if let Some(t) = local {
+        return receiver_of_type(t);
+    }
+    let class = if word == "Number" { "Math" } else { word };
+    FUNCTIONS
+        .iter()
+        .find_map(|d| d.class.filter(|c| *c == class))
+        .map(|c| Receiver::Builtin(c, true))
+}
+
+fn receiver_of_type(t: &Type) -> Option<Receiver> {
+    if let Some((c, st)) = class_of_type(t) {
+        return Some(Receiver::Class(c, st));
+    }
+    builtin_of(t).map(|b| Receiver::Builtin(b, false))
+}
+
+/// `textDocument/signatureHelp`, found textually (the call may not parse yet).
+pub fn signature_help(ws: &mut Workspace, path: &Path, pos: Position) -> Option<SignatureHelp> {
+    let current = ws.read(path);
+    let (e, fi) = ws.completion_program(path)?;
+    let text = current.unwrap_or_else(|| e.prog.files[fi].text.clone());
+    let lines = crate::lines::LineMap::new(&text);
+    let cursor = lines.offset(&text, pos);
+    let (open, commas) = open_call(&text[..cursor])?;
+    let head = text[..open].trim_end();
+    let name_start = head
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| is_ident_char(*c))
+        .last()
+        .map(|(i, _)| i)?;
+    let name = &head[name_start..];
+    let before = head[..name_start].trim_end();
+    let p = &e.prog;
+    let v = p.version.number() as u8;
+    let manifest = e.manifest.as_deref();
+    let mut sigs: Vec<Signature> = Vec::new();
+    if let Some(dot_rel) = before.strip_suffix('.').map(str::len) {
+        match receiver(e, fi, &text, dot_rel) {
+            Some(Receiver::Class(c, _)) => {
+                if let Some(decl) = crate::index::member_class(&p.analysis, c, name) {
+                    sigs = docs::signatures(p, manifest, &Sym::Member(decl, name.to_string()));
+                }
+            }
+            Some(Receiver::Builtin(class, is_static)) => {
+                if let Some(d) = FUNCTIONS
+                    .iter()
+                    .find(|d| d.class == Some(class) && d.method_name() == name)
+                {
+                    sigs = docs::stdlib_signatures(d);
+                    for s in &mut sigs {
+                        s.name = name.to_string();
+                        if !is_static && !s.params.is_empty() {
+                            s.params.remove(0);
+                            s.names.remove(0);
+                            s.min = s.min.saturating_sub(1);
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+    } else {
+        let g = p.global_offset(fi, name_start.min(p.files[fi].text.len()));
+        let sym = match p.index.occ_at(g) {
+            Some(o) if p.text_of(o.span) == name => Some(o.sym.clone()),
+            _ => None,
+        }
+        .or_else(|| {
+            if p.analysis.class_names.contains_key(name) {
+                p.analysis.class_names.get(name).map(|&c| Sym::Class(c))
+            } else if p.analysis.function_names.contains_key(name) {
+                Some(Sym::Function(name.to_string()))
+            } else {
+                Some(Sym::System(name.to_string()))
+            }
+        })?;
+        sigs = docs::signatures(p, manifest, &sym);
+        let _ = v;
+    }
+    if sigs.is_empty() {
+        return None;
+    }
+    let active_sig = sigs
+        .iter()
+        .position(|s| s.params.len() > commas)
+        .unwrap_or(0);
+    Some(SignatureHelp {
+        signatures: sigs.iter().map(|s| sig_info(s, commas)).collect(),
+        active_signature: Some(active_sig as u32),
+        active_parameter: Some(commas as u32),
+    })
+}
+
+/// The unclosed `(` before the end of `text` and the number of top-level commas after it.
+fn open_call(text: &str) -> Option<(usize, usize)> {
+    let b = text.as_bytes();
+    let mut depth = 0i32;
+    let mut commas = 0;
+    let mut i = b.len();
+    let mut quote: Option<u8> = None;
+    while i > 0 {
+        i -= 1;
+        let c = b[i];
+        if let Some(q) = quote {
+            if c == q && (i == 0 || b[i - 1] != b'\\') {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            b'"' | b'\'' => quote = Some(c),
+            b')' | b']' | b'}' => depth += 1,
+            b'[' | b'{' => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+            }
+            b'(' => {
+                if depth == 0 {
+                    return Some((i, commas));
+                }
+                depth -= 1;
+            }
+            b',' if depth == 0 => commas += 1,
+            b';' if depth == 0 => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn item(label: &str, kind: CompletionItemKind, detail: Option<String>) -> CompletionItem {
+    CompletionItem {
+        label: label.to_string(),
+        kind: Some(kind),
+        detail,
+        ..Default::default()
+    }
+}
+
+fn fn_item(s: &Signature, kind: CompletionItemKind, sort: &str) -> CompletionItem {
+    CompletionItem {
+        label: s.name.clone(),
+        kind: Some(kind),
+        detail: Some(s.label()),
+        insert_text: Some(s.snippet()),
+        insert_text_format: Some(InsertTextFormat::SNIPPET),
+        sort_text: Some(format!("{sort}{}", s.name)),
+        ..Default::default()
+    }
+}
+
+fn member_items(e: &Entry, c: ClassId, statics: bool, out: &mut Vec<CompletionItem>) {
+    let a = &e.prog.analysis;
+    let mut seen = HashSet::new();
+    for k in a.class_chain(c) {
+        let class = &a.classes[k];
+        let (fields, methods) = if statics {
+            (&class.static_fields, &class.static_methods)
+        } else {
+            (&class.fields, &class.methods)
+        };
+        for f in fields {
+            if seen.insert(f.name.clone()) {
+                let t = f.declared.as_ref().map(|t| t.display(a));
+                out.push(item(&f.name, CompletionItemKind::FIELD, t));
+            }
+        }
+        for m in methods {
+            if seen.insert(m.name.clone()) {
+                let s = docs::user_signature(a, m.func, &m.name);
+                out.push(fn_item(&s, CompletionItemKind::METHOD, "0"));
+            }
+        }
+    }
+}
+
+/// `textDocument/completion`.
+pub fn completion(ws: &mut Workspace, path: &Path, pos: Position) -> Vec<CompletionItem> {
+    let text = ws.read(path).unwrap_or_default();
+    let Some((e, fi)) = ws.completion_program(path) else {
+        return Vec::new();
+    };
+    let lines = crate::lines::LineMap::new(&text);
+    let cursor = lines.offset(&text, pos);
+    let prefix_start = text[..cursor]
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| is_ident_char(*c))
+        .last()
+        .map_or(cursor, |(i, _)| i);
+    let p = &e.prog;
+    let v = p.version.number();
+    let ftext = &p.files[fi].text;
+    // Offsets into the analysed text (it may be an older version of the file).
+    let at = cursor.min(ftext.len());
+    let g = p.global_offset(fi, at);
+    let mut out = Vec::new();
+    if text[..prefix_start].ends_with('.') {
+        match receiver(e, fi, &text, prefix_start - 1) {
+            Some(Receiver::Class(c, statics)) => member_items(e, c, statics, &mut out),
+            Some(Receiver::Builtin(class, statics)) if v >= 5 => {
+                let mut seen = HashSet::new();
+                for d in FUNCTIONS.iter().filter(|d| {
+                    d.class == Some(class)
+                        && d.since <= v as u8
+                        && d.until.is_none_or(|(u, _)| v as u8 <= u)
+                        && (statics || d.receiver.is_some())
+                }) {
+                    if !seen.insert(d.method_name()) {
+                        continue;
+                    }
+                    let mut s = docs::stdlib_signatures(d).remove(0);
+                    s.name = d.method_name().to_string();
+                    if !statics && !s.params.is_empty() {
+                        s.params.remove(0);
+                        s.names.remove(0);
+                        s.min = s.min.saturating_sub(1);
+                    }
+                    out.push(fn_item(&s, CompletionItemKind::METHOD, "0"));
+                }
+            }
+            _ => {}
+        }
+        return out;
+    }
+    let a = &p.analysis;
+    let mut seen = HashSet::new();
+    for l in p.index.locals_at(g).into_iter().rev() {
+        if seen.insert(l.name.clone()) {
+            let t = p.index.var_types.get(&l.var).map(|t| t.display(a));
+            let mut it = item(&l.name, CompletionItemKind::VARIABLE, t);
+            it.sort_text = Some(format!("0{}", l.name));
+            out.push(it);
+        }
+    }
+    if v < 5
+        && let Some(c) = p.index.class_at(g)
+    {
+        member_items(e, c, false, &mut out);
+        member_items(e, c, true, &mut out);
+    }
+    for (gid, gl) in a.globals.iter().enumerate() {
+        if seen.insert(gl.name.clone()) {
+            let t = p.index.global_types.get(&gid).map(|t| t.display(a));
+            let mut it = item(&gl.name, CompletionItemKind::VARIABLE, t);
+            it.sort_text = Some(format!("1{}", gl.name));
+            out.push(it);
+        }
+    }
+    for (name, &f) in &a.function_names {
+        if seen.insert(name.clone()) {
+            out.push(fn_item(
+                &docs::user_signature(a, f, name),
+                CompletionItemKind::FUNCTION,
+                "1",
+            ));
+        }
+    }
+    for c in &a.classes {
+        if seen.insert(c.name.clone()) {
+            let mut it = item(&c.name, CompletionItemKind::CLASS, None);
+            it.sort_text = Some(format!("1{}", c.name));
+            out.push(it);
+        }
+    }
+    if let Some(m) = e.manifest.as_deref() {
+        for f in m.functions.iter().filter(|f| f.available_in(v as u8)) {
+            if seen.insert(f.name.clone()) {
+                let mut it = fn_item(&docs::host_signature(f), CompletionItemKind::FUNCTION, "2");
+                if f.deprecated {
+                    it.tags = Some(vec![lsp::CompletionItemTag::DEPRECATED]);
+                }
+                out.push(it);
+            }
+        }
+        for c in m.constants.iter().filter(|c| c.available_in(v as u8)) {
+            if seen.insert(c.name.clone()) {
+                let value = match &c.value {
+                    leekscript_host::ConstValue::Int(i) => i.to_string(),
+                    leekscript_host::ConstValue::Real(r) => r.to_string(),
+                    leekscript_host::ConstValue::String(s) => format!("{s:?}"),
+                };
+                let mut it = item(&c.name, CompletionItemKind::CONSTANT, Some(value));
+                it.sort_text = Some(format!("3{}", c.name));
+                out.push(it);
+            }
+        }
+    }
+    for d in FUNCTIONS {
+        if let Lookup::Found(_) = lookup(d.name, v as u8)
+            && seen.insert(d.name.to_string())
+        {
+            let s = docs::stdlib_signatures(d).remove(0);
+            out.push(fn_item(&s, CompletionItemKind::FUNCTION, "2"));
+        }
+    }
+    for c in leekscript_analysis::constant_names(v) {
+        if seen.insert(c.to_string()) {
+            let mut it = item(
+                c,
+                CompletionItemKind::CONSTANT,
+                docs::constant_value(c, v as u8),
+            );
+            it.sort_text = Some(format!("3{c}"));
+            out.push(it);
+        }
+    }
+    for (k, since) in KEYWORDS {
+        if *since <= v && seen.insert(k.to_string()) {
+            let mut it = item(k, CompletionItemKind::KEYWORD, None);
+            it.sort_text = Some(format!("4{k}"));
+            out.push(it);
+        }
+    }
+    out
+}
+
+/// `textDocument/documentSymbol`: functions, classes with their members, globals and
+/// top-level variables of a file.
+#[allow(deprecated)] // `DocumentSymbol::deprecated` must be written.
+pub fn document_symbols(ws: &mut Workspace, path: &Path) -> Vec<DocumentSymbol> {
+    let Some((e, fi)) = ws.programs_of(path).into_iter().next() else {
+        return Vec::new();
+    };
+    let p = &e.prog;
+    let a = &p.analysis;
+    let sym = |name: &str,
+               kind: SymbolKind,
+               span: leekscript_syntax::Span,
+               sel: leekscript_syntax::Span,
+               detail: Option<String>,
+               children: Option<Vec<DocumentSymbol>>| DocumentSymbol {
+        name: if name.is_empty() {
+            "?".into()
+        } else {
+            name.to_string()
+        },
+        detail,
+        kind,
+        tags: None,
+        deprecated: None,
+        range: p.span_range(span).1,
+        selection_range: p.span_range(sel).1,
+        children,
+    };
+    let mut out = Vec::new();
+    for s in &p.ast.statements {
+        if p.locate(s.span.start as usize).0 != fi {
+            continue;
+        }
+        let inner = match &s.kind {
+            StmtKind::Export(leekscript_syntax::ast::ExportDecl::Decl(d)) => &**d,
+            _ => s,
+        };
+        match &inner.kind {
+            StmtKind::Function(f) => {
+                let detail = a
+                    .function_names
+                    .get(&f.name.name)
+                    .map(|&id| docs::user_signature(a, id, &f.name.name).label());
+                out.push(sym(
+                    &f.name.name,
+                    SymbolKind::FUNCTION,
+                    s.span,
+                    f.name.span,
+                    detail,
+                    None,
+                ));
+            }
+            StmtKind::Class(c) => {
+                let mut children = Vec::new();
+                for m in &c.members {
+                    match &m.kind {
+                        MemberKind::Field { name, .. } => children.push(sym(
+                            &name.name,
+                            SymbolKind::FIELD,
+                            m.span,
+                            name.span,
+                            None,
+                            None,
+                        )),
+                        MemberKind::Method { name, .. } => children.push(sym(
+                            &name.name,
+                            SymbolKind::METHOD,
+                            m.span,
+                            name.span,
+                            None,
+                            None,
+                        )),
+                        MemberKind::Constructor { .. } => children.push(sym(
+                            "constructor",
+                            SymbolKind::CONSTRUCTOR,
+                            m.span,
+                            m.span,
+                            None,
+                            None,
+                        )),
+                    }
+                }
+                out.push(sym(
+                    &c.name.name,
+                    SymbolKind::CLASS,
+                    s.span,
+                    c.name.span,
+                    None,
+                    Some(children),
+                ));
+            }
+            StmtKind::Global(g) => {
+                for item in &g.items {
+                    out.push(sym(
+                        &item.name.name,
+                        SymbolKind::VARIABLE,
+                        item.span,
+                        item.name.span,
+                        Some("global".into()),
+                        None,
+                    ));
+                }
+            }
+            StmtKind::Var(v) => {
+                for item in &v.items {
+                    out.push(sym(
+                        &item.name.name,
+                        SymbolKind::VARIABLE,
+                        item.span,
+                        item.name.span,
+                        None,
+                        None,
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    // Selection ranges must lie inside ranges: clamp defensively.
+    for d in &mut out {
+        fix_ranges(d);
+    }
+    out
+}
+
+#[allow(deprecated)]
+fn fix_ranges(d: &mut DocumentSymbol) {
+    if d.selection_range.start < d.range.start || d.selection_range.end > d.range.end {
+        d.selection_range = d.range;
+    }
+    for c in d.children.iter_mut().flatten() {
+        fix_ranges(c);
+    }
+}
+
+/// Lexical tokens of a file (keywords, word operators, strings, numbers, comments) as
+/// `(start, end, type)` with file offsets: editors without a grammar (Neovim) highlight with
+/// them.
+fn lexical_tokens(text: &str, version: leekscript_syntax::Version) -> Vec<(usize, usize, u32)> {
+    use leekscript_syntax::token::TokenKind as K;
+    let lexed = leekscript_syntax::lexer::lex(text, version);
+    let mut out = Vec::new();
+    for t in lexed.tokens.iter().filter(|t| !t.synthetic) {
+        let (mut s, e) = (t.span.start as usize, t.span.end as usize);
+        let ty = match t.kind {
+            K::Keyword(_) => 7,
+            K::Str => 8,
+            K::Number | K::Infinity | K::Pi => 9,
+            K::Operator => {
+                // `and` / `or` cover only their last two characters (spec §0.2 rule 2).
+                if text.get(s..e) != Some(t.text.as_str()) {
+                    while s > 0 && text.as_bytes()[s - 1].is_ascii_alphabetic() {
+                        s -= 1;
+                    }
+                }
+                if text
+                    .get(s..e)
+                    .is_some_and(|w| w.bytes().all(|b| b.is_ascii_alphabetic()))
+                {
+                    7
+                } else {
+                    11
+                }
+            }
+            _ => continue,
+        };
+        out.push((s, e, ty));
+    }
+    out.extend(
+        lexed
+            .comments
+            .iter()
+            .map(|c| (c.span.start as usize, c.span.end as usize, 10)),
+    );
+    out
+}
+
+/// `textDocument/semanticTokens/full`.
+pub fn semantic_tokens(ws: &mut Workspace, path: &Path) -> Vec<SemanticToken> {
+    let Some((e, fi)) = ws.programs_of(path).into_iter().next() else {
+        return Vec::new();
+    };
+    let p = &e.prog;
+    let a = &p.analysis;
+    let f = &p.files[fi];
+    let end = f.start + f.text.len();
+    // (start, end, type, modifiers), file offsets.
+    let mut spans: Vec<(usize, usize, u32, u32)> = Vec::new();
+    for o in &p.index.occs {
+        let (s, t) = (o.span.start as usize, o.span.end as usize);
+        if s < f.start || t > end || t <= s {
+            continue;
+        }
+        let (ty, mut mods) = match &o.sym {
+            Sym::Local(v) if a.vars[*v].kind == VarKind::Param => (4, 0),
+            Sym::Local(_) => (3, 0),
+            Sym::Global(_) => (3, 1 << 2),
+            Sym::Function(_) => (0, 0),
+            Sym::Class(_) => (2, 0),
+            Sym::BuiltinClass(_) => (2, 1 << 3),
+            Sym::Member(c, n) => {
+                let k = &a.classes[*c];
+                let method = k
+                    .methods
+                    .iter()
+                    .chain(&k.static_methods)
+                    .any(|m| &m.name == n);
+                let st = p
+                    .index
+                    .statics
+                    .get(&(*c, n.clone()))
+                    .copied()
+                    .unwrap_or(false);
+                (if method { 1 } else { 5 }, if st { 1 << 2 } else { 0 })
+            }
+            Sym::System(n) => {
+                let dep = e
+                    .manifest
+                    .as_deref()
+                    .and_then(|m| m.functions.iter().find(|f| &f.name == n))
+                    .is_some_and(|f| f.deprecated);
+                (0, (1 << 3) | if dep { 1 << 4 } else { 0 })
+            }
+            Sym::Constant(_) => (3, (1 << 1) | (1 << 3)),
+        };
+        if o.decl {
+            mods |= 1;
+        }
+        spans.push((s - f.start, t - f.start, ty, mods));
+    }
+    spans.extend(
+        lexical_tokens(&f.text, p.version)
+            .into_iter()
+            .map(|(s, t, ty)| (s, t, ty, 0)),
+    );
+    spans.sort_by_key(|x| (x.0, x.1));
+    let mut out = Vec::new();
+    let (mut line, mut col) = (0u32, 0u32);
+    let mut last_end = 0usize;
+    for (s, t, ty, mods) in spans {
+        if s < last_end {
+            continue;
+        }
+        last_end = t;
+        let r = f.lines.range(&f.text, s, t);
+        // Tokens spanning lines (block comments, strings) are sent line by line.
+        for l in r.start.line..=r.end.line {
+            let start = if l == r.start.line {
+                r.start.character
+            } else {
+                0
+            };
+            let stop = if l == r.end.line {
+                r.end.character
+            } else {
+                let next = f.lines.offset(&f.text, lsp::Position::new(l + 1, 0));
+                let this = f.lines.offset(&f.text, lsp::Position::new(l, 0));
+                let line_text = f.text[this..next].trim_end_matches(['\n', '\r']);
+                line_text.encode_utf16().count() as u32
+            };
+            if stop <= start {
+                continue;
+            }
+            let delta_line = l - line;
+            let delta_start = if delta_line == 0 { start - col } else { start };
+            out.push(SemanticToken {
+                delta_line,
+                delta_start,
+                length: stop - start,
+                token_type: ty,
+                token_modifiers_bitset: mods,
+            });
+            line = l;
+            col = start;
+        }
+    }
+    out
+}

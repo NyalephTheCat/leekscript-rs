@@ -1,0 +1,488 @@
+//! `lsc`: the LeekScript command-line tool (unofficial).
+//!
+//! * `lsc check <files|dirs>`: parse and analyse (includes resolved), print the diagnostics in
+//!   a compiler-like format; exit code 1 when there is an error.
+//! * `lsc fmt [--check] <files|dirs|->`: format in place (or report what would change).
+//! * `lsc run <file>`: compile and run the main block, print the result, operations and log.
+//! * `lsc lsp`: the language server on stdin/stdout.
+//! * `lsc manifest validate <file>`: check a host manifest.
+//!
+//! Settings come from the nearest `leekscript.toml` (see `leekscript_ls::project`); flags
+//! override them, and `// @version` / `// @strict` pragmas override both.
+
+mod files;
+
+use std::collections::HashMap;
+use std::io::{IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use clap::{Args, Parser, Subcommand};
+use leekscript_host::HostManifest;
+use leekscript_ls::project::{self, ProjectConfig};
+use leekscript_runtime::LogEntry;
+use leekscript_syntax::{Diagnostic, Severity, Version};
+use leekscript_vm::{Ai, AiOptions, CompileOptions, Compiled, NoHost, compile_with_includes};
+
+use files::{Project, source_files};
+
+#[derive(Parser)]
+#[command(
+    name = "lsc",
+    about = "LeekScript toolchain (unofficial): check, format, run, language server"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+/// Language options shared by `check` and `run`.
+#[derive(Args, Clone, Default)]
+struct LangArgs {
+    /// Language version (1 to 5) of files without a `// @version` pragma.
+    #[arg(long = "version", value_name = "N", value_parser = clap::value_parser!(u32).range(1..=5))]
+    lang_version: Option<u32>,
+    /// Strict mode.
+    #[arg(long)]
+    strict: bool,
+    /// Host manifest (JSON); default: from `leekscript.toml` or `.leekscript/manifest.json`.
+    #[arg(long, value_name = "FILE")]
+    manifest: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Parse and analyse files (a directory: its programs, i.e. files no other file includes).
+    Check {
+        /// Files or directories.
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        #[command(flatten)]
+        lang: LangArgs,
+        /// Do not print warnings.
+        #[arg(long)]
+        no_warnings: bool,
+    },
+    /// Format files in place (`-`: standard input to standard output).
+    Fmt {
+        /// Files or directories (`.ls` and `.leek` files), or `-`.
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// Do not write: list the files that are not formatted, exit code 1 if any.
+        #[arg(long)]
+        check: bool,
+        /// Language version of files without a pragma.
+        #[arg(long = "version", value_name = "N", value_parser = clap::value_parser!(u32).range(1..=5))]
+        lang_version: Option<u32>,
+    },
+    /// Compile and run a program's main block.
+    Run {
+        /// The program's main file.
+        file: PathBuf,
+        #[command(flatten)]
+        lang: LangArgs,
+        /// Operation budget.
+        #[arg(long, value_name = "N", default_value_t = 20_000_000)]
+        max_ops: i64,
+        /// Seed of the random generator.
+        #[arg(long, default_value_t = 0)]
+        seed: i64,
+    },
+    /// Start the language server on standard input / output.
+    Lsp,
+    /// Host manifests.
+    Manifest {
+        #[command(subcommand)]
+        command: ManifestCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum ManifestCommand {
+    /// Check that a manifest parses and is consistent.
+    Validate {
+        /// The manifest (JSON).
+        file: PathBuf,
+    },
+}
+
+fn main() -> ExitCode {
+    let result = match Cli::parse().command {
+        Command::Check {
+            paths,
+            lang,
+            no_warnings,
+        } => check(&paths, &lang, no_warnings),
+        Command::Fmt {
+            paths,
+            check,
+            lang_version,
+        } => fmt(&paths, check, lang_version),
+        Command::Run {
+            file,
+            lang,
+            max_ops,
+            seed,
+        } => run(&file, &lang, max_ops, seed),
+        Command::Lsp => leekscript_ls::run_stdio()
+            .map(|()| ExitCode::SUCCESS)
+            .map_err(|e| e.to_string()),
+        Command::Manifest {
+            command: ManifestCommand::Validate { file },
+        } => validate_manifest(&file),
+    };
+    match result {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("lsc: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+// -- check ------------------------------------------------------------------------------------
+
+/// Terminal colours (only on a terminal).
+struct Style {
+    color: bool,
+}
+
+impl Style {
+    fn paint(&self, code: &str, text: &str) -> String {
+        if self.color {
+            format!("\x1b[{code}m{text}\x1b[0m")
+        } else {
+            text.to_string()
+        }
+    }
+}
+
+/// Prints one diagnostic of a compiled program.
+fn print_diagnostic(compiled: &Compiled, project: &Project, d: &Diagnostic, style: &Style) {
+    let (name, pos) = compiled.locate(d);
+    let file = compiled
+        .sources
+        .files()
+        .iter()
+        .position(|f| f.name == name)
+        .unwrap_or(0);
+    let text = compiled.sources.file_text(file);
+    let path = project.display_path(name);
+    let (label, color) = match d.severity {
+        Severity::Error => ("error", "1;31"),
+        _ => ("warning", "1;33"),
+    };
+    println!(
+        "{}: {}",
+        style.paint(color, &format!("{label}[{}]", d.code.name())),
+        style.paint("1", &leekscript_ls::features::message(d))
+    );
+    println!(
+        "  {} {path}:{}:{}",
+        style.paint("1;34", "-->"),
+        pos.line,
+        pos.column + 1
+    );
+    let line_text = text
+        .lines()
+        .nth(pos.line.saturating_sub(1) as usize)
+        .unwrap_or("");
+    let number = pos.line.to_string();
+    let gutter = " ".repeat(number.len());
+    println!("{} {}", gutter, style.paint("1;34", "|"));
+    println!(
+        "{} {} {}",
+        style.paint("1;34", &number),
+        style.paint("1;34", "|"),
+        line_text.replace('\t', "    ")
+    );
+    let prefix: String = line_text
+        .encode_utf16()
+        .take(pos.column as usize)
+        .collect::<Vec<u16>>()
+        .iter()
+        .map(|&c| if c == u16::from(b'\t') { "    " } else { " " })
+        .collect();
+    let width = d.span.end.saturating_sub(d.span.start).max(1) as usize;
+    let rest = line_text
+        .chars()
+        .count()
+        .saturating_sub(prefix.chars().count());
+    let carets = "^".repeat(width.min(rest.max(1)));
+    println!(
+        "{} {} {prefix}{}",
+        gutter,
+        style.paint("1;34", "|"),
+        style.paint(color, &carets)
+    );
+    println!();
+}
+
+/// Compiles the program whose main file is `file`.
+fn compile_file(
+    project: &Project,
+    file: &Path,
+    lang: &LangArgs,
+    included: &mut Vec<String>,
+) -> Result<Compiled, String> {
+    let name = project.name_of(file)?;
+    let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let options = CompileOptions {
+        version: project.version(lang.lang_version),
+        strict: lang.strict || project.config.strict.unwrap_or(false),
+        manifest: project.manifest.as_ref(),
+        name: &name,
+    };
+    let mut resolver = |from: &str, path: &str| {
+        let found = project.resolve(from, path);
+        if let Some((n, _)) = &found {
+            included.push(n.clone());
+        }
+        found
+    };
+    Ok(compile_with_includes(&text, &options, &mut resolver))
+}
+
+fn check(paths: &[PathBuf], lang: &LangArgs, no_warnings: bool) -> Result<ExitCode, String> {
+    let style = Style {
+        color: std::io::stdout().is_terminal(),
+    };
+    let (mut errors, mut warnings, mut programs) = (0, 0, 0);
+    for path in paths {
+        let project = Project::open(path, lang.manifest.as_deref())?;
+        // A directory: its programs are the files no other file of it includes.
+        let mut files = source_files(path)?;
+        if path.is_dir() {
+            let mut included = Vec::new();
+            for f in &files {
+                compile_file(&project, f, lang, &mut included)?;
+            }
+            files.retain(|f| project.name_of(f).is_ok_and(|n| !included.contains(&n)));
+        }
+        for f in &files {
+            programs += 1;
+            let compiled = compile_file(&project, f, lang, &mut Vec::new())?;
+            for d in &compiled.diagnostics {
+                if d.is_error() {
+                    errors += 1;
+                } else {
+                    warnings += 1;
+                    if no_warnings {
+                        continue;
+                    }
+                }
+                print_diagnostic(&compiled, &project, d, &style);
+            }
+        }
+    }
+    let summary =
+        format!("{programs} program(s) checked: {errors} error(s), {warnings} warning(s)");
+    if errors > 0 {
+        eprintln!("{}", style.paint("1;31", &summary));
+        Ok(ExitCode::FAILURE)
+    } else {
+        eprintln!("{summary}");
+        Ok(ExitCode::SUCCESS)
+    }
+}
+
+// -- fmt --------------------------------------------------------------------------------------
+
+/// The class names declared by the files of the project of `path` (its `leekscript.toml`
+/// folder, else `folder` — the folder given on the command line — else its own folder): types
+/// every file of the project may use.
+fn project_classes(
+    path: &Path,
+    folder: Option<&Path>,
+    version: Version,
+    cache: &mut HashMap<PathBuf, Vec<String>>,
+) -> Vec<String> {
+    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let root = match ProjectConfig::discover(&abs) {
+        Some((root, _)) => root,
+        None if folder.is_some() => folder
+            .and_then(|f| std::fs::canonicalize(f).ok())
+            .unwrap_or_else(|| abs.clone()),
+        None if abs.is_dir() => abs,
+        None => abs.parent().map_or(abs.clone(), Path::to_path_buf),
+    };
+    cache
+        .entry(root.clone())
+        .or_insert_with(|| {
+            source_files(&root)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|f| std::fs::read_to_string(f).ok())
+                .flat_map(|t| leekscript_fmt::declared_classes(&t, version))
+                .collect()
+        })
+        .clone()
+}
+
+/// The formatter options for a file: its project's `[format]` and version.
+fn fmt_config(path: &Path, version: Option<u32>) -> leekscript_fmt::Config {
+    let config = ProjectConfig::discover(path).map(|(_, c)| c);
+    let mut fmt = config
+        .as_ref()
+        .map(|c| c.format.clone())
+        .unwrap_or_default();
+    fmt.version = version
+        .or_else(|| config.as_ref().and_then(|c| c.version))
+        .and_then(Version::from_number)
+        .unwrap_or(Version::V4);
+    fmt
+}
+
+fn fmt(paths: &[PathBuf], check: bool, version: Option<u32>) -> Result<ExitCode, String> {
+    if paths.len() == 1 && paths[0] == Path::new("-") {
+        let mut text = String::new();
+        std::io::stdin()
+            .read_to_string(&mut text)
+            .map_err(|e| e.to_string())?;
+        let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+        let config = fmt_config(&cwd, version);
+        let classes = project_classes(&cwd, None, config.version, &mut HashMap::new());
+        let classes: Vec<&str> = classes.iter().map(String::as_str).collect();
+        let out = leekscript_fmt::format_with_classes(&text, &config, &classes)
+            .map_err(|e| format!("<stdin>: {e}"))?;
+        if check {
+            return Ok(if out == text {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            });
+        }
+        std::io::stdout()
+            .write_all(out.as_bytes())
+            .map_err(|e| e.to_string())?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let (mut changed, mut failed, mut total) = (0, 0, 0);
+    let mut cache = HashMap::new();
+    for path in paths {
+        for file in source_files(path)? {
+            total += 1;
+            let text =
+                std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            let config = fmt_config(&file, version);
+            let folder = path.is_dir().then_some(path.as_path());
+            let classes = project_classes(&file, folder, config.version, &mut cache);
+            let classes: Vec<&str> = classes.iter().map(String::as_str).collect();
+            match leekscript_fmt::format_with_classes(&text, &config, &classes) {
+                Ok(out) if out == text => {}
+                Ok(out) => {
+                    changed += 1;
+                    if check {
+                        println!("{}", file.display());
+                    } else {
+                        std::fs::write(&file, out)
+                            .map_err(|e| format!("{}: {e}", file.display()))?;
+                    }
+                }
+                Err(e) => {
+                    failed += 1;
+                    eprintln!("{}: {e}", file.display());
+                }
+            }
+        }
+    }
+    let verb = if check {
+        "would be reformatted"
+    } else {
+        "reformatted"
+    };
+    eprintln!("{total} file(s): {changed} {verb}, {failed} not formatted");
+    Ok(if failed > 0 || (check && changed > 0) {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+// -- run --------------------------------------------------------------------------------------
+
+fn print_log(entry: &LogEntry) {
+    match entry {
+        LogEntry::Console { text, .. } => println!("{text}"),
+        LogEntry::System {
+            error,
+            code,
+            params,
+            trace,
+        } => {
+            let kind = if *error { "error" } else { "warning" };
+            println!("[{kind}] {code:?} {}", params.join(", "));
+            if !trace.is_empty() {
+                print!("{trace}");
+            }
+        }
+    }
+}
+
+fn run(file: &Path, lang: &LangArgs, max_ops: i64, seed: i64) -> Result<ExitCode, String> {
+    let project = Project::open(file, lang.manifest.as_deref())?;
+    let compiled = compile_file(&project, file, lang, &mut Vec::new())?;
+    let style = Style {
+        color: std::io::stdout().is_terminal(),
+    };
+    for d in compiled.diagnostics.iter().filter(|d| d.is_error()) {
+        print_diagnostic(&compiled, &project, d, &style);
+    }
+    let Ok(mut ai) = Ai::new(
+        &compiled,
+        &AiOptions {
+            seed,
+            ..AiOptions::default()
+        },
+    ) else {
+        eprintln!("the program did not compile");
+        return Ok(ExitCode::FAILURE);
+    };
+    let mut host = NoHost;
+    let turn = ai.run_turn(&mut host, max_ops);
+    for l in &turn.logs {
+        print_log(l);
+    }
+    let pending: Vec<LogEntry> = std::mem::take(&mut ai.ctx_mut().log.entries);
+    for l in &pending {
+        print_log(l);
+    }
+    let code = match &turn.error {
+        None => {
+            ai.ctx_mut().ops.set_limit(i64::MAX / 2);
+            let rendered = ai.with_runtime(&mut host, |h| {
+                leekscript_runtime::render::export(h, &turn.result)
+            });
+            match rendered {
+                Ok(s) => println!("result: {}", s.to_string_lossy()),
+                Err(e) => println!("result: <{e}>"),
+            }
+            ExitCode::SUCCESS
+        }
+        Some(e) => {
+            println!("error: {e}");
+            if let Some(t) = &turn.trace {
+                print!("{t}");
+            }
+            ExitCode::FAILURE
+        }
+    };
+    println!("operations: {}", turn.ops);
+    Ok(code)
+}
+
+// -- manifest ---------------------------------------------------------------------------------
+
+fn validate_manifest(file: &Path) -> Result<ExitCode, String> {
+    let m: HostManifest = project::load_manifest(file)?;
+    println!(
+        "{}: valid manifest `{}` {} ({} functions, {} constants, hash {})",
+        file.display(),
+        m.name,
+        m.version,
+        m.functions.len(),
+        m.constants.len(),
+        m.hash()
+    );
+    Ok(ExitCode::SUCCESS)
+}

@@ -1,0 +1,495 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "LeekScript",
+  "scopeName": "source.leekscript",
+  "fileTypes": [
+    "leek",
+    "ls"
+  ],
+  "patterns": [
+    {
+      "include": "#code"
+    }
+  ],
+  "repository": {
+    "code": {
+      "patterns": [
+        {
+          "include": "#comments"
+        },
+        {
+          "include": "#strings"
+        },
+        {
+          "include": "#numbers"
+        },
+        {
+          "include": "#annotations"
+        },
+        {
+          "include": "#declarations"
+        },
+        {
+          "include": "#keywords"
+        },
+        {
+          "include": "#types"
+        },
+        {
+          "include": "#constants"
+        },
+        {
+          "include": "#calls"
+        },
+        {
+          "include": "#identifiers"
+        },
+        {
+          "include": "#operators"
+        },
+        {
+          "include": "#punctuation"
+        }
+      ]
+    },
+    "comments": {
+      "patterns": [
+        {
+          "comment": "Pragma line: // @version:4, // @strict",
+          "match": "^\\s*(//)\\s*((@)[A-Za-z_][A-Za-z0-9_]*)(?:\\s*(:)\\s*(?:([0-9]+)|(\\S+)))?\\s*$",
+          "name": "comment.line.double-slash.leekscript meta.preprocessor.pragma.leekscript",
+          "captures": {
+            "1": {
+              "name": "punctuation.definition.comment.leekscript"
+            },
+            "2": {
+              "name": "keyword.other.pragma.leekscript"
+            },
+            "3": {
+              "name": "punctuation.definition.pragma.leekscript"
+            },
+            "4": {
+              "name": "punctuation.separator.key-value.leekscript"
+            },
+            "5": {
+              "name": "constant.numeric.decimal.leekscript"
+            },
+            "6": {
+              "name": "constant.other.pragma-value.leekscript"
+            }
+          }
+        },
+        {
+          "begin": "/\\*\\*(?![*/])",
+          "end": "\\*/",
+          "name": "comment.block.documentation.leekscript",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.comment.begin.leekscript"
+            }
+          },
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.comment.end.leekscript"
+            }
+          }
+        },
+        {
+          "begin": "/\\*",
+          "end": "\\*/",
+          "name": "comment.block.leekscript",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.comment.begin.leekscript"
+            }
+          },
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.comment.end.leekscript"
+            }
+          }
+        },
+        {
+          "match": "(//).*$",
+          "name": "comment.line.double-slash.leekscript",
+          "captures": {
+            "1": {
+              "name": "punctuation.definition.comment.leekscript"
+            }
+          }
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "begin": "\"",
+          "end": "\"",
+          "name": "string.quoted.double.leekscript",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.begin.leekscript"
+            }
+          },
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.end.leekscript"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#string-escapes"
+            },
+            {
+              "include": "#interpolation"
+            }
+          ]
+        },
+        {
+          "begin": "'",
+          "end": "'",
+          "name": "string.quoted.single.leekscript",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.begin.leekscript"
+            }
+          },
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.end.leekscript"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#string-escapes"
+            }
+          ]
+        }
+      ]
+    },
+    "string-escapes": {
+      "patterns": [
+        {
+          "match": "\\\\(?:[nt\\\\\\\"'$]|u[0-9A-Fa-f]{4})",
+          "name": "constant.character.escape.leekscript"
+        },
+        {
+          "comment": "Any other backslash is kept literally but still escapes the next character.",
+          "match": "\\\\.",
+          "name": "constant.character.escape.other.leekscript"
+        }
+      ]
+    },
+    "interpolation": {
+      "comment": "v5: ${ expression } inside double-quoted strings",
+      "begin": "\\$\\{",
+      "end": "\\}",
+      "name": "meta.interpolation.leekscript",
+      "contentName": "meta.embedded.line.leekscript source.leekscript",
+      "beginCaptures": {
+        "0": {
+          "name": "punctuation.section.interpolation.begin.leekscript"
+        }
+      },
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.section.interpolation.end.leekscript"
+        }
+      },
+      "patterns": [
+        {
+          "include": "#interpolation-braces"
+        },
+        {
+          "include": "#code"
+        }
+      ]
+    },
+    "interpolation-braces": {
+      "begin": "\\{",
+      "end": "\\}",
+      "beginCaptures": {
+        "0": {
+          "name": "punctuation.section.braces.begin.leekscript"
+        }
+      },
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.section.braces.end.leekscript"
+        }
+      },
+      "patterns": [
+        {
+          "include": "#interpolation-braces"
+        },
+        {
+          "include": "#code"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "comment": "Hexadecimal real with binary exponent: 0x1.8p1",
+          "match": "(?<![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])0[xX][0-9A-Fa-f_]*(?:\\.[0-9A-Fa-f_]*)?[pP][+-]?[0-9_]+([fFdD])?(?![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])",
+          "name": "constant.numeric.hex.leekscript",
+          "captures": {
+            "1": {
+              "name": "storage.type.numeric.leekscript"
+            }
+          }
+        },
+        {
+          "match": "(?<![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])0x[0-9A-Fa-f_]+(L)?(?![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])",
+          "name": "constant.numeric.hex.leekscript",
+          "captures": {
+            "1": {
+              "name": "storage.type.numeric.leekscript"
+            }
+          }
+        },
+        {
+          "match": "(?<![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])0b[01_]+(L)?(?![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])",
+          "name": "constant.numeric.binary.leekscript",
+          "captures": {
+            "1": {
+              "name": "storage.type.numeric.leekscript"
+            }
+          }
+        },
+        {
+          "match": "(?<![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])[0-9][0-9_]*(?:\\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9][0-9_]*)?([LfFdD])?(?![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])",
+          "name": "constant.numeric.decimal.leekscript",
+          "captures": {
+            "1": {
+              "name": "storage.type.numeric.leekscript"
+            }
+          }
+        },
+        {
+          "match": "[∞π]",
+          "name": "constant.language.leekscript"
+        }
+      ]
+    },
+    "annotations": {
+      "comment": "v4+ annotations (@unused); in v1 @ before a name marks a reference",
+      "match": "(@)([A-Za-z_À-ÖØ-Ýà-öø-ýÿŒœ][A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ]*)",
+      "name": "storage.type.annotation.leekscript",
+      "captures": {
+        "1": {
+          "name": "punctuation.definition.annotation.leekscript"
+        }
+      }
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "(?<![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])(class)\\s+([A-Za-z_À-ÖØ-Ýà-öø-ýÿŒœ][A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ]*)(?:\\s+(extends)\\s+([A-Za-z_À-ÖØ-Ýà-öø-ýÿŒœ][A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ]*))?",
+          "captures": {
+            "1": {
+              "name": "storage.type.class.leekscript"
+            },
+            "2": {
+              "name": "entity.name.type.class.leekscript"
+            },
+            "3": {
+              "name": "storage.modifier.extends.leekscript"
+            },
+            "4": {
+              "name": "entity.other.inherited-class.leekscript"
+            }
+          }
+        },
+        {
+          "match": "(?<![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])(function)\\s+([A-Za-z_À-ÖØ-Ýà-öø-ýÿŒœ][A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ]*)(?=\\s*\\()",
+          "captures": {
+            "1": {
+              "name": "storage.type.function.leekscript"
+            },
+            "2": {
+              "name": "entity.name.function.leekscript"
+            }
+          }
+        },
+        {
+          "match": "(?<![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])(new)\\s+([A-Za-z_À-ÖØ-Ýà-öø-ýÿŒœ][A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ]*)",
+          "captures": {
+            "1": {
+              "name": "keyword.operator.new.leekscript"
+            },
+            "2": {
+              "name": "entity.name.type.leekscript"
+            }
+          }
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "match": "(?<![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])(?:include|import|export|package)(?![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])",
+          "name": "keyword.control.import.leekscript"
+        },
+        {
+          "match": "(?<![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])(?:if|else|while|do|for|in|return|break|continue|switch|case|default|match)(?![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])",
+          "name": "keyword.control.leekscript"
+        },
+        {
+          "match": "(?<![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])(?:var|global)(?![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])",
+          "name": "storage.type.leekscript"
+        },
+        {
+          "match": "(?<![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])(?:function)(?![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])",
+          "name": "storage.type.function.leekscript"
+        },
+        {
+          "match": "(?<![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])(?:class)(?![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])",
+          "name": "storage.type.class.leekscript"
+        },
+        {
+          "match": "(?<![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])(?:constructor)(?![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])",
+          "name": "storage.type.constructor.leekscript"
+        },
+        {
+          "match": "(?<![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])(?:extends|static|final|public|private|protected|abstract)(?![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])",
+          "name": "storage.modifier.leekscript"
+        },
+        {
+          "match": "(?<![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])(?:this|super)(?![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])",
+          "name": "variable.language.leekscript"
+        },
+        {
+          "match": "(?<![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])(?:new)(?![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])",
+          "name": "keyword.operator.new.leekscript"
+        },
+        {
+          "match": "(?<![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])(?:and|or|xor|not|instanceof|is|as)(?![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])",
+          "name": "keyword.operator.expression.leekscript"
+        },
+        {
+          "match": "(?<![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])(?:true|false)(?![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])",
+          "name": "constant.language.boolean.leekscript"
+        },
+        {
+          "match": "(?<![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])(?:null)(?![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])",
+          "name": "constant.language.null.leekscript"
+        },
+        {
+          "comment": "Reserved words without a grammar role",
+          "match": "(?<![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])(?:await|byte|catch|char|const|double|enum|eval|finally|float|goto|implements|int|interface|let|long|native|short|synchronized|throw|throws|transient|try|typeof|volatile|with|yield)(?![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])",
+          "name": "keyword.other.reserved.leekscript"
+        }
+      ]
+    },
+    "types": {
+      "match": "(?<![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])(?:integer|real|boolean|string|any|void|big_integer|Array|Map|Set|Interval|Object|Class|Function)(?![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])",
+      "name": "support.type.leekscript"
+    },
+    "constants": {
+      "comment": "ALL_CAPS names are constants by convention",
+      "match": "(?<![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])_*[A-Z][A-Z0-9_]*[A-Z0-9]_*(?![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])",
+      "name": "variable.other.constant.leekscript"
+    },
+    "calls": {
+      "match": "([A-Za-z_À-ÖØ-Ýà-öø-ýÿŒœ][A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ]*)(?=\\s*\\()",
+      "captures": {
+        "1": {
+          "name": "entity.name.function.leekscript"
+        }
+      }
+    },
+    "identifiers": {
+      "patterns": [
+        {
+          "match": "(?<![A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ])[A-Z][A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ]*",
+          "name": "entity.name.type.leekscript"
+        },
+        {
+          "match": "[A-Za-z_À-ÖØ-Ýà-öø-ýÿŒœ][A-Za-z0-9_À-ÖØ-Ýà-öø-ýÿŒœ]*",
+          "name": "variable.other.leekscript"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "match": ">>>=|<<=|>>=|\\*\\*=|\\?\\?=|\\+=|-=|\\*=|/=|\\\\=|%=|&=|\\|=|\\^=",
+          "name": "keyword.operator.assignment.compound.leekscript"
+        },
+        {
+          "match": "->|=>",
+          "name": "storage.type.function.arrow.leekscript"
+        },
+        {
+          "match": "===|!==|==|!=",
+          "name": "keyword.operator.comparison.leekscript"
+        },
+        {
+          "match": ">>>|<<|>>",
+          "name": "keyword.operator.bitwise.shift.leekscript"
+        },
+        {
+          "match": "<=|>=|<|>",
+          "name": "keyword.operator.relational.leekscript"
+        },
+        {
+          "match": "&&|\\|\\||\\?\\?|!",
+          "name": "keyword.operator.logical.leekscript"
+        },
+        {
+          "match": "&|\\||\\^|~",
+          "name": "keyword.operator.bitwise.leekscript"
+        },
+        {
+          "match": "\\+\\+|--",
+          "name": "keyword.operator.increment.leekscript"
+        },
+        {
+          "match": "\\*\\*|\\+|-|\\*|/|\\\\|%",
+          "name": "keyword.operator.arithmetic.leekscript"
+        },
+        {
+          "match": "=",
+          "name": "keyword.operator.assignment.leekscript"
+        },
+        {
+          "match": "\\?:|\\?|:",
+          "name": "keyword.operator.ternary.leekscript"
+        },
+        {
+          "match": "\\.\\.",
+          "name": "keyword.operator.range.leekscript"
+        },
+        {
+          "match": "\\.",
+          "name": "punctuation.accessor.leekscript"
+        }
+      ]
+    },
+    "punctuation": {
+      "patterns": [
+        {
+          "match": ";",
+          "name": "punctuation.terminator.statement.leekscript"
+        },
+        {
+          "match": ",",
+          "name": "punctuation.separator.comma.leekscript"
+        },
+        {
+          "match": "[{}]",
+          "name": "punctuation.section.braces.leekscript"
+        },
+        {
+          "match": "[\\[\\]]",
+          "name": "punctuation.section.brackets.leekscript"
+        },
+        {
+          "match": "[()]",
+          "name": "punctuation.section.parens.leekscript"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,43 @@
+//! A language server for LeekScript (unofficial), versions 1 to 5.
+//!
+//! Features: diagnostics (parse and analysis, with the official error codes, per file, with
+//! `include`s resolved inside the project), hover (types, signatures, costs, constants'
+//! values), go to definition, find references, rename, completion (scope-aware names, library
+//! and host functions with snippets, members after `.`, keywords of the version), signature
+//! help, document symbols, semantic tokens and formatting (through `leekscript-fmt`).
+//!
+//! Host functions and constants (e.g. the Leek Wars fight functions) come from a host
+//! manifest (the `leekscript-host` JSON format): the toolchain knows nothing about any host.
+//! The project configuration (`leekscript.toml`) and the manifest lookup are in [`project`].
+//!
+//! # Design
+//!
+//! The server uses `lsp-server` and `lsp-types` (the crates rust-analyzer is built on) with a
+//! synchronous main loop: no async runtime is needed, requests are answered in order, and
+//! bursts of edits are coalesced before analysing. LeekScript programs are small (a few
+//! thousand lines), so a full re-analysis of the affected programs on each change is fast and
+//! request cancellation is unnecessary.
+//!
+//! A file included by another is analysed through the program of every root file that
+//! reaches it (the files of the project that nothing includes), so that it sees the names the
+//! root declares; its diagnostics are those of these programs.
+
+pub mod docs;
+pub mod features;
+pub mod index;
+pub mod lines;
+pub mod program;
+pub mod project;
+pub mod server;
+pub mod uri;
+pub mod workspace;
+
+pub use server::run;
+
+/// Runs the language server on standard input and output until the client exits.
+pub fn run_stdio() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (connection, io) = lsp_server::Connection::stdio();
+    server::run(connection)?;
+    io.join()?;
+    Ok(())
+}

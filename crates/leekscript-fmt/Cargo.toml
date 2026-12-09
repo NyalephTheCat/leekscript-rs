@@ -1,0 +1,29 @@
+[package]
+name = "leekscript-fmt"
+description = "LeekScript formatter (versions 1 to 5): comment-preserving, idempotent, token-exact (unofficial)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["leekscript", "leekwars", "formatter"]
+categories = ["development-tools"]
+
+[features]
+## `Deserialize` / `Serialize` for [`Config`] (configuration files).
+serde = ["dep:serde"]
+
+[dependencies]
+leekscript-syntax = { version = "0.1.0", path = "../leekscript-syntax" }
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+leekscript-runtime = { version = "0.1.0", path = "../leekscript-runtime" }
+leekscript-host = { version = "0.1.0", path = "../leekscript-host" }
+leekscript-vm = { version = "0.1.0", path = "../leekscript-vm" }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

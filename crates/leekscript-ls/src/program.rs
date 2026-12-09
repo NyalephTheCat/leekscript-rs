@@ -1,0 +1,227 @@
+//! An analysed program: a root file, the files it includes, its diagnostics and its index.
+
+use std::path::{Path, PathBuf};
+
+use leekscript_analysis::Analysis;
+use leekscript_host::HostManifest;
+use leekscript_syntax::ast::Program as Ast;
+use leekscript_syntax::{
+    Diagnostic, ParseOptions, Severity, Span, Version, parse_with_includes, resolve_relative,
+};
+
+use crate::index::Index;
+use crate::lines::LineMap;
+
+/// One file of a program.
+#[derive(Debug, Clone)]
+pub struct File {
+    /// Path on disk.
+    pub path: PathBuf,
+    /// Offset of its first byte in the combined text.
+    pub start: usize,
+    /// Its text.
+    pub text: String,
+    /// Line index of the text.
+    pub lines: LineMap,
+}
+
+/// A diagnostic located in one file of a program.
+#[derive(Debug, Clone)]
+pub struct FileDiagnostic {
+    /// Index of the file in [`Analysed::files`].
+    pub file: usize,
+    /// Byte range in that file.
+    pub start: usize,
+    /// End of the byte range.
+    pub end: usize,
+    /// The diagnostic.
+    pub diagnostic: Diagnostic,
+}
+
+/// What a program is analysed with.
+#[derive(Debug, Clone, Copy)]
+pub struct Options<'a> {
+    /// Default version (pragmas override it).
+    pub version: Version,
+    /// Default strict mode (a pragma can turn it on).
+    pub strict: bool,
+    /// Host manifest.
+    pub manifest: Option<&'a HostManifest>,
+}
+
+/// A program (root file and its includes), parsed, analysed and indexed.
+#[derive(Debug)]
+pub struct Analysed {
+    /// Root file.
+    pub root: PathBuf,
+    /// Files, root first; spans of the tree and of the index index their concatenation.
+    pub files: Vec<File>,
+    /// The syntax tree.
+    pub ast: Ast,
+    /// The analysis.
+    pub analysis: Analysis,
+    /// The symbol index.
+    pub index: Index,
+    /// Parse diagnostics, then analysis ones (only when parsing had no error).
+    pub diagnostics: Vec<FileDiagnostic>,
+    /// Effective version.
+    pub version: Version,
+    /// Effective strict mode.
+    pub strict: bool,
+    /// Whether parsing produced an error.
+    pub parse_error: bool,
+}
+
+impl Analysed {
+    /// Parses and analyses the program rooted at `root`. Includes are resolved relative to the
+    /// including file inside `project` (a leading `/` starts from `project`), through `read`
+    /// (which returns a file's current text, open documents first).
+    pub fn new(
+        root: &Path,
+        project: &Path,
+        options: &Options<'_>,
+        read: &mut dyn FnMut(&Path) -> Option<String>,
+    ) -> Option<Analysed> {
+        let root_text = read(root)?;
+        let root_name = name_of(project, root);
+        let mut resolver = |from: &str, path: &str| -> Option<(String, String)> {
+            // As written, else with a `.leek` / `.ls` extension.
+            let name = resolve_relative(from, path);
+            [name.clone(), format!("{name}.leek"), format!("{name}.ls")]
+                .into_iter()
+                .find_map(|n| read(&project.join(&n)).map(|text| (n, text)))
+        };
+        let parsed = parse_with_includes(
+            &root_name,
+            &root_text,
+            &ParseOptions {
+                version: options.version,
+                strict: options.strict,
+                allow_unreleased: true,
+            },
+            &mut resolver,
+        );
+        let sources = &parsed.sources;
+        let files: Vec<File> = sources
+            .files()
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let text = sources.file_text(i).to_string();
+                File {
+                    path: if i == 0 {
+                        root.to_path_buf()
+                    } else {
+                        project.join(&f.name)
+                    },
+                    start: f.start,
+                    lines: LineMap::new(&text),
+                    text,
+                }
+            })
+            .collect();
+        let p = &parsed.parsed;
+        let analysis = match options.manifest {
+            Some(m) => leekscript_analysis::analyze_with_host(p, sources.text(), &m.index()),
+            None => leekscript_analysis::analyze(p, sources.text()),
+        };
+        let index = Index::build(&p.program, &analysis);
+        let parse_error = p.diagnostics.iter().any(|d| d.severity == Severity::Error);
+        let mut all: Vec<&Diagnostic> = p.diagnostics.iter().collect();
+        if !parse_error {
+            all.extend(analysis.diagnostics.iter());
+        }
+        let mut out = Analysed {
+            root: root.to_path_buf(),
+            diagnostics: Vec::new(),
+            version: p.version,
+            strict: p.strict,
+            parse_error,
+            files,
+            analysis: Analysis::default(),
+            index,
+            ast: Ast {
+                statements: Vec::new(),
+                comments: Vec::new(),
+                pragmas: Vec::new(),
+                hoisted: Default::default(),
+                span: Span::default(),
+            },
+        };
+        out.diagnostics = all
+            .into_iter()
+            .map(|d| {
+                let (file, start) = out.locate(d.span.start as usize);
+                let end = (d.span.end as usize)
+                    .saturating_sub(out.files[file].start)
+                    .clamp(start, out.files[file].text.len());
+                FileDiagnostic {
+                    file,
+                    start,
+                    end,
+                    diagnostic: d.clone(),
+                }
+            })
+            .collect();
+        let parsed = parsed.parsed;
+        out.ast = parsed.program;
+        out.analysis = analysis;
+        Some(out)
+    }
+
+    /// The file containing a combined offset and the offset inside it.
+    pub fn locate(&self, offset: usize) -> (usize, usize) {
+        let i = self
+            .files
+            .iter()
+            .rposition(|f| f.start <= offset)
+            .unwrap_or(0);
+        let f = &self.files[i];
+        (i, offset.saturating_sub(f.start).min(f.text.len()))
+    }
+
+    /// Index of a file by path.
+    pub fn file_index(&self, path: &Path) -> Option<usize> {
+        self.files.iter().position(|f| f.path == path)
+    }
+
+    /// The combined offset of an offset of file `file`.
+    pub fn global_offset(&self, file: usize, offset: usize) -> usize {
+        self.files[file].start + offset
+    }
+
+    /// File and LSP range of a combined span.
+    pub fn span_range(&self, span: Span) -> (usize, lsp_types::Range) {
+        let (file, start) = self.locate(span.start as usize);
+        let f = &self.files[file];
+        let end = (span.end as usize)
+            .saturating_sub(f.start)
+            .clamp(start, f.text.len());
+        (file, f.lines.range(&f.text, start, end))
+    }
+
+    /// The source text of a combined span.
+    pub fn text_of(&self, span: Span) -> &str {
+        let (file, start) = self.locate(span.start as usize);
+        let f = &self.files[file];
+        let end = (span.end as usize)
+            .saturating_sub(f.start)
+            .clamp(start, f.text.len());
+        f.text.get(start..end).unwrap_or("")
+    }
+}
+
+/// The include name of `file` inside `project` (`/`-separated, relative).
+pub fn name_of(project: &Path, file: &Path) -> String {
+    match file.strip_prefix(project) {
+        Ok(rel) => rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/"),
+        Err(_) => file
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    }
+}

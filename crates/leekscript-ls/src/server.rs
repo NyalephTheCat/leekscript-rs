@@ -1,0 +1,399 @@
+//! The main loop: message dispatch over an `lsp-server` connection.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
+use lsp_types as lsp;
+use lsp_types::notification::{self as notif, Notification as _};
+use lsp_types::request::{self as req, Request as _};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+use crate::features;
+use crate::uri::{path_to_uri, uri_to_path};
+use crate::workspace::{Workspace, is_source};
+
+/// Result type of the server.
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// The capabilities the server announces.
+pub fn capabilities() -> lsp::ServerCapabilities {
+    lsp::ServerCapabilities {
+        text_document_sync: Some(lsp::TextDocumentSyncCapability::Options(
+            lsp::TextDocumentSyncOptions {
+                open_close: Some(true),
+                change: Some(lsp::TextDocumentSyncKind::FULL),
+                save: Some(lsp::TextDocumentSyncSaveOptions::Supported(true)),
+                ..Default::default()
+            },
+        )),
+        hover_provider: Some(lsp::HoverProviderCapability::Simple(true)),
+        definition_provider: Some(lsp::OneOf::Left(true)),
+        references_provider: Some(lsp::OneOf::Left(true)),
+        document_symbol_provider: Some(lsp::OneOf::Left(true)),
+        document_formatting_provider: Some(lsp::OneOf::Left(true)),
+        rename_provider: Some(lsp::OneOf::Right(lsp::RenameOptions {
+            prepare_provider: Some(true),
+            work_done_progress_options: Default::default(),
+        })),
+        completion_provider: Some(lsp::CompletionOptions {
+            trigger_characters: Some(vec![".".into()]),
+            ..Default::default()
+        }),
+        signature_help_provider: Some(lsp::SignatureHelpOptions {
+            trigger_characters: Some(vec!["(".into(), ",".into()]),
+            retrigger_characters: None,
+            work_done_progress_options: Default::default(),
+        }),
+        semantic_tokens_provider: Some(
+            lsp::SemanticTokensServerCapabilities::SemanticTokensOptions(
+                lsp::SemanticTokensOptions {
+                    legend: lsp::SemanticTokensLegend {
+                        token_types: features::TOKEN_TYPES.to_vec(),
+                        token_modifiers: features::TOKEN_MODIFIERS.to_vec(),
+                    },
+                    full: Some(lsp::SemanticTokensFullOptions::Bool(true)),
+                    range: None,
+                    work_done_progress_options: Default::default(),
+                },
+            ),
+        ),
+        ..Default::default()
+    }
+}
+
+/// Runs the server on a connection until `shutdown` / `exit`.
+pub fn run(connection: Connection) -> Result<()> {
+    let caps = serde_json::to_value(capabilities())?;
+    let (id, init) = connection.initialize_start()?;
+    connection.initialize_finish(
+        id,
+        serde_json::json!({
+            "capabilities": caps,
+            "serverInfo": { "name": "leekscript-ls", "version": env!("CARGO_PKG_VERSION") },
+        }),
+    )?;
+    let params: lsp::InitializeParams = serde_json::from_value(init)?;
+    let mut server = Server {
+        ws: Workspace::default(),
+        conn: &connection,
+        dirty: BTreeSet::new(),
+        published: BTreeSet::new(),
+    };
+    server.init(&params);
+    server.main_loop()
+}
+
+struct Server<'c> {
+    ws: Workspace,
+    conn: &'c Connection,
+    /// Files whose programs must be re-analysed.
+    dirty: BTreeSet<PathBuf>,
+    /// Files with published diagnostics.
+    published: BTreeSet<PathBuf>,
+}
+
+fn params<P: DeserializeOwned>(v: Value) -> Result<P> {
+    Ok(serde_json::from_value(v)?)
+}
+
+impl Server<'_> {
+    fn init(&mut self, p: &lsp::InitializeParams) {
+        for f in p.workspace_folders.iter().flatten() {
+            if let Some(path) = uri_to_path(&f.uri) {
+                self.ws.folders.push(path);
+            }
+        }
+        #[allow(deprecated)] // Older clients only send `rootUri`.
+        if self.ws.folders.is_empty()
+            && let Some(path) = p.root_uri.as_ref().and_then(uri_to_path)
+        {
+            self.ws.folders.push(path);
+        }
+        if let Some(o) = &p.initialization_options {
+            let base = self.ws.folders.first().cloned();
+            self.ws.settings.apply(o, base.as_deref());
+        }
+    }
+
+    fn main_loop(&mut self) -> Result<()> {
+        loop {
+            let Ok(msg) = self.conn.receiver.recv() else {
+                return Ok(());
+            };
+            if self.handle(msg)? {
+                return Ok(());
+            }
+            // Coalesce bursts of edits before analysing.
+            while let Ok(msg) = self.conn.receiver.try_recv() {
+                if self.handle(msg)? {
+                    return Ok(());
+                }
+            }
+            self.flush()?;
+        }
+    }
+
+    /// Handles one message; `true` on `exit`/`shutdown` completion.
+    fn handle(&mut self, msg: Message) -> Result<bool> {
+        match msg {
+            Message::Request(r) => {
+                if self.conn.handle_shutdown(&r)? {
+                    return Ok(true);
+                }
+                self.flush()?;
+                let id = r.id.clone();
+                let resp = match self.request(r) {
+                    Ok(v) => Response::new_ok(id, v),
+                    Err(e) => Response::new_err(id, ErrorCode::RequestFailed as i32, e),
+                };
+                self.conn.sender.send(Message::Response(resp))?;
+            }
+            Message::Notification(n) => {
+                if n.method == notif::Exit::METHOD {
+                    return Ok(true);
+                }
+                self.notification(n)?;
+            }
+            Message::Response(_) => {}
+        }
+        Ok(false)
+    }
+
+    fn notify<N: notif::Notification>(&self, p: N::Params) -> Result<()> {
+        let n = Notification::new(N::METHOD.to_string(), p);
+        self.conn.sender.send(Message::Notification(n))?;
+        Ok(())
+    }
+
+    fn notification(&mut self, n: Notification) -> Result<()> {
+        match n.method.as_str() {
+            notif::DidOpenTextDocument::METHOD => {
+                let p: lsp::DidOpenTextDocumentParams = params(n.params)?;
+                if let Some(path) = uri_to_path(&p.text_document.uri) {
+                    self.ws.docs.insert(path.clone(), p.text_document.text);
+                    self.dirty.insert(path);
+                }
+            }
+            notif::DidChangeTextDocument::METHOD => {
+                let p: lsp::DidChangeTextDocumentParams = params(n.params)?;
+                if let Some(path) = uri_to_path(&p.text_document.uri)
+                    && let Some(c) = p.content_changes.into_iter().last()
+                {
+                    self.ws.docs.insert(path.clone(), c.text);
+                    self.dirty.insert(path);
+                }
+            }
+            notif::DidCloseTextDocument::METHOD => {
+                let p: lsp::DidCloseTextDocumentParams = params(n.params)?;
+                if let Some(path) = uri_to_path(&p.text_document.uri) {
+                    self.ws.docs.remove(&path);
+                    self.dirty.insert(path);
+                }
+            }
+            notif::DidSaveTextDocument::METHOD => {}
+            notif::DidChangeConfiguration::METHOD => {
+                let p: lsp::DidChangeConfigurationParams = params(n.params)?;
+                let s = p.settings.get("leekscript").unwrap_or(&p.settings).clone();
+                let base = self.ws.folders.first().cloned();
+                self.ws.settings.apply(&s, base.as_deref());
+                self.reanalyse_all();
+            }
+            notif::DidChangeWatchedFiles::METHOD => {
+                let p: lsp::DidChangeWatchedFilesParams = params(n.params)?;
+                let mut config = false;
+                for c in p.changes {
+                    if let Some(path) = uri_to_path(&c.uri) {
+                        if is_source(&path) {
+                            self.dirty.insert(path);
+                        } else {
+                            config = true;
+                        }
+                    }
+                }
+                if config {
+                    self.reanalyse_all();
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn reanalyse_all(&mut self) {
+        let files: Vec<PathBuf> = self
+            .ws
+            .programs
+            .keys()
+            .cloned()
+            .chain(self.ws.docs.keys().cloned())
+            .collect();
+        self.ws.programs.clear();
+        self.ws.last_good.clear();
+        self.dirty.extend(files);
+    }
+
+    /// Re-analyses the dirty files' programs and publishes their diagnostics.
+    fn flush(&mut self) -> Result<()> {
+        if self.dirty.is_empty() {
+            return Ok(());
+        }
+        let dirty = std::mem::take(&mut self.dirty);
+        let mut roots = Vec::new();
+        for f in &dirty {
+            if !is_source(f)
+                || roots.iter().any(|r: &PathBuf| {
+                    self.ws
+                        .programs
+                        .get(r)
+                        .is_some_and(|e| e.prog.file_index(f).is_some())
+                })
+            {
+                continue;
+            }
+            if !f.exists() && !self.ws.docs.contains_key(f) {
+                self.ws.programs.remove(f);
+                continue;
+            }
+            roots.extend(self.ws.analyze(f));
+        }
+        roots.sort();
+        roots.dedup();
+        let mut now = BTreeSet::new();
+        for (path, diags) in features::diagnostics(&self.ws, &roots) {
+            now.insert(path.clone());
+            self.notify::<notif::PublishDiagnostics>(lsp::PublishDiagnosticsParams {
+                uri: path_to_uri(&path),
+                diagnostics: diags,
+                version: None,
+            })?;
+        }
+        // Files no longer in any program: clear their diagnostics.
+        let stale: Vec<PathBuf> = self
+            .published
+            .iter()
+            .filter(|p| {
+                !now.contains(*p)
+                    && !self
+                        .ws
+                        .programs
+                        .values()
+                        .any(|e| e.prog.file_index(p).is_some())
+            })
+            .cloned()
+            .collect();
+        for p in stale {
+            self.published.remove(&p);
+            self.notify::<notif::PublishDiagnostics>(lsp::PublishDiagnosticsParams {
+                uri: path_to_uri(&p),
+                diagnostics: Vec::new(),
+                version: None,
+            })?;
+        }
+        self.published.extend(now);
+        for m in std::mem::take(&mut self.ws.messages) {
+            self.notify::<notif::ShowMessage>(lsp::ShowMessageParams {
+                typ: lsp::MessageType::WARNING,
+                message: m,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn request(&mut self, r: Request) -> std::result::Result<Value, String> {
+        let err = |e: Box<dyn std::error::Error + Send + Sync>| e.to_string();
+        let path_of = |u: &lsp::Uri| uri_to_path(u).ok_or_else(|| "not a file URI".to_string());
+        let json = |v: Result<Value>| v.map_err(err);
+        let ws = &mut self.ws;
+        match r.method.as_str() {
+            req::HoverRequest::METHOD => {
+                let p: lsp::HoverParams = params(r.params).map_err(err)?;
+                let tp = p.text_document_position_params;
+                let path = path_of(&tp.text_document.uri)?;
+                json(to(features::hover(ws, &path, tp.position)))
+            }
+            req::GotoDefinition::METHOD => {
+                let p: lsp::GotoDefinitionParams = params(r.params).map_err(err)?;
+                let tp = p.text_document_position_params;
+                let path = path_of(&tp.text_document.uri)?;
+                let locs = features::definition(ws, &path, tp.position);
+                json(to(lsp::GotoDefinitionResponse::Array(locs)))
+            }
+            req::References::METHOD => {
+                let p: lsp::ReferenceParams = params(r.params).map_err(err)?;
+                let tp = p.text_document_position;
+                let path = path_of(&tp.text_document.uri)?;
+                json(to(features::references(
+                    ws,
+                    &path,
+                    tp.position,
+                    p.context.include_declaration,
+                )))
+            }
+            req::PrepareRenameRequest::METHOD => {
+                let p: lsp::TextDocumentPositionParams = params(r.params).map_err(err)?;
+                let path = path_of(&p.text_document.uri)?;
+                match features::prepare_rename(ws, &path, p.position) {
+                    Some(range) => json(to(lsp::PrepareRenameResponse::Range(range))),
+                    None => Err("only names declared in the program can be renamed".into()),
+                }
+            }
+            req::Rename::METHOD => {
+                let p: lsp::RenameParams = params(r.params).map_err(err)?;
+                let tp = p.text_document_position;
+                let path = path_of(&tp.text_document.uri)?;
+                let edit = features::rename(ws, &path, tp.position, &p.new_name)?;
+                json(to(edit))
+            }
+            req::Formatting::METHOD => {
+                let p: lsp::DocumentFormattingParams = params(r.params).map_err(err)?;
+                let path = path_of(&p.text_document.uri)?;
+                json(to(features::format(ws, &path)?))
+            }
+            req::Completion::METHOD => {
+                let p: lsp::CompletionParams = params(r.params).map_err(err)?;
+                let tp = p.text_document_position;
+                let path = path_of(&tp.text_document.uri)?;
+                let items = features::completion(ws, &path, tp.position);
+                json(to(lsp::CompletionResponse::Array(items)))
+            }
+            req::SignatureHelpRequest::METHOD => {
+                let p: lsp::SignatureHelpParams = params(r.params).map_err(err)?;
+                let tp = p.text_document_position_params;
+                let path = path_of(&tp.text_document.uri)?;
+                json(to(features::signature_help(ws, &path, tp.position)))
+            }
+            req::DocumentSymbolRequest::METHOD => {
+                let p: lsp::DocumentSymbolParams = params(r.params).map_err(err)?;
+                let path = path_of(&p.text_document.uri)?;
+                let syms = features::document_symbols(ws, &path);
+                json(to(lsp::DocumentSymbolResponse::Nested(syms)))
+            }
+            req::SemanticTokensFullRequest::METHOD => {
+                let p: lsp::SemanticTokensParams = params(r.params).map_err(err)?;
+                let path = path_of(&p.text_document.uri)?;
+                let data = features::semantic_tokens(ws, &path);
+                json(to(lsp::SemanticTokensResult::Tokens(lsp::SemanticTokens {
+                    result_id: None,
+                    data,
+                })))
+            }
+            other => Err(format!("unsupported request {other}")),
+        }
+    }
+}
+
+fn to<T: serde::Serialize>(v: T) -> Result<Value> {
+    Ok(serde_json::to_value(v)?)
+}
+
+/// Builds a request message (tests and scripted sessions).
+pub fn request<R: req::Request>(id: i32, p: R::Params) -> Message {
+    Message::Request(Request::new(RequestId::from(id), R::METHOD.to_string(), p))
+}
+
+/// Builds a notification message (tests and scripted sessions).
+pub fn notification<N: notif::Notification>(p: N::Params) -> Message {
+    Message::Notification(Notification::new(N::METHOD.to_string(), p))
+}

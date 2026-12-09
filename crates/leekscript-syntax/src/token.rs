@@ -229,6 +229,12 @@ pub(crate) const RESERVED_WORDS: &[&str] = &[
     "yield",
 ];
 
+/// Whether `word` is a reserved word of the language (spec §2.4): it cannot name a variable,
+/// function or class.
+pub fn is_reserved_word(word: &str) -> bool {
+    RESERVED_WORDS.contains(&word)
+}
+
 /// `true` when `word` is in the lexer's keyword table (any version, case-insensitive), the test
 /// used by spec §4.2 rule 1.
 pub(crate) fn is_lexer_keyword(word: &str) -> bool {
