@@ -176,7 +176,16 @@ pub(crate) struct VmState {
     slot_pool: Vec<Vec<Slot>>,
     /// Argument buffers of finished calls, reused by the next calls.
     arg_pool: Vec<Vec<Value>>,
+    /// Instance field reads of the interpreter, by member node address (direct-mapped):
+    /// the node, the instance's class, the reading class and the field's layout index.
+    member_cache: Vec<Option<MemberEntry>>,
 }
+
+/// An entry of [`VmState::member_cache`].
+type MemberEntry = (usize, ClassIdx, Option<ClassIdx>, usize);
+
+/// Entries of [`VmState::member_cache`].
+const MEMBER_CACHE: usize = 1024;
 
 impl VmState {
     /// Fresh state for a lowered program.
@@ -213,6 +222,7 @@ impl VmState {
             no_env: Rc::new(Vec::new()),
             slot_pool: Vec::new(),
             arg_pool: Vec::new(),
+            member_cache: vec![None; MEMBER_CACHE],
         }
     }
 
@@ -2061,7 +2071,96 @@ impl<'p, 'h> Vm<'p, 'h> {
     // -----------------------------------------------------------------------------------------
     // Expressions
 
+    /// Evaluates an expression: the common nodes here, the others in [`Vm::eval_full`] (kept
+    /// out of line so that this recursive function stays small).
     pub(crate) fn eval(&mut self, e: &Expr, f: &mut Frame) -> R<Value> {
+        match e {
+            Expr::Const(v) => Ok(v.clone()),
+            Expr::Local(s) | Expr::Boxed(s) => Ok(f.slots[*s].get()),
+            Expr::Global(g) => Ok(self.s.globals[*g].clone()),
+            Expr::This => Ok(f.this.clone()),
+            Expr::Binary(op, a, b) => {
+                let a = self.eval(a, f)?;
+                let b = self.eval(b, f)?;
+                self.binary(*op, &a, &b)
+            }
+            Expr::And(a, b) => {
+                let a = self.eval(a, f)?;
+                if !truthy(&a) {
+                    return Ok(Value::Bool(false));
+                }
+                let b = self.eval(b, f)?;
+                Ok(Value::Bool(truthy(&b)))
+            }
+            Expr::Or(a, b) => {
+                let a = self.eval(a, f)?;
+                if truthy(&a) {
+                    return Ok(Value::Bool(true));
+                }
+                let b = self.eval(b, f)?;
+                Ok(Value::Bool(truthy(&b)))
+            }
+            Expr::Charge(x, n) => {
+                let v = self.eval(x, f)?;
+                self.s.ctx.charge(*n)?;
+                Ok(v)
+            }
+            Expr::Assign(p, v) => self.assign(p, v, f),
+            Expr::Compound(op, p, v) => self.compound(*op, p, v, f),
+            Expr::IncDec { place, inc, prefix } => self.incdec(place, *inc, *prefix, f),
+            Expr::Call(callee, args) => self.call(callee, args, f),
+            Expr::Index(o, k, _optional, check) => {
+                // Oracle: `a?[i]` on null still indexes (and logs VALUE_IS_NOT_AN_ARRAY).
+                let o = self.eval(o, f)?;
+                let k = self.eval(k, f)?;
+                let v = self.index_get(&o, &k, f.class)?;
+                if !check.is_none() {
+                    return self.read_cast(v, check);
+                }
+                Ok(v)
+            }
+            Expr::Member(o, n, optional) => {
+                let o = self.eval(o, f)?;
+                if *optional && o.is_null() {
+                    return Ok(Value::Null);
+                }
+                self.member_of(e, &o, n, f.class)
+            }
+            Expr::Cast(x, conv) => {
+                let v = self.eval(x, f)?;
+                self.convert(v, conv)
+            }
+            _ => self.eval_full(e, f),
+        }
+    }
+
+    /// `o.name` read by the member node `e` from code of class `from`: an instance field
+    /// through the node's cache entry (as the compiled code's inline caches: same field,
+    /// same rights), anything else by [`Vm::get_member`].
+    fn member_of(&mut self, e: &Expr, o: &Value, n: &str, from: Option<ClassIdx>) -> R<Value> {
+        if let Value::Instance(inst) = o
+            && let Some(ci) = Self::class_idx(&inst.class)
+        {
+            let key = std::ptr::from_ref(e) as usize;
+            let at = (key >> 4) % MEMBER_CACHE;
+            if let Some((k, c, fr, i)) = self.s.member_cache[at]
+                && k == key
+                && c == ci
+                && fr == from
+            {
+                return Ok(inst.get(i).unwrap_or_default());
+            }
+            if let Some(i) = self.visible_field(ci, inst, n, from) {
+                self.s.member_cache[at] = Some((key, ci, from, i));
+                return Ok(inst.get(i).unwrap_or_default());
+            }
+        }
+        self.get_member(o, n, from)
+    }
+
+    /// [`Vm::eval`] of any node.
+    #[inline(never)]
+    fn eval_full(&mut self, e: &Expr, f: &mut Frame) -> R<Value> {
         match e {
             Expr::Const(v) => Ok(v.clone()),
             Expr::BigLit(b) => leekscript_runtime::bigops::make(&mut self.s.ctx, b.clone()),
@@ -2349,7 +2448,7 @@ impl<'p, 'h> Vm<'p, 'h> {
                 if *optional && o.is_null() {
                     return Ok(Value::Null);
                 }
-                self.get_member(&o, n, f.class)
+                self.member_of(e, &o, n, f.class)
             }
             Expr::Cast(x, conv) => {
                 let v = self.eval(x, f)?;
