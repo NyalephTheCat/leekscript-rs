@@ -135,11 +135,14 @@ impl Ctx {
     /// A context with default budgets (20 000 000 operations, 12 500 000 RAM units), a
     /// generator seeded with 0 and the Unix epoch as clock.
     pub fn new(version: Version) -> Self {
+        let ops = Ops::default();
+        let ram = Ram::default();
+        ram.link_ops(&ops);
         Ctx {
             version,
             strict: false,
-            ops: Ops::default(),
-            ram: Ram::default(),
+            ops,
+            ram,
             rng: JavaRandom::new(0),
             log: Log::default(),
             clock: Clock::default(),

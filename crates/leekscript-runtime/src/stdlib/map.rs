@@ -116,9 +116,16 @@ pub fn remove_all(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeErro
     };
     h.ctx().charge(1 + 2 * m.len() as i64)?;
     let v = arg(args, 1);
+    // v5: the same equality as `mapSearch` (`1 == 1.0`); before, Java `equals`.
+    let loose = h.ctx().v(5);
     for (k, val) in m.entries() {
-        if val.native_eq(&v) {
-            m.remove(&k);
+        let found = if loose {
+            crate::operators::strict_eq(h.ctx(), &val, &v)?
+        } else {
+            crate::operators::value_equals(h.ctx(), &val, &v)
+        };
+        if found {
+            m.remove_unbilled(&k);
         }
     }
     Ok(Value::Null)
@@ -203,14 +210,19 @@ pub fn contains_key(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeEr
     Ok(Value::Bool(m.contains_key(&arg(args, 1))))
 }
 
-/// `mapContains(m, value)`: native equality, `C(1 + 2n)`.
+/// `mapContains(m, value)`: Java equality ([`crate::operators::value_equals`]), `C(1 + 2n)`.
 pub fn contains(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
     let Some(m) = map_param(h, args, 0)? else {
         return Ok(Value::Bool(false));
     };
     h.ctx().charge(1 + 2 * m.len() as i64)?;
     let v = arg(args, 1);
-    Ok(Value::Bool(m.values().iter().any(|e| e.native_eq(&v))))
+    for e in m.values() {
+        if crate::operators::value_equals(h.ctx(), &v, &e) {
+            return Ok(Value::Bool(true));
+        }
+    }
+    Ok(Value::Bool(false))
 }
 
 /// `mapSearch(m, value)`: strict equality; `U(1)` then `C(2i)` / `C(2n)`.

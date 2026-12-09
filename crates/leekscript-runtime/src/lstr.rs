@@ -58,6 +58,12 @@ impl LStr {
         it.next().is_none()
     }
 
+    /// Whether both are the same string object (Java reference identity, `a == b` on
+    /// `String`s).
+    pub fn same_object(&self, other: &LStr) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+
     /// Concatenation of two strings.
     pub fn concat(&self, other: &LStr) -> LStr {
         let mut v = Vec::with_capacity(self.len() + other.len());

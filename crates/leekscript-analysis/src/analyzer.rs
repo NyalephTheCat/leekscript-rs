@@ -7,6 +7,8 @@ use leekscript_runtime::stdlib::{self, Lookup};
 use leekscript_syntax::ast::*;
 use leekscript_syntax::{Diagnostic, ErrorCode, Severity, Span};
 
+mod purity;
+
 use crate::signatures;
 use crate::types::{ArithOp, Cast, ClassRef, FnType, Type, arith_result, numeric_castable};
 use crate::*;
@@ -69,6 +71,20 @@ const CONSTANTS: &[&str] = &[
     "CELL_OBSTACLE",
 ];
 
+/// Language constants of v5 only (stdlib §14.2): before, the names are free.
+const V5_CONSTANTS: &[&str] = &[
+    "COLOR_BLACK",
+    "COLOR_WHITE",
+    "COLOR_GRAY",
+    "COLOR_YELLOW",
+    "COLOR_CYAN",
+    "COLOR_MAGENTA",
+    "COLOR_ORANGE",
+    "COLOR_PURPLE",
+    "COLOR_PINK",
+    "COLOR_BROWN",
+];
+
 pub(crate) struct Analyzer<'s> {
     src: &'s str,
     version: u32,
@@ -109,6 +125,8 @@ pub(crate) struct Analyzer<'s> {
     /// v5 generic classes: the type variable of each field typed by one, and of each
     /// constructor parameter (by constructor arity range).
     generic_classes: HashMap<ClassId, GenericClass>,
+    /// `@pure` facts.
+    purity: purity::Purity,
 }
 
 /// Type variables of a generic signature: return type and parameters (`None`: not a bare type
@@ -199,6 +217,7 @@ impl<'s> Analyzer<'s> {
             overloads: HashMap::new(),
             static_call_access: false,
             host: None,
+            purity: purity::Purity::default(),
         }
     }
 
@@ -291,6 +310,7 @@ impl<'s> Analyzer<'s> {
         // Main function.
         self.new_func(FuncKind::Main, String::new(), None);
         self.register(program);
+        self.begin_purity();
         self.fstack.push(FCtx {
             func: 0,
             scope_base: 0,
@@ -312,6 +332,7 @@ impl<'s> Analyzer<'s> {
         }
         self.stmts(&program.statements);
         self.end_scope();
+        self.end_purity();
         // Unused globals and functions (strict, end of the main block).
         if self.strict {
             for g in 0..self.out.globals.len() {
@@ -1006,7 +1027,10 @@ impl<'s> Analyzer<'s> {
         {
             return b;
         }
-        if CONSTANTS.contains(&name) || self.host_constant(name).is_some() {
+        if CONSTANTS.contains(&name)
+            || (self.v5() && V5_CONSTANTS.contains(&name))
+            || self.host_constant(name).is_some()
+        {
             return Binding::Constant(name.to_string());
         }
         if stdlib::FUNCTIONS.iter().any(|d| d.name == name) || self.host_has_function(name) {
@@ -1090,6 +1114,25 @@ impl<'s> Analyzer<'s> {
         out
     }
 
+    /// The type of a method read as a value: its signature when it has one overload, else a
+    /// function of unknown arity.
+    fn method_value_type(&self, c: ClassId, name: &str, is_static: bool) -> Type {
+        match self.method_info(c, name, is_static).as_slice() {
+            [(_, m)] => Type::Function(Box::new(FnType {
+                params: self.param_types(m.func),
+                min: m.min,
+                max: m.max,
+                ret: self.out.funcs[m.func].ret.clone(),
+            })),
+            _ => Type::Function(Box::new(FnType {
+                params: Vec::new(),
+                min: 0,
+                max: usize::MAX,
+                ret: Type::Any,
+            })),
+        }
+    }
+
     fn binding_type(&mut self, b: &Binding) -> Type {
         match b {
             Binding::Local(v) => self.out.vars[*v].ty.clone(),
@@ -1122,7 +1165,9 @@ impl<'s> Analyzer<'s> {
             Binding::BuiltinClass(_) => Type::ClassValue(None),
             Binding::Constant(n) => match n.as_str() {
                 "PI" | "E" | "Infinity" | "NaN" => Type::Real,
-                n if !CONSTANTS.contains(&n) => self.host_constant(n).unwrap_or(Type::Any),
+                n if !CONSTANTS.contains(&n) && !V5_CONSTANTS.contains(&n) => {
+                    self.host_constant(n).unwrap_or(Type::Any)
+                }
                 _ => Type::Int,
             },
             Binding::Field(c, n) => self
@@ -1133,7 +1178,10 @@ impl<'s> Analyzer<'s> {
                 .field_info(*c, n, true)
                 .and_then(|f| f.1.declared)
                 .unwrap_or(Type::Any),
-            Binding::Method(..) | Binding::StaticMethod(..) => Type::any_function(),
+            // A method read by its bare name is typed by its signature (one overload), or as a
+            // function of unknown arity.
+            Binding::Method(c, n) => self.method_value_type(*c, n, false),
+            Binding::StaticMethod(c, n) => self.method_value_type(*c, n, true),
             Binding::This => match self.class_ctx {
                 Some(c) => Type::Instance(c.class),
                 None => Type::Any,
@@ -2169,7 +2217,10 @@ impl<'s> Analyzer<'s> {
                     );
                 }
             }
-            Binding::System(n) if n == "fileRead" => {
+            Binding::System(n)
+                if n == "fileRead"
+                    || matches!(self.host_function(n), FunctionLookup::Found(f) if f.file_argument) =>
+            {
                 // Used as a value (calls are handled by `call`).
                 self.pre_err(ErrorCode::FilePathExpected, e.span, vec![]);
             }
@@ -2714,6 +2765,7 @@ impl<'s> Analyzer<'s> {
     }
 
     fn incdec_checks(&mut self, e: &Expr, _op_span: Span, operand: &Expr, t: &Type, op: &str) {
+        self.purity_assignment(e.span, operand);
         let target = strip_non_null(operand);
         if self.is_function_name(target) {
             self.pre_err(ErrorCode::CannotRedefineFunction, e.span, vec![]);
@@ -3007,6 +3059,7 @@ impl<'s> Analyzer<'s> {
         let rt = self.expr(right);
         let target = strip_non_null(left);
         self.forget_narrowing(target);
+        self.purity_assignment(e.span, left);
         if self.is_function_name(target) {
             self.pre_err(ErrorCode::CannotRedefineFunction, e.span, vec![]);
             self.refused_assignment_type(e, op, left, right, &lt, &rt);
@@ -3183,7 +3236,7 @@ impl<'s> Analyzer<'s> {
                     return f.declared.unwrap_or(Type::Any);
                 }
                 if !self.method_info(c, member, true).is_empty() {
-                    return Type::any_function();
+                    return self.method_value_type(c, member, true);
                 }
                 match member {
                     "name" => return Type::Str,
@@ -3371,10 +3424,11 @@ impl<'s> Analyzer<'s> {
         }
         let ct = match &callee.kind {
             ExprKind::Ident(name) => {
-                // `fileRead` called by name is fine.
+                // `fileRead` (or a host function with a file argument) called by name is fine.
                 let b = self.lookup(name);
                 if let Binding::System(s) = &b
-                    && s == "fileRead"
+                    && (s == "fileRead"
+                        || matches!(self.host_function(s), FunctionLookup::Found(f) if f.file_argument))
                 {
                     self.out.bindings.insert(NodeId::of(callee), b.clone());
                     let t = self.binding_type(&b);
@@ -3401,6 +3455,7 @@ impl<'s> Analyzer<'s> {
                 } else {
                     f
                 };
+                self.purity_call(e.span, f);
                 let info = self.out.funcs[f].clone();
                 let ps = self.param_types(f);
                 if n < info.min_args || n > info.max_args {
@@ -3690,6 +3745,21 @@ impl<'s> Analyzer<'s> {
         }
     }
 
+    /// A file path argument (`fileRead`, host functions with a file argument): it must be a
+    /// string literal, `FILE_PATH_EXPECTED` otherwise; a literal names a file this run does not
+    /// have, `FILE_NOT_FOUND`. Both are reported at the argument (at the callee without one).
+    fn file_argument(&mut self, callee: &Expr, args: &[Expr]) {
+        let span = args.first().map_or(callee.span, |a| a.span);
+        let code = if args
+            .first()
+            .is_some_and(|a| matches!(a.kind, ExprKind::String(_)))
+        {
+            ErrorCode::FileNotFound
+        } else {
+            ErrorCode::FilePathExpected
+        };
+        self.err(code, span, vec![]);
+    }
     fn system_call(
         &mut self,
         e: &Expr,
@@ -3699,6 +3769,7 @@ impl<'s> Analyzer<'s> {
         args: &[Expr],
     ) -> Type {
         let n = arg_ts.len();
+        self.purity_system_call(e.span, name, name, args.first());
         match self.host_function(name) {
             FunctionLookup::Found(f) => {
                 // Same rules as library functions (legacy spec §1.6 for v1–2).
@@ -3717,6 +3788,11 @@ impl<'s> Analyzer<'s> {
                         vec![],
                     );
                     return Type::Any;
+                }
+                if f.file_argument {
+                    // Like `fileRead`: the path must be a literal, replaced by the file's text
+                    // at compile time.
+                    self.file_argument(callee, args);
                 }
                 let params: Vec<Type> = f.params.iter().map(|p| host_type(&p.ty)).collect();
                 self.check_arg_types(e.span, &params, Some(&params), arg_ts, args);
@@ -3778,14 +3854,7 @@ impl<'s> Analyzer<'s> {
                     return Type::Any;
                 }
                 if name == "fileRead" {
-                    let literal = args
-                        .first()
-                        .is_some_and(|a| matches!(a.kind, ExprKind::String(_)));
-                    if !literal {
-                        self.err(ErrorCode::FilePathExpected, callee.span, vec![]);
-                    } else {
-                        self.err(ErrorCode::FileNotFound, callee.span, vec![]);
-                    }
+                    self.file_argument(callee, args);
                 }
                 self.check_system_args(e.span, name, arg_ts, args);
                 signatures::return_type(name, arg_ts)
@@ -3921,7 +3990,6 @@ impl<'s> Analyzer<'s> {
             .cloned()
             .unwrap_or(Type::Any);
         let member = name.name.as_str();
-        let _ = e;
         match (&object.kind, &ot) {
             (ExprKind::Super, _) => {
                 let Some(ctx) = self.class_ctx else {
@@ -4008,6 +4076,18 @@ impl<'s> Analyzer<'s> {
                 }
                 if !ms.is_empty() {
                     self.err(ErrorCode::InvalidParameterCount, e.span, vec![]);
+                }
+                Type::Any
+            }
+            (_, Type::Array(_) | Type::Map(..) | Type::Set(_)) if self.v5() => {
+                // v5 method form of a library function on a typed container.
+                let receiver = match ot {
+                    Type::Array(_) => stdlib::Receiver::Array,
+                    Type::Map(..) => stdlib::Receiver::Map,
+                    _ => stdlib::Receiver::Set,
+                };
+                if let Some(def) = stdlib::lookup_method(receiver, member, self.version as u8) {
+                    self.purity_system_call(e.span, def.name, member, Some(object));
                 }
                 Type::Any
             }

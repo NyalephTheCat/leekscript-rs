@@ -92,6 +92,9 @@ working directory because upstream writes generated `ai/AI_<n>.*` files relative
 
 ## Validation (`cargo xtask oracle conformance`, upstream 14f4d10)
 
+The oracle now pins `87f304f`, the LeekScript commit the official fight generator pins (decision
+L-002); the table below was measured at the previous pin.
+
 | | equals | error | warning | ops | almost | all |
 |---|---|---|---|---|---|---|
 | v4 | 4849/5085 | 374/374 | 93/102 | 109/109 | 64/80 | 95.5% |

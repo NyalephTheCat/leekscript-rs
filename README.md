@@ -12,7 +12,7 @@ parameter). Part of the project described in
 | `leekscript-runtime` | values, operators, printing (Java `Double.toString`-exact), containers, Java-exact TimSort and `java.util.Random`, operation and RAM accounting hooks, the whole non-fight standard library |
 | `leekscript-host` | host manifests: functions (id, typed parameters, fixed cost, version range) and constants as data, with a stable content hash |
 | `leekscript-analysis` | name resolution, type inference, every analysis diagnostic with official codes and order |
-| `leekscript-vm` | lowering to an IR with static charges placed, reference interpreter with exact operation counts and RAM, host functions dispatched by manifest id, persistent AIs run turn by turn, multi-file programs (`include`) — conformance v1 99.96%, v2 99.94%, v3 99.89%, v4 99.76%, v5 99.82%, ops exact on every `ops` case |
+| `leekscript-vm` | lowering to an IR with static charges placed, reference interpreter with exact operation counts and RAM, host functions dispatched by manifest id, persistent AIs run turn by turn, multi-file programs (`include`) — conformance (official tests at `87f304f`, the commit the fight generator pins) v1 99.95%, v2–v5 100%, ops exact on every `ops` case |
 | Cranelift, LSP, formatter | next |
 
 ## Specification and conformance

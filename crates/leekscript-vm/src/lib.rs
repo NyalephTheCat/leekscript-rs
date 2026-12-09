@@ -64,7 +64,7 @@ use leekscript_analysis::Analysis;
 use leekscript_host::{HostManifest, ManifestHash};
 use leekscript_runtime::{Clock, Ctx, Host, LogEntry, RuntimeError, Value, Version as RtVersion};
 use leekscript_syntax::{
-    Diagnostic, IncludeResolver, LineCol, ParseOptions, Parsed, SourceMap, Version, parse,
+    Diagnostic, IncludeResolver, LineCol, ParseOptions, Parsed, SourceMap, Version,
     parse_with_includes,
 };
 
@@ -228,18 +228,11 @@ impl Compiled {
     }
 }
 
-/// Parses, analyses and lowers a single source file (`include` statements are not resolved:
-/// see [`compile_with_includes`]).
+/// Parses, analyses and lowers a single source file: a lone source has no folder, so every
+/// `include` is `AI_NOT_EXISTING` (see [`compile_with_includes`]).
 pub fn compile(source: &str, options: &CompileOptions<'_>) -> Compiled {
-    let parsed = parse(
-        source,
-        &ParseOptions {
-            version: options.version,
-            strict: options.strict,
-            allow_unreleased: true,
-        },
-    );
-    finish(parsed, SourceMap::single(options.name, source), options)
+    // A lone source has no folder: every file it includes is missing (`AI_NOT_EXISTING`).
+    compile_with_includes(source, options, &mut |_: &str, _: &str| None)
 }
 
 /// Parses, analyses and lowers a program made of the root file `source` (named

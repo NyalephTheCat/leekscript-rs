@@ -929,7 +929,7 @@ impl Parser<'_> {
         if self.cur().text == "final" {
             final_span = Some(self.bump().span);
         }
-        let Some(kind) = self.parse_plain_member()? else {
+        let Some(kind) = self.parse_plain_member(static_span.is_some())? else {
             return Ok(None);
         };
         let span = self.span_from(start);
@@ -962,7 +962,7 @@ impl Parser<'_> {
     }
 
     /// `[Type] name ( = e | (params) {…} | ε ) [;]`; `None` when the member was skipped.
-    fn parse_plain_member(&mut self) -> PResult<Option<MemberKind>> {
+    fn parse_plain_member(&mut self, is_static: bool) -> PResult<Option<MemberKind>> {
         let mut ty = None;
         if !(self.cur().is_ident("string") && self.peek(1).kind == TokenKind::LParen) {
             let mark = self.mark();
@@ -984,6 +984,15 @@ impl Parser<'_> {
             return Ok(None);
         }
         self.bump();
+        // Spec §4.10: an instance field becomes a field of the same name in the reference's
+        // generated Java, so a Java keyword is unavailable there.
+        if !is_static && self.cur().kind != TokenKind::LParen && is_java_keyword(&name.text) {
+            self.error_p(
+                ErrorCode::VariableNameUnavailable,
+                name.span,
+                vec![name.text.clone()],
+            );
+        }
         let name = Ident {
             name: name.text,
             span: name.span,
@@ -1929,4 +1938,65 @@ fn braceless_body(mut stmts: Vec<Stmt>, at: Span) -> Body {
             })
         }
     }
+}
+
+/// Java's keywords and reserved literals (`javax.lang.model.SourceVersion.isKeyword`).
+fn is_java_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "abstract"
+            | "assert"
+            | "boolean"
+            | "break"
+            | "byte"
+            | "case"
+            | "catch"
+            | "char"
+            | "class"
+            | "const"
+            | "continue"
+            | "default"
+            | "do"
+            | "double"
+            | "else"
+            | "enum"
+            | "extends"
+            | "final"
+            | "finally"
+            | "float"
+            | "for"
+            | "goto"
+            | "if"
+            | "implements"
+            | "import"
+            | "instanceof"
+            | "int"
+            | "interface"
+            | "long"
+            | "native"
+            | "new"
+            | "package"
+            | "private"
+            | "protected"
+            | "public"
+            | "return"
+            | "short"
+            | "static"
+            | "strictfp"
+            | "super"
+            | "switch"
+            | "synchronized"
+            | "this"
+            | "throw"
+            | "throws"
+            | "transient"
+            | "try"
+            | "void"
+            | "volatile"
+            | "while"
+            | "true"
+            | "false"
+            | "null"
+            | "_"
+    )
 }

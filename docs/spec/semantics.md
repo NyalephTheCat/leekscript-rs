@@ -345,8 +345,10 @@ v1: division by a value whose real is 0 logs DIVISION_BY_ZERO and yields null (`
 1. Big operand → big division (truncating).
 2. Otherwise `longint(x) / longint(y)` with Java long division: truncation toward zero;
    `MIN \ -1` = MIN (no trap).
-3. Divisor 0 → Java `ArithmeticException("/ by zero")`: **fatal** (§8.4). There is no logged
-   DIVISION_BY_ZERO in v2+.
+3. Divisor 0 (integer or big) → **fatal** DIVISION_BY_ZERO without parameters (LeekScript
+   `87f304f` maps Java's arithmetic "by zero" exceptions to it; before, AI_INTERRUPTED). There is no
+   logged DIVISION_BY_ZERO in v2+.
+4. The big form applies only when an operand is **statically** a big integer (§4.7 rule 3).
 
 ### 4.5 `%` (`AI.java:1839-1854`)
 
@@ -354,17 +356,19 @@ v1: division by a value whose real is 0 logs DIVISION_BY_ZERO and yields null (`
 2. Either operand real → Java `%` on doubles = C `fmod`: result has the sign of the dividend,
    `x % 0.0` = NaN, `x % ∞` = x, `∞ % y` = NaN.
 3. Otherwise `longint(x) % longint(y)` (Java remainder: sign of dividend, `-7 % 3` = −1,
-   `7 % -3` = 1, `MIN % -1` = 0). Divisor 0 → fatal ArithmeticException (v1: logs
+   `7 % -3` = 1, `MIN % -1` = 0). Divisor 0 → fatal DIVISION_BY_ZERO (v1: logs
    DIVISION_BY_ZERO, null).
 
 ### 4.6 `**` power (`AI.java:1856-1885`, `LeekExpression.java:766-782`)
 
-1. Big operand: base converted to big, exponent `longint`; negative exponent → 0; else exact power
-   (exponent passed through trunc32 after longint).
+1. Big operand: base converted to big, exponent `longint`; negative exponent → 0; else exact power;
+   an exponent beyond the int range becomes the largest int of the same parity (`(-1L) ** 2³²` = 1,
+   `0L ** 2³²` = 0, `2L ** 2³²` is OUT_OF_MEMORY).
 2. Either operand real → `Math.pow(real(x), real(y))`.
-3. Otherwise → `trunc(Math.pow((double) longint(x), (double) longint(y)))`. Consequences: results
-   above 2^53 lose precision; overflow **saturates** at ±(2^63−1)/−2^63 instead of wrapping
-   (`2 ** 63` = 9223372036854775807); `2 ** -1` = 0; `0 ** 0` = 1; `(-8) ** (1/3)`-like cases follow
+3. Otherwise → `trunc(Math.pow((double) longint(x), (double) longint(y)))`, except that a result
+   whose magnitude is between 2^53 and 2^63 is computed exactly when it fits in 64 bits
+   (`3 ** 39` = 4052555153018976267; LeekScript `87f304f`). Consequences: overflow **saturates** at
+   ±(2^63−1)/−2^63 instead of wrapping (`2 ** 63` = 9223372036854775807); `2 ** -1` = 0; `0 ** 0` = 1; `(-8) ** (1/3)`-like cases follow
    Java `Math.pow` (NaN for negative base with non-integral exponent).
 4. Literal special cases: `null ** null` compiles to 1, `null ** n` to `pow(0, n)`.
 5. A `-` directly before a numeric literal is part of the literal, so `-2 ** 2` = 4 (syntax note).
@@ -374,9 +378,13 @@ v1: division by a value whose real is 0 logs DIVISION_BY_ZERO and yields null (`
 1. Operands converted with `longint`; 64-bit two's complement `&`, `|`, `^`, `~`.
 2. `<<`, `>>` (arithmetic), `>>>` (logical) use Java long shifts: **only the low 6 bits of the
    count are used** (`1 << 64` = 1, `1 << -1` = MIN, `x >> 65` = `x >> 1`).
-3. If either operand is a big_integer at run time (or statically), the big variants apply: `& | ^ ~`
-   on infinite two's complement, `<<`/`>>` by the full (clamped) count, `>>>` = `>>`
-   (`AI.java:1596-1683`).
+3. The big variants apply when an operand is **statically** a big integer (nullable included), and
+   are decided at run time when an operand is statically a union of integers and big integers:
+   `& | ^ ~` on infinite two's complement, `<<`/`>>` by the full (clamped) count, `>>>` = `>>`
+   (`AI.java:1596-1683`). Any other static type (`any`, `var` locals, `any + 1L`, array elements…)
+   takes the integer form even when the value is a big integer at run time: the value is read as its
+   low 64 bits (`var x = 1L << 70; x >> 2` = 0) (oracle). Compound assignments (`x >>= 2`) on such a
+   variable keep the run-time promotion.
 4. Results of 1–2 are integers even for real operands (`5.9 & 3` = 1).
 
 ### 4.8 Unary operators
@@ -391,7 +399,8 @@ v1: division by a value whose real is 0 logs DIVISION_BY_ZERO and yields null (`
 
 1. Both integers → i64 comparison.
 2. Either is big: if both are "integer-like" (integer, big, boolean) → exact comparison; otherwise
-   compare `real(x)` and `real(y)`.
+   compare `real(x)` and `real(y)`. The library's orders (sort, min/max) compare an integer and a
+   real exactly (`compareNumbers`, LeekScript `87f304f`: `9007199254740993 > 9007199254740992.0`).
 3. Both numbers → compare as doubles (an i64 beyond 2^53 is rounded first).
 4. Otherwise → compare `real(x)` with `real(y)`. Consequently **strings compare by numeric value
    or by length**, not lexicographically: `"abc" < "abd"` is false (3 < 3), `"b" < "aa"` is true;
@@ -700,7 +709,10 @@ rendering and **never shrinks**:
 4. `o["m"](args)` on an object/instance looks up a method by name and argument count, falling back
    to a field holding a function (`LeekValueManager.java:178-213`).
 5. **Recursion** is native Java recursion. Exhausting the JVM thread stack raises
-   `StackOverflowError` → STACKOVERFLOW, fatal (`gen:EntityAI.java:543-550`). The depth limit is
+   `StackOverflowError` → STACKOVERFLOW, fatal (`gen:EntityAI.java:543-550`); when one of the calls
+   on the stack is made by reflection (dynamic method dispatch on a receiver not statically a class
+   instance, `o[k](…)` on an instance, a `string()` method called by a conversion) the JVM error
+   escapes the handlers: fatal UNKNOWN_ERROR(`java.lang.StackOverflowError`) (oracle). The depth limit is
    **implementation-defined** (JVM stack size, frame sizes). **Open:** a reimplementation must pick a
    fixed depth.
 
@@ -789,6 +801,16 @@ null; compound assignment or `++` on a missing field **throws** UNKNOWN_FIELD; `
 is neither (statics included) logs VALUE_IS_NOT_AN_ARRAY(o) and yields null in v3+ (v2: silent
 null) (oracle).
 
+**v5 visibility of reflective reads** (LeekScript `87f304f`): read from outside the class,
+`C.fields`, `C.staticFields`, `C.methods`, `C.staticMethods` list the public members, plus the
+protected ones from a descendant (a method name when one of its overloads is visible); an
+instance's `keys()` lists its public fields only (even called from the class); `o["m"](args)`
+checks the rights like `o.m(args)` (PRIVATE_METHOD/PROTECTED_METHOD(class, name) logged, null);
+reading a method as a value (`o["m"]`, `o.m`, `C.m`) fails (logged, null) when no overload is
+readable, and otherwise checks the overload chosen at each call (the error names the declaring
+class and the overload `m_<arity>`). Until v4, brackets on a class value read with the class's own
+rights (`A["s"]` reads a private static field).
+
 **Class values**: `C.name`, `C.fields`, `C.staticFields`, `C.methods`, `C.staticMethods` (arrays of
 names), `C.super` (parent class value or null), static fields (visibility-checked like instance
 fields, with PRIVATE_STATIC_FIELD/PROTECTED_STATIC_FIELD), `C.m` = an unbound method value whose
@@ -875,7 +897,9 @@ then new elements.
 6. **Slicing** `i[s:e:k]` (`IntegerIntervalLeekValue.java:468-502`,
    `RealIntervalLeekValue.java:339-374`): empty interval → `[]`; real interval unbounded → log
    CANNOT_ITERATE_UNBOUNDED_INTERVAL, null; `step = real(k)` (0 → 1); `count = trunc32((to − from) /
-   |step|) + 1`; s/e are positions in `0..count` (negative counts from the end, then clamped); for
+   |step|) + 1` computed in 64 bits (the span `to − from` in the bounds' type; LeekScript `87f304f`,
+   before: 32 bits); s/e are positions in `0..count` (`longint`; negative counts from the end, then
+   clamped); for
    step ≥ 0 element p is `from + p × step`, for step < 0 it is `to + p × step`; elements are **always
    reals** and the openness of the bounds is ignored (`[1..10][2:4:2]` = `[5.0, 7.0]`,
    `[1..3][::-1.5]` = `[3.0, 1.5]`). **Open:** integer intervals do not check boundedness here.
@@ -987,9 +1011,10 @@ parameters.
      is a power of two → (bound × u) >> 31 (64-bit product); else loop { r = u mod bound; if
      `u − r + (bound − 1)` computed in i32 is ≥ 0 return r; u = next(31) }.
    * `rand()` = nextDouble.
-   * `randInt(a, b)`: if a > b use (lo, hi) = (b, a−1) else (a, b−1), both through trunc32; then
-     `getInt(lo, hi)`: if `hi − lo + 1 ≤ 0` (i32 arithmetic) return **0**, else `lo + nextInt(hi − lo +
-     1)`. So the upper bound is exclusive and `randInt(5, 5)` = 0.
+   * `randInt(a, b)`: (lo, hi) = (min(a, b), max(a, b) − 1); when both fit in 32 bits, `getInt(lo,
+     hi)`: if `hi − lo + 1 ≤ 0` (i32 arithmetic) return **0**, else `lo + nextInt(hi − lo + 1)`;
+     otherwise `getLong(lo, hi)`: 0 if `hi − lo + 1 ≤ 0`, else `lo + trunc(nextDouble × (hi − lo +
+     1))` (LeekScript `87f304f`). So the upper bound is exclusive and `randInt(5, 5)` = 0.
    * `randReal(a, b)`/`randFloat`: lo + nextDouble × (hi − lo) with lo/hi ordered.
    * `shuffle` (and `arrayRandom`): seed' = `getInt(0, 2^31 − 2)` (one `nextInt(2^31 − 1)`), then Java
      `Collections.shuffle` with a fresh `Random(seed')`: for i from size down to 2, swap elements i−1

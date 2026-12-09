@@ -21,7 +21,8 @@ pub struct Lexed {
 pub fn lex(source: &str, version: Version) -> Lexed {
     let mut lexer = Lexer {
         src: source,
-        pos: 0,
+        // A byte order mark at the very start is skipped (spec §2.1).
+        pos: if source.starts_with('\u{FEFF}') { 3 } else { 0 },
         version,
         comments: Vec::new(),
         diags: Vec::new(),

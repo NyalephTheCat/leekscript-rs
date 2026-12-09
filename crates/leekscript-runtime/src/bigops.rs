@@ -6,7 +6,8 @@
 // * mul/div/mod: `C(mulCost(bitsA, bitsB))`, mulCost(a, b) = 1 + max(1, a/64)·max(1, b/64)/8;
 // * pow: trivial cases `C(1 + ⌊bits/1000⌋)`, otherwise `C(mulCost(r/2, r/2))`, r = exp × bits;
 // * and/or/xor/not: `C(⌊b/k⌋ + ⌊b/1000⌋)` per operand with k = 128 / 512 / 256 / 256;
-// * shifts: `C(1 + ⌊bits/1000⌋)`, or `C(shift/2000 + ⌊bits/1000⌋)` for shifts ≥ 4000.
+// * shifts: `C(1 + ⌊bits/1000⌋)`, or `C(shift/2000 + ⌊bits/1000⌋)` for effective left shifts
+//   ≥ 4000 (a right shift, or `x >> -n`'s mirror, is always the cheap form).
 
 use num_bigint::BigInt;
 use num_integer::Integer;
@@ -16,6 +17,30 @@ use crate::ctx::Ctx;
 use crate::error::RuntimeError;
 use crate::render::java_bit_length;
 use crate::value::Value;
+
+/// Bits of a big integer compared per operation (comparisons, hash-key lookups): nothing
+/// below this size.
+pub const BIG_BITS_PER_OPERATION: i64 = 512;
+
+/// Operations of comparing two big integers (`==`, `<`, …): `⌊min(bitsA, bitsB) / 512⌋`
+/// (operations §3.11).
+pub fn compare_cost(a: &BigInt, b: &BigInt) -> i64 {
+    bits(a).min(bits(b)) / BIG_BITS_PER_OPERATION
+}
+
+/// Charges [`compare_cost`] (checked, and only when non-zero).
+pub fn charge_compare(ctx: &mut Ctx, a: &BigInt, b: &BigInt) -> Result<(), RuntimeError> {
+    let n = compare_cost(a, b);
+    if n > 0 {
+        ctx.charge(n)?;
+    }
+    Ok(())
+}
+
+/// Operations of looking a big integer up as a hash key: `⌊bits / 512⌋`.
+pub fn key_cost(a: &BigInt) -> i64 {
+    bits(a) / BIG_BITS_PER_OPERATION
+}
 
 /// Maximum size of a big integer, in bits.
 pub const MAX_BIG_BITS: u64 = 1 << 20;
@@ -68,8 +93,8 @@ pub enum BigOp {
     Xor,
 }
 
-/// Applies a binary big-integer operator (division by zero is the fatal `AI_INTERRUPTED`
-/// `BigInteger divide by zero`).
+/// Applies a binary big-integer operator (division by zero is the fatal
+/// `DIVISION_BY_ZERO`).
 pub fn binop(ctx: &mut Ctx, op: BigOp, a: &BigInt, b: &BigInt) -> Result<Value, RuntimeError> {
     let (ba, bb) = (bits(a), bits(b));
     let r = match op {
@@ -88,7 +113,7 @@ pub fn binop(ctx: &mut Ctx, op: BigOp, a: &BigInt, b: &BigInt) -> Result<Value, 
         BigOp::Div | BigOp::Rem => {
             ctx.charge(mul_cost(ba, bb))?;
             if b.is_zero() {
-                return Err(RuntimeError::interrupted("BigInteger divide by zero"));
+                return Err(RuntimeError::division_by_zero());
             }
             if op == BigOp::Div { a / b } else { a % b }
         }
@@ -132,7 +157,9 @@ pub fn shift_left(ctx: &mut Ctx, a: &BigInt, count: i64) -> Result<Value, Runtim
         return Err(too_big(b + count));
     }
     let mag = count.unsigned_abs() as i64;
-    if mag >= 4000 {
+    // Billed on the effective direction: only a left shift grows the number, so only a left
+    // shift of 4000 bits or more costs by its amount (`x >> -n` costs like `x << n`).
+    if count >= 4000 {
         ctx.charge(mag / 2000 + b / 1000)?;
     } else {
         ctx.charge(1 + b / 1000)?;

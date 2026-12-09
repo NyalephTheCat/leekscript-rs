@@ -504,6 +504,9 @@ pub enum Expr {
     Member(Box<Expr>, String, bool),
     /// Typed conversion of a value (declarations, returns, arguments, literals).
     Cast(Box<Expr>, Conv),
+    /// The operand of a bitwise operator or `\` that is not statically a big integer: a big
+    /// integer value is read as its low 64 bits (the integer operator applies).
+    Low64(Box<Expr>),
     /// `x as T`: [`Expr::Cast`] whose container failures are logged as a cast.
     As(Box<Expr>, Conv),
     /// A value stored into a typed container element (v5 refuses null).

@@ -72,6 +72,21 @@ impl JavaRandom {
         min.wrapping_add(self.next_int_bound(span))
     }
 
+    /// The AI's `getLong(min, max)`: `0` for an empty or overflowing span; bounds within the
+    /// int range draw like [`JavaRandom::get_int`], others `min + ⌊nextDouble() × span⌋`.
+    pub fn get_long(&mut self, min: i64, max: i64) -> i64 {
+        let span = max.wrapping_sub(min).wrapping_add(1);
+        if span <= 0 {
+            return 0;
+        }
+        if min >= i32::MIN as i64 && max <= i32::MAX as i64 {
+            return min
+                + self.next_int_bound((max as i32).wrapping_sub(min as i32).wrapping_add(1))
+                    as i64;
+        }
+        min.wrapping_add((self.next_double() * span as f64) as i64)
+    }
+
     /// The AI's `getDouble()` = `nextDouble()`.
     pub fn get_double(&mut self) -> f64 {
         self.next_double()

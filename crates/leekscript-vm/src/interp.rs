@@ -90,14 +90,30 @@ pub(crate) enum FnPayload {
         class: Option<ClassIdx>,
     },
     /// A method bound to the receiver stored in [`Function::receiver`].
-    Bound { class: ClassIdx, name: String },
+    Bound {
+        class: ClassIdx,
+        name: String,
+        checked: Checked,
+    },
     /// `C.m`: an instance method whose first argument is the receiver.
-    Unbound { class: ClassIdx, name: String },
+    Unbound {
+        class: ClassIdx,
+        name: String,
+        checked: Checked,
+    },
     /// `C.m` on a static method.
-    Static { class: ClassIdx, name: String },
+    Static {
+        class: ClassIdx,
+        name: String,
+        checked: Checked,
+    },
     /// A host function used as a value.
     Host(Rc<HostFn>),
 }
+
+/// v5 method values read from outside their class: `Some(from)` checks, at each call, the
+/// rights of the reading class `from` on the overload chosen; `None` does not check.
+pub(crate) type Checked = Option<Option<ClassIdx>>;
 
 /// Class payload: the user class index.
 struct ClassPayload(ClassIdx);
@@ -113,6 +129,9 @@ pub(crate) struct VmState {
     named: Vec<Option<Value>>,
     depth: usize,
     max_depth: usize,
+    /// Calls on the stack that the reference makes by reflection (dynamic dispatch, `o[k](…)`,
+    /// `string()` methods): a stack overflow under one of them is an `UNKNOWN_ERROR`.
+    reflective: usize,
     next_fn_id: u64,
     /// The pending method call was resolved statically (v5 built-in method).
     static_method: bool,
@@ -127,7 +146,7 @@ pub(crate) struct VmState {
     /// Function values of host functions (identity).
     host_values: std::collections::HashMap<FnId, Value>,
     /// Static and unbound method values (identity).
-    method_values: std::collections::HashMap<(ClassIdx, String, u8), Value>,
+    method_values: std::collections::HashMap<(ClassIdx, String, u8, Checked), Value>,
     /// Versions 1–3 (legacy arrays and library).
     legacy: bool,
     /// v1: cells of the pending call's arguments (for `@` parameters).
@@ -159,6 +178,7 @@ impl VmState {
             named: vec![None; prog.funcs.len()],
             depth: 0,
             max_depth,
+            reflective: 0,
             next_fn_id: 1,
             static_method: false,
             in_ctor: false,
@@ -735,6 +755,7 @@ impl<'p, 'h> Vm<'p, 'h> {
         name: &str,
         receiver: Option<Value>,
         kind: u8,
+        checked: Checked,
     ) -> Value {
         let fname = FunctionName::Method {
             class: Rc::from(self.prog.classes[class].name.as_str()),
@@ -744,20 +765,23 @@ impl<'p, 'h> Vm<'p, 'h> {
             0 => FnPayload::Bound {
                 class,
                 name: name.to_string(),
+                checked,
             },
             1 => FnPayload::Unbound {
                 class,
                 name: name.to_string(),
+                checked,
             },
             _ => FnPayload::Static {
                 class,
                 name: name.to_string(),
+                checked,
             },
         };
         if kind == 0 {
             return self.new_function(fname, receiver, payload);
         }
-        let key = (class, name.to_string(), kind);
+        let key = (class, name.to_string(), kind, checked);
         if let Some(v) = self.s.method_values.get(&key) {
             return v.clone();
         }
@@ -1571,7 +1595,7 @@ impl<'p, 'h> Vm<'p, 'h> {
     /// creation of a null element when the key is new); returns the normalised key.
     fn legacy_slot(&mut self, a: &LegacyArray, k: &Value) -> R<Value> {
         let key = legacy::key(&mut self.s.ctx, k)?;
-        legacy::lookup_charge(&mut self.s.ctx);
+        legacy::lookup_charge(&mut self.s.ctx, a, &key);
         if a.put_if_absent(key.clone())? {
             legacy::create_charge(&mut self.s.ctx, a.len())?;
         }
@@ -1905,10 +1929,10 @@ impl<'p, 'h> Vm<'p, 'h> {
             Expr::BuiltinClass(b) => Ok(Value::Class(self.s.ctx.classes.get(*b))),
             Expr::MethodValue(c, n, is_static) => {
                 if *is_static {
-                    Ok(self.method_value(*c, n, None, 2))
+                    Ok(self.method_value(*c, n, None, 2, None))
                 } else {
                     let this = f.this.clone();
-                    Ok(self.method_value(*c, n, Some(this), 0))
+                    Ok(self.method_value(*c, n, Some(this), 0, None))
                 }
             }
             Expr::Closure(func, caps) => {
@@ -2005,6 +2029,7 @@ impl<'p, 'h> Vm<'p, 'h> {
                     None => None,
                 };
                 if lower.is_none() && upper.is_none() && *left_closed && *right_closed {
+                    self.s.ctx.ram.next_object_id();
                     return Ok(Value::Interval(Rc::new(Interval::empty_real())));
                 }
                 let int = match kind {
@@ -2037,6 +2062,7 @@ impl<'p, 'h> Vm<'p, 'h> {
                     };
                     Interval::real(a, b, *left_closed, *right_closed)?
                 };
+                self.s.ctx.ram.next_object_id();
                 Ok(Value::Interval(Rc::new(iv)))
             }
             Expr::Object(fields) => {
@@ -2150,6 +2176,10 @@ impl<'p, 'h> Vm<'p, 'h> {
                 let v = self.eval(x, f)?;
                 self.convert(v, conv)
             }
+            Expr::Low64(x) => Ok(match self.eval(x, f)? {
+                Value::Big(b) => Value::Int(convert::big_low64(&b.value)),
+                v => v,
+            }),
             Expr::Unbox(x, conv) => {
                 let v = self.eval(x, f)?;
                 self.unbox(v, conv)
@@ -2526,6 +2556,106 @@ impl<'p, 'h> Vm<'p, 'h> {
         Ok(false)
     }
 
+    /// The overloads of a method (all declaring classes of the chain).
+    fn overloads(
+        &self,
+        class: ClassIdx,
+        name: &str,
+        is_static: bool,
+    ) -> Vec<(ClassIdx, MethodDef)> {
+        let mut out = Vec::new();
+        for c in self.chain(class) {
+            let list = if is_static {
+                &self.prog.classes[c].static_methods
+            } else {
+                &self.prog.classes[c].methods
+            };
+            out.extend(
+                list.iter()
+                    .filter(|m| m.name == name)
+                    .map(|m| (c, m.clone())),
+            );
+        }
+        out
+    }
+
+    /// v5: whether some overload of an instance method may be read from `from`; when none
+    /// can, logs PROTECTED_METHOD (a protected one was refused) or PRIVATE_METHOD with the
+    /// class and the method name.
+    fn method_readable(
+        &mut self,
+        class: ClassIdx,
+        name: &str,
+        is_static: bool,
+        from: Option<ClassIdx>,
+    ) -> R<bool> {
+        let all = self.overloads(class, name, is_static);
+        if all.is_empty()
+            || all
+                .iter()
+                .any(|(c, m)| self.visible(*c, m.visibility, from))
+        {
+            return Ok(true);
+        }
+        let code = if all
+            .iter()
+            .any(|(_, m)| m.visibility == Visibility::Protected)
+        {
+            ErrorCode::ProtectedMethod
+        } else {
+            ErrorCode::PrivateMethod
+        };
+        let cname = Value::from(self.prog.classes[class].name.as_str());
+        log_error(self, code, &[cname, Value::from(name)])?;
+        Ok(false)
+    }
+
+    /// v5: the check mode of a method value read from `from` (checked when one of its
+    /// overloads is refused to `from`).
+    fn checked_for(
+        &self,
+        class: ClassIdx,
+        name: &str,
+        is_static: bool,
+        from: Option<ClassIdx>,
+    ) -> Checked {
+        let refused = self
+            .overloads(class, name, is_static)
+            .iter()
+            .any(|(c, m)| !self.visible(*c, m.visibility, from));
+        (self.s.ctx.v(5) && refused).then_some(from)
+    }
+
+    /// A checked method value's call: whether `from` may call the overload `m` declared in
+    /// `decl`; if not, logs the method error with the declaring class and the overload's
+    /// internal name (`<name>_<arity>`).
+    fn call_allowed(
+        &mut self,
+        decl: ClassIdx,
+        m: &MethodDef,
+        arity: usize,
+        is_static: bool,
+        from: Option<ClassIdx>,
+    ) -> R<bool> {
+        if self.visible(decl, m.visibility, from) {
+            return Ok(true);
+        }
+        let code = match (is_static, m.visibility) {
+            (false, Visibility::Protected) => ErrorCode::ProtectedMethod,
+            (false, _) => ErrorCode::PrivateMethod,
+            (true, Visibility::Protected) => ErrorCode::ProtectedStaticMethod,
+            (true, _) => ErrorCode::PrivateStaticMethod,
+        };
+        let cname = Value::from(self.prog.classes[decl].name.as_str());
+        let internal = if is_static {
+            format!("u_{}_{arity}", m.name)
+        } else {
+            format!("{}_{arity}", m.name)
+        };
+        log_error(self, code, &[cname, Value::from(internal.as_str())])?;
+        Ok(false)
+    }
+
     /// Visibility of a member declared in `decl` from code of class `from`.
     fn visible(&self, decl: ClassIdx, vis: Visibility, from: Option<ClassIdx>) -> bool {
         match vis {
@@ -2562,7 +2692,17 @@ impl<'p, 'h> Vm<'p, 'h> {
                     }
                 }
                 if self.has_method(ci, name, false) {
-                    return Ok(self.method_value(ci, name, Some(o.clone()), 0));
+                    // v5: read with the reader's rights (none of the overloads readable: logged,
+                    // null), then each call checks the overload it picks.
+                    let checked = if self.s.ctx.v(5) {
+                        if !self.method_readable(ci, name, false, from)? {
+                            return Ok(Value::Null);
+                        }
+                        Some(from)
+                    } else {
+                        None
+                    };
+                    return Ok(self.method_value(ci, name, Some(o.clone()), 0, checked));
                 }
                 log_error(
                     self,
@@ -2605,6 +2745,62 @@ impl<'p, 'h> Vm<'p, 'h> {
                     }
                     _ => Value::Null,
                 });
+            }
+            // v5, read from outside the class: the public members, and the protected ones from
+            // a descendant; until v4 (and from the class itself) all of them.
+            "fields" | "staticFields" | "methods" | "staticMethods"
+                if self.s.ctx.v(5)
+                    && let Some(ci) = Self::class_idx(c)
+                    && from != Some(ci) =>
+            {
+                let descendant = from.is_some_and(|f| self.chain(f).contains(&ci));
+                let visible = |v: Visibility| {
+                    v == Visibility::Public || (descendant && v == Visibility::Protected)
+                };
+                let class = &self.prog.classes[ci];
+                let list: Vec<String> = match name {
+                    "fields" => class
+                        .fields
+                        .iter()
+                        .filter(|f| visible(f.visibility))
+                        .map(|f| f.name.clone())
+                        .collect(),
+                    "staticFields" => class
+                        .static_fields
+                        .iter()
+                        .filter(|f| visible(f.visibility))
+                        .map(|f| f.name.clone())
+                        .collect(),
+                    _ => {
+                        let statics = name == "staticMethods";
+                        let mut chain = self.chain(ci);
+                        chain.reverse();
+                        let methods = |k: usize| {
+                            let c = &self.prog.classes[k];
+                            if statics {
+                                &c.static_methods
+                            } else {
+                                &c.methods
+                            }
+                        };
+                        let mut out = Vec::new();
+                        for &k in &chain {
+                            for m in methods(k) {
+                                // A name is listed when one of its overloads is visible.
+                                let shown = chain.iter().any(|&j| {
+                                    methods(j)
+                                        .iter()
+                                        .any(|o| o.name == m.name && visible(o.visibility))
+                                });
+                                if shown {
+                                    out.push(m.name.clone());
+                                }
+                            }
+                        }
+                        out
+                    }
+                };
+                return names(&mut self.s.ctx, list);
             }
             "fields" => {
                 return names(
@@ -2687,11 +2883,17 @@ impl<'p, 'h> Vm<'p, 'h> {
             }
             return Ok(self.s.classes[dc].statics.borrow()[j].clone());
         }
+        // v5: a form that checks each call when the reader may not use every overload.
         if self.has_method(ci, name, true) {
-            return Ok(self.method_value(ci, name, None, 2));
+            let checked = self.checked_for(ci, name, true, from);
+            return Ok(self.method_value(ci, name, None, 2, checked));
         }
         if self.has_method(ci, name, false) {
-            return Ok(self.method_value(ci, name, None, 1));
+            if self.s.ctx.v(5) && !self.method_readable(ci, name, false, from)? {
+                return Ok(Value::Null);
+            }
+            let checked = self.checked_for(ci, name, false, from);
+            return Ok(self.method_value(ci, name, None, 1, checked));
         }
         log_error(
             self,
@@ -2813,6 +3015,12 @@ impl<'p, 'h> Vm<'p, 'h> {
                     }
                     return Ok(Value::Null);
                 }
+                // Until v4, brackets on a class value read with the class's own rights
+                // (`A['s']` reads a private static field); v5 with the caller's.
+                let from = match o {
+                    Value::Class(c) if !self.s.ctx.v(5) => Self::class_idx(c).or(from),
+                    _ => from,
+                };
                 self.get_member(o, &name, from)
             }
             // Oracle: a missing key reads null even in v5 strict mode (`m[k] ?? d` works);
@@ -2913,7 +3121,11 @@ impl<'p, 'h> Vm<'p, 'h> {
                 }
                 let args = self.eval_args(args, f)?;
                 self.s.static_method = *resolved;
-                self.call_method(&o, name, args, f.class, *dynamic)
+                let reflective = *dynamic && matches!(o, Value::Instance(_));
+                self.s.reflective += usize::from(reflective);
+                let r = self.call_method(&o, name, args, f.class, *dynamic);
+                self.s.reflective -= usize::from(reflective);
+                r
             }
             Callee::ThisMethod(c, name) => {
                 let args = self.eval_args(args, f)?;
@@ -2984,13 +3196,19 @@ impl<'p, 'h> Vm<'p, 'h> {
             Callee::Index(o, k) => {
                 let o = self.eval(o, f)?;
                 let k = self.eval(k, f)?;
+                let reflective = usize::from(matches!(o, Value::Instance(_)));
                 if !self.s.v1 {
                     let args = self.eval_args(args, f)?;
-                    return self.call_index(&o, &k, args, f.class);
+                    self.s.reflective += reflective;
+                    let r = self.call_index(&o, &k, args, f.class);
+                    self.s.reflective -= reflective;
+                    return r;
                 }
                 let (args, refs) = self.eval_ref_args(args, f)?;
                 self.s.arg_refs = refs;
+                self.s.reflective += reflective;
                 let r = self.call_index(&o, &k, args, f.class);
+                self.s.reflective -= reflective;
                 self.s.arg_refs.clear();
                 r
             }
@@ -3031,6 +3249,17 @@ impl<'p, 'h> Vm<'p, 'h> {
                 let n = args.len();
                 let ci = Self::class_idx(&inst.class).unwrap_or(0);
                 if let Some((dc, m)) = self.find_method(ci, &name, n, false) {
+                    // v5: the rights of `o.name(args)` (the declaring class decides).
+                    if self.s.ctx.v(5) && !self.visible(dc, m.visibility, from) {
+                        let code = if m.visibility == Visibility::Protected {
+                            ErrorCode::ProtectedMethod
+                        } else {
+                            ErrorCode::PrivateMethod
+                        };
+                        let cname = Value::from(&*inst.class.name);
+                        log_error(self, code, &[cname, Value::from(name.as_str())])?;
+                        return Ok(Value::Null);
+                    }
                     return self.invoke(
                         m.func,
                         args,
@@ -3186,7 +3415,12 @@ impl<'p, 'h> Vm<'p, 'h> {
                 // Oracle: v2–3 instances only have `keys()`, a legacy array charged
                 // `C(1 + n)` without element creations.
                 if (name == "keys" || (name == "values" && !self.s.legacy)) && n == 0 {
-                    let fields = inst.class.all_fields();
+                    let mut fields = inst.class.all_fields();
+                    // v5: `keys()` lists the fields readable from outside (public), even when
+                    // called from the class (the method does not know its caller).
+                    if name == "keys" && self.s.ctx.v(5) {
+                        fields.retain(|f| f.visibility == Visibility::Public);
+                    }
                     self.s.ctx.charge(1 + fields.len() as i64)?;
                     let vs: Vec<Value> = if name == "keys" {
                         fields.iter().map(|f| Value::from(&*f.name)).collect()
@@ -3328,17 +3562,26 @@ impl<'p, 'h> Vm<'p, 'h> {
                         let (fi, env, this, class) = (*fi, env.clone(), this.clone(), *class);
                         self.invoke(fi, args, this, class, env, false)
                     }
-                    FnPayload::Bound { class, name } => {
+                    FnPayload::Bound {
+                        class,
+                        name,
+                        checked,
+                    } => {
                         let receiver = func.receiver.clone().unwrap_or_default();
                         let ci = match &receiver {
                             Value::Instance(i) => Self::class_idx(&i.class).unwrap_or(*class),
                             _ => *class,
                         };
-                        let name = name.clone();
+                        let (name, checked) = (name.clone(), *checked);
                         match self.find_method_loose(ci, &name, args.len(), false) {
                             Some((dc, m)) => {
                                 let mut args = args;
                                 args.truncate(m.max);
+                                if let Some(from) = checked
+                                    && !self.call_allowed(dc, &m, args.len(), false, from)?
+                                {
+                                    return Ok(Value::Null);
+                                }
                                 self.invoke(
                                     m.func,
                                     args,
@@ -3351,18 +3594,30 @@ impl<'p, 'h> Vm<'p, 'h> {
                             None => Ok(Value::Null),
                         }
                     }
-                    FnPayload::Unbound { class, name } => {
+                    FnPayload::Unbound {
+                        class,
+                        name,
+                        checked,
+                    } => {
                         let mut args = args;
                         if args.is_empty() {
                             return Ok(Value::Null);
                         }
                         let receiver = args.remove(0);
-                        let (class, name) = (*class, name.clone());
+                        let (class, name, checked) = (*class, name.clone(), *checked);
                         let ci = match &receiver {
                             Value::Instance(i) => Self::class_idx(&i.class).unwrap_or(class),
                             _ => class,
                         };
                         match self.find_method(ci, &name, args.len(), false) {
+                            Some((dc, m))
+                                if checked
+                                    .is_some_and(|from| !self.visible(dc, m.visibility, from)) =>
+                            {
+                                let from = checked.flatten();
+                                self.call_allowed(dc, &m, args.len(), false, from)?;
+                                Ok(Value::Null)
+                            }
                             Some((dc, m)) => self.invoke(
                                 m.func,
                                 args,
@@ -3393,12 +3648,21 @@ impl<'p, 'h> Vm<'p, 'h> {
                         args.truncate(h.max);
                         self.call_host(h.id, &args)
                     }
-                    FnPayload::Static { class, name } => {
-                        let (class, name) = (*class, name.clone());
+                    FnPayload::Static {
+                        class,
+                        name,
+                        checked,
+                    } => {
+                        let (class, name, checked) = (*class, name.clone(), *checked);
                         match self.find_method_loose(class, &name, args.len(), true) {
                             Some((dc, m)) => {
                                 let mut args = args;
                                 args.truncate(m.max);
+                                if let Some(from) = checked
+                                    && !self.call_allowed(dc, &m, args.len(), true, from)?
+                                {
+                                    return Ok(Value::Null);
+                                }
                                 self.invoke(
                                     m.func,
                                     args,
@@ -3445,6 +3709,13 @@ impl<'p, 'h> Vm<'p, 'h> {
         let prog = self.prog;
         let func = &prog.funcs[fi];
         if self.s.depth >= self.s.max_depth {
+            // Under a reflective call the reference's JVM error escapes its handlers.
+            if self.s.reflective > 0 {
+                return Err(RuntimeError::with_params(
+                    ErrorCode::UnknownError,
+                    vec!["java.lang.StackOverflowError".to_owned()],
+                ));
+            }
             return Err(RuntimeError::new(ErrorCode::Stackoverflow));
         }
         let mut frame = Frame::new(func.slots, env, this, class);
@@ -3645,7 +3916,10 @@ impl<'p, 'h> Vm<'p, 'h> {
             BuiltinClass::BigInteger => {
                 leekscript_runtime::bigops::make(&mut self.s.ctx, 0.into())?
             }
-            BuiltinClass::Interval => Value::Interval(Rc::new(Interval::empty_real())),
+            BuiltinClass::Interval => {
+                self.s.ctx.ram.next_object_id();
+                Value::Interval(Rc::new(Interval::empty_real()))
+            }
             other => {
                 let cv = Value::Class(self.s.ctx.classes.get(other));
                 log_error(self, ErrorCode::UnknownConstructor, &[cv, Value::Int(0)])?;
@@ -3892,9 +4166,11 @@ impl Host for Vm<'_, '_> {
         };
         match payload {
             FnPayload::Closure { func, .. } => Some(prog.funcs[*func].params.len()),
-            FnPayload::Bound { class, name } => methods_max(*class, name, false),
-            FnPayload::Unbound { class, name } => methods_max(*class, name, false).map(|n| n + 1),
-            FnPayload::Static { class, name } => methods_max(*class, name, true),
+            FnPayload::Bound { class, name, .. } => methods_max(*class, name, false),
+            FnPayload::Unbound { class, name, .. } => {
+                methods_max(*class, name, false).map(|n| n + 1)
+            }
+            FnPayload::Static { class, name, .. } => methods_max(*class, name, true),
             FnPayload::Host(h) => Some(h.max),
         }
     }
@@ -3932,6 +4208,7 @@ impl Host for Vm<'_, '_> {
         };
         match self.find_method(ci, "string", 0, false) {
             Some((dc, m)) => {
+                self.s.reflective += 1;
                 let v = self.invoke(
                     m.func,
                     Vec::new(),
@@ -3939,8 +4216,9 @@ impl Host for Vm<'_, '_> {
                     Some(dc),
                     Rc::new(Vec::new()),
                     true,
-                )?;
-                Ok(Some(v))
+                );
+                self.s.reflective -= 1;
+                Ok(Some(v?))
             }
             None => Ok(None),
         }

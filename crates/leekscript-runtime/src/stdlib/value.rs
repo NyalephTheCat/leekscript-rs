@@ -16,10 +16,12 @@ pub fn string(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
 
 /// `number(value)`: numbers unchanged; a string with `.` parsed as real, without `.` as a
 /// 64-bit integer; everything else 0.
-pub fn number(_h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
+pub fn number(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
     Ok(match arg(args, 0) {
         v @ (Value::Int(_) | Value::Real(_) | Value::Big(_)) => v,
         Value::Str(s) => {
+            // Parsing reads the whole string: `C(⌊L / 64⌋)` (operations §3.9).
+            crate::render::string_ops(h.ctx(), s.len())?;
             if s.units().contains(&(b'.' as u16)) {
                 parse_java_double(s.units())
                     .map(Value::Real)

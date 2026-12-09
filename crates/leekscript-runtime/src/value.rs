@@ -347,6 +347,8 @@ pub struct BigValue {
     pub value: BigInt,
     units: i64,
     ram: Ram,
+    /// The cropped text of a very large value, computed (and billed) on its first rendering.
+    cropped: std::cell::OnceCell<String>,
 }
 
 impl BigValue {
@@ -357,9 +359,22 @@ impl BigValue {
             value,
             units,
             ram: ram.clone(),
+            cropped: std::cell::OnceCell::new(),
         };
         ram.alloc(units)?;
         Ok(b)
+    }
+}
+
+impl BigValue {
+    /// The cropped text, if already computed.
+    pub fn cropped(&self) -> Option<&str> {
+        self.cropped.get().map(String::as_str)
+    }
+
+    /// Keeps the cropped text (the value is immutable).
+    pub fn set_cropped(&self, s: String) -> &str {
+        self.cropped.get_or_init(|| s)
     }
 }
 
@@ -388,6 +403,7 @@ impl Array {
     /// A new array holding `items` (RAM 11 + len).
     pub fn from_vec(ram: &Ram, items: Vec<Value>) -> Result<Rc<Array>, RuntimeError> {
         let units = RAM_ARRAY_BASE + items.len() as i64;
+        ram.next_object_id();
         let a = Rc::new(Array {
             items: RefCell::new(items),
             units: Cell::new(units),
@@ -534,6 +550,30 @@ impl Drop for Array {
 // ---------------------------------------------------------------------------------------------
 // Maps
 
+/// Operations of looking `key` up in a hash table (operations §3.5): hashing then comparing a
+/// long string or a big integer reads all of it, `⌊length / 64⌋` for a string,
+/// `⌊bits / 512⌋` for a big integer; free for every other key.
+pub fn key_cost(key: &Value) -> i64 {
+    match key {
+        Value::Str(s) if s.len() >= crate::render::STRING_CHARS_PER_OPERATION => {
+            (s.len() / crate::render::STRING_CHARS_PER_OPERATION) as i64
+        }
+        Value::Big(b) => crate::bigops::key_cost(&b.value),
+        _ => 0,
+    }
+}
+
+/// Bills a hash-key lookup on the AI's counter (unchecked, like the reference's).
+#[inline]
+fn bill_key(ram: &Ram, key: &Value) {
+    if matches!(key, Value::Str(_) | Value::Big(_)) {
+        let n = key_cost(key);
+        if n > 0 {
+            ram.charge_unchecked(n);
+        }
+    }
+}
+
 /// An insertion-ordered map with Java key equality (v4+). RAM: 15 + 2 per entry.
 pub struct Map {
     entries: RefCell<IndexMap<Key, Value, FxBuild>>,
@@ -545,6 +585,7 @@ pub struct Map {
 impl Map {
     /// A new empty map.
     pub fn new(ram: &Ram) -> Result<Rc<Map>, RuntimeError> {
+        ram.next_object_id();
         let m = Rc::new(Map {
             entries: RefCell::new(IndexMap::default()),
             mods: Cell::new(0),
@@ -584,18 +625,27 @@ impl Map {
         self.entries.borrow().is_empty()
     }
 
-    /// Value at `key`.
+    /// Value at `key` (the key lookup is billed, [`key_cost`]).
     pub fn get(&self, key: &Value) -> Option<Value> {
+        bill_key(&self.ram, key);
         self.entries.borrow().get(&Key(key.clone())).cloned()
     }
 
-    /// Whether `key` is present.
+    /// Whether `key` is present (billed, [`key_cost`]).
     pub fn contains_key(&self, key: &Value) -> bool {
+        bill_key(&self.ram, key);
         self.entries.borrow().contains_key(&Key(key.clone()))
     }
 
     /// Insert or overwrite (an existing key keeps its position). Returns the previous value.
+    /// The key lookup is billed ([`key_cost`]).
     pub fn insert(&self, key: Value, value: Value) -> Result<Option<Value>, RuntimeError> {
+        bill_key(&self.ram, &key);
+        self.insert_unbilled(key, value)
+    }
+
+    /// [`Map::insert`] without billing the key lookup (the caller already paid for it).
+    pub fn insert_unbilled(&self, key: Value, value: Value) -> Result<Option<Value>, RuntimeError> {
         let (prev, new) = {
             let mut e = self.entries.borrow_mut();
             let len = e.len();
@@ -611,14 +661,22 @@ impl Map {
     }
 
     /// Overwrites the value of an existing key (no structural change); `false` if absent.
+    /// The key lookup is billed ([`key_cost`]).
     pub fn replace_existing(&self, key: &Value, value: Value) -> Option<Value> {
+        bill_key(&self.ram, key);
         let mut e = self.entries.borrow_mut();
         e.get_mut(&Key(key.clone()))
             .map(|slot| std::mem::replace(slot, value))
     }
 
-    /// Removes a key, returning its value.
+    /// Removes a key, returning its value (billed, [`key_cost`]).
     pub fn remove(&self, key: &Value) -> Option<Value> {
+        bill_key(&self.ram, key);
+        self.remove_unbilled(key)
+    }
+
+    /// [`Map::remove`] without billing the key lookup (removal while iterating).
+    pub fn remove_unbilled(&self, key: &Value) -> Option<Value> {
         let v = self.entries.borrow_mut().shift_remove(&Key(key.clone()));
         if v.is_some() {
             self.mods.set(self.mods.get() + 1);
@@ -701,6 +759,7 @@ pub struct Set {
 impl Set {
     /// A new empty set.
     pub fn new(ram: &Ram) -> Result<Rc<Set>, RuntimeError> {
+        ram.next_object_id();
         let s = Rc::new(Set {
             items: RefCell::new(IndexSet::default()),
             mods: Cell::new(0),
@@ -718,6 +777,22 @@ impl Set {
             s.insert(v)?;
         }
         Ok(s)
+    }
+
+    /// [`Set::from_values`] without billing the lookups.
+    pub fn from_values_unbilled(ram: &Ram, values: Vec<Value>) -> Result<Rc<Set>, RuntimeError> {
+        let s = Set::new(ram)?;
+        for v in values {
+            s.insert_unbilled(v)?;
+        }
+        Ok(s)
+    }
+
+    /// Bills the lookups of every element of `values` (adding them all to some set).
+    pub fn bill_keys(ram: &Ram, values: &[Value]) {
+        for v in values {
+            bill_key(ram, v);
+        }
     }
 
     /// The RAM handle.
@@ -740,13 +815,25 @@ impl Set {
         self.items.borrow().is_empty()
     }
 
-    /// Membership (Java equality).
+    /// Membership (Java equality; billed, [`key_cost`]).
     pub fn contains(&self, v: &Value) -> bool {
+        bill_key(&self.ram, v);
+        self.contains_unbilled(v)
+    }
+
+    /// [`Set::contains`] without billing the lookup.
+    pub fn contains_unbilled(&self, v: &Value) -> bool {
         self.items.borrow().contains(&Key(v.clone()))
     }
 
-    /// Adds an element; `true` if it was absent.
+    /// Adds an element; `true` if it was absent (billed, [`key_cost`]).
     pub fn insert(&self, v: Value) -> Result<bool, RuntimeError> {
+        bill_key(&self.ram, &v);
+        self.insert_unbilled(v)
+    }
+
+    /// [`Set::insert`] without billing the lookup (a plain Java collection in the reference).
+    pub fn insert_unbilled(&self, v: Value) -> Result<bool, RuntimeError> {
         let added = self.items.borrow_mut().insert(Key(v));
         if added {
             self.mods.set(self.mods.get() + 1);
@@ -756,8 +843,14 @@ impl Set {
         Ok(added)
     }
 
-    /// Removes an element; `true` if it was present.
+    /// Removes an element; `true` if it was present (billed, [`key_cost`]).
     pub fn remove(&self, v: &Value) -> bool {
+        bill_key(&self.ram, v);
+        self.remove_unbilled(v)
+    }
+
+    /// [`Set::remove`] without billing the lookup (removal while iterating).
+    pub fn remove_unbilled(&self, v: &Value) -> bool {
         let removed = self.items.borrow_mut().shift_remove(&Key(v.clone()));
         if removed {
             self.mods.set(self.mods.get() + 1);
@@ -1041,6 +1134,7 @@ pub struct Object {
 impl Object {
     /// A new empty object.
     pub fn new(ram: &Ram) -> Result<Rc<Object>, RuntimeError> {
+        ram.next_object_id();
         let o = Rc::new(Object {
             fields: RefCell::new(IndexMap::default()),
             units: Cell::new(RAM_OBJECT_BASE),
@@ -1357,6 +1451,8 @@ impl ClassDef {
 pub struct Instance {
     /// The class.
     pub class: Rc<ClassDef>,
+    /// The object id ([`Ram::next_object_id`]).
+    pub id: i64,
     fields: RefCell<Vec<Value>>,
     units: Cell<i64>,
     ram: Ram,
@@ -1372,6 +1468,7 @@ impl Instance {
         let units = RAM_INSTANCE_BASE + RAM_INSTANCE_FIELD * fields.len() as i64;
         let i = Rc::new(Instance {
             class,
+            id: ram.next_object_id(),
             fields: RefCell::new(fields),
             units: Cell::new(units),
             ram: ram.clone(),

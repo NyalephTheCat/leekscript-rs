@@ -153,9 +153,10 @@ pub fn add_assign(h: &mut dyn Host, x: &Value, y: &Value) -> Result<Value, Runti
 /// New map: entries of `a`, then those of `b` whose key is absent from `a`.
 pub fn map_merge(ram: &crate::budget::Ram, a: &Map, b: &Map) -> Result<Rc<Map>, RuntimeError> {
     let r = Map::from_entries(ram, a.entries())?;
+    // `putIfAbsent`: one billed lookup per key.
     for (k, v) in b.entries() {
         if !r.contains_key(&k) {
-            r.insert(k, v)?;
+            r.insert_unbilled(k, v)?;
         }
     }
     Ok(r)
@@ -250,7 +251,7 @@ pub fn intdiv(ctx: &mut Ctx, x: &Value, y: &Value) -> Result<Value, RuntimeError
     let a = longint(ctx, x)?;
     let b = longint(ctx, y)?;
     if b == 0 {
-        return Err(RuntimeError::interrupted("/ by zero"));
+        return Err(RuntimeError::division_by_zero());
     }
     Ok(Value::Int(a.wrapping_div(b)))
 }
@@ -270,7 +271,7 @@ pub fn rem(ctx: &mut Ctx, x: &Value, y: &Value) -> Result<Value, RuntimeError> {
     let a = longint(ctx, x)?;
     let b = longint(ctx, y)?;
     if b == 0 {
-        return Err(RuntimeError::interrupted("/ by zero"));
+        return Err(RuntimeError::division_by_zero());
     }
     Ok(Value::Int(a.wrapping_rem(b)))
 }
@@ -283,11 +284,16 @@ pub fn pow(ctx: &mut Ctx, x: &Value, y: &Value) -> Result<Value, RuntimeError> {
         if e < 0 {
             return bigops::make(ctx, BigInt::zero());
         }
-        let e32 = e as i32;
-        if e32 < 0 {
-            return Err(RuntimeError::interrupted("Negative exponent"));
-        }
-        return bigops::pow(ctx, &base, e32 as u32);
+        // An exponent beyond the int range becomes the largest int of the same parity: the same
+        // result for -1, 0 and 1, and too large for any other base.
+        let e32 = if e <= i32::MAX as i64 {
+            e as u32
+        } else if e % 2 == 0 {
+            i32::MAX as u32 - 1
+        } else {
+            i32::MAX as u32
+        };
+        return bigops::pow(ctx, &base, e32);
     }
     if is_real(x) || is_real(y) {
         let a = real(ctx, x)?;
@@ -296,7 +302,34 @@ pub fn pow(ctx: &mut Ctx, x: &Value, y: &Value) -> Result<Value, RuntimeError> {
     }
     let a = longint(ctx, x)?;
     let b = longint(ctx, y)?;
-    Ok(Value::Int(trunc(java_pow(a as f64, b as f64))))
+    Ok(Value::Int(long_pow(a, b)))
+}
+
+/// Integer power (semantics §4.6): Java `Math.pow` truncated, except that a result between
+/// 2^53 and 2^63 is computed exactly when it fits in 64 bits (`3 ** 39` is
+/// 4052555153018976267, not the double's rounding); an overflow keeps the saturated double.
+pub fn long_pow(x: i64, y: i64) -> i64 {
+    let d = java_pow(x as f64, y as f64);
+    if y < 0 || d.abs() < 9_007_199_254_740_992.0 || d.abs() >= 9_223_372_036_854_775_808.0 {
+        return trunc(d);
+    }
+    let (mut result, mut base, mut e) = (1i64, x, y);
+    loop {
+        if e & 1 != 0 {
+            match result.checked_mul(base) {
+                Some(r) => result = r,
+                None => return trunc(d),
+            }
+        }
+        e >>= 1;
+        if e == 0 {
+            return result;
+        }
+        match base.checked_mul(base) {
+            Some(b) => base = b,
+            None => return trunc(d),
+        }
+    }
 }
 
 /// Unary `-x` (semantics §4.8).
@@ -415,6 +448,7 @@ pub fn compare(ctx: &mut Ctx, x: &Value, y: &Value) -> Result<Option<Ordering>, 
                 ctx.charge(4)?;
             }
         }
+        bigops::charge_compare(ctx, &a, &b)?;
         return Ok(Some(a.cmp(&b)));
     }
     let a = real(ctx, x)?;
@@ -476,7 +510,13 @@ fn strict_eq_d(ctx: &mut Ctx, x: &Value, y: &Value, d: usize) -> Result<bool, Ru
     }
     match (x, y) {
         (Value::Int(a), Value::Int(b)) => Ok(a == b),
-        (Value::Str(a), Value::Str(b)) => Ok(a == b),
+        (Value::Str(a), Value::Str(b)) => {
+            let n = crate::render::string_equals_cost(a, b);
+            if n > 0 {
+                ctx.charge(n as i64)?;
+            }
+            Ok(a == b)
+        }
         (Value::Bool(a), Value::Bool(b)) => Ok(a == b),
         (Value::Real(a), Value::Real(b)) => Ok(a == b),
         (Value::Object(_), Value::Object(_))
@@ -488,6 +528,28 @@ fn strict_eq_d(ctx: &mut Ctx, x: &Value, y: &Value, d: usize) -> Result<bool, Ru
             }
             loose_eq_d(ctx, x, y, d)
         }
+    }
+}
+
+/// Java `equals` as the reference bills it (`valueEquals`, operations §3.2): native equality,
+/// plus the unchecked cost of comparing two distinct strings ([`string_equals_cost`]) or two
+/// distinct big integers ([`bigops::compare_cost`]). Used by `search(a, v, from)`,
+/// `arrayRemoveAll`, `mapRemoveAll`, `mapContains` (before v5) and legacy key lookups.
+///
+/// [`string_equals_cost`]: crate::render::string_equals_cost
+pub fn value_equals(ctx: &mut Ctx, a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Str(x), Value::Str(y)) => {
+            ctx.charge_unchecked(crate::render::string_equals_cost(x, y) as i64);
+            x == y
+        }
+        (Value::Big(x), Value::Big(y)) => {
+            if !Rc::ptr_eq(x, y) {
+                ctx.charge_unchecked(bigops::compare_cost(&x.value, &y.value));
+            }
+            x.value == y.value
+        }
+        _ => a.native_eq(b),
     }
 }
 
@@ -576,6 +638,9 @@ fn loose_eq_d(ctx: &mut Ctx, x: &Value, y: &Value, d: usize) -> Result<bool, Run
     if (is_big(x) && matches!(y, Value::Big(_) | Value::Int(_) | Value::Bool(_)))
         || (is_big(y) && matches!(x, Value::Int(_) | Value::Bool(_)))
     {
+        if let (Value::Big(a), Value::Big(b)) = (x, y) {
+            bigops::charge_compare(ctx, &a.value, &b.value)?;
+        }
         return Ok(integer_like(x) == integer_like(y));
     }
     match x {
@@ -635,13 +700,18 @@ fn loose_eq_d(ctx: &mut Ctx, x: &Value, y: &Value, d: usize) -> Result<bool, Run
                 }
                 for (k, va) in a.entries() {
                     ctx.charge_unchecked(2);
+                    // `get`, then `containsKey` only to tell a null value from an absent key.
                     match b.get(&k) {
-                        Some(vb) if b.contains_key(&k) => {
+                        Some(Value::Null) | None => {
+                            if !va.is_null() || !b.contains_key(&k) {
+                                return Ok(false);
+                            }
+                        }
+                        Some(vb) => {
                             if !loose_eq_d(ctx, &va, &vb, d + 1)? {
                                 return Ok(false);
                             }
                         }
-                        _ => return Ok(false),
                     }
                 }
                 Ok(true)

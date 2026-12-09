@@ -77,14 +77,19 @@ otherwise; `Ident` means an `IDENT` token.
 
 ### 1.2 Pragmas
 
-Pragmas are read from the raw text before lexing, independently of comments/strings
-(`PragmaParser.java:30-41`).
+Pragmas are read from the raw text before lexing (`PragmaParser.java:30-41`).
 
-1. Split the source on `\n`. A line is a pragma iff the **whole line** matches: optional
-   whitespace, `//`, optional whitespace, `@`, a name `[A-Za-z_][A-Za-z0-9_]*`, optionally
-   (optional whitespace, `:`, optional whitespace, a value of one or more non-whitespace
-   characters), optional trailing whitespace (`PragmaParser.java:22-24`). A pragma-looking line
-   inside a block comment or a multi-line string still counts.
+1. Split the source on `\n`; a byte order mark at the start of the first line is skipped. A line
+   is a pragma iff it **starts outside** any block comment and any string, and the **whole line**
+   matches: optional whitespace, `//`, optional whitespace, `@`, a name
+   `[A-Za-z_][A-Za-z0-9_]*`, optionally (optional whitespace, `:`, optional whitespace, a value
+   of one or more non-whitespace characters), optional trailing whitespace
+   (`PragmaParser.java:22-24`). What is open at the end of each line follows the lexer's rules
+   (LeekScript `87f304f`, checked with the oracle): a `//` outside strings ends the line; `/*`
+   opens a block comment closed by `*/` (v1: `/*/` is a whole comment); `'` and `"` open a string
+   closed by the same quote, `\` escaping the next character; in v5 `${` inside a `"` string opens
+   an interpolation whose code may hold strings and `{ }` pairs. The lines are read in the
+   file's version, changed by each valid `@version` pragma for the lines after it.
 2. Pragmas are processed in file order (`PragmaParser.java:94-137`):
    1. `version`: if a version pragma was already accepted → error `PRAGMA_DUPLICATE` (param
       `"version"`). Else the value must parse as a Java `int` *v* that the owner may use
@@ -671,7 +676,10 @@ MParams     ::= ( [ '@' ] [ Type ] Ident [ '=' Expr ] [','] )*
    type is parsed then). Otherwise an optional type, then the name, which must be an `IDENT` →
    else error `VARIABLE_NAME_EXPECTED` (param: text) at it (recoverable; the member is skipped,
    the token consumed). Names `super`/`class` or reserved words → error
-   `VARIABLE_NAME_UNAVAILABLE` (param: name). `class A { or(x) {…} }` →
+   `VARIABLE_NAME_UNAVAILABLE` (param: name). An instance field (not a method, not `static`)
+   named by a Java keyword or reserved literal (`assert`, `strictfp`, `_`, `int`, …, as
+   `SourceVersion.isKeyword`) → error `VARIABLE_NAME_UNAVAILABLE` (it would be a Java field of
+   that name). `class A { or(x) {…} }` →
    `VARIABLE_NAME_EXPECTED` (because `or` is `||`).
 7. After the name: `=` → field with initialiser (statement expression); `(` → method; anything
    else → field without initialiser. Fields: `addField`/`addStaticField` (duplicates checked
@@ -703,7 +711,8 @@ Include ::= 'include' '(' STRING_LIT ')'
    `CLOSING_PARENTHESIS_EXPECTED`, token after). No trailing `;` is consumed here (a following `;`
    is an empty statement).
 3. v5: error `INCLUDE_REMOVED_IN_V5` at the keyword, argument skipped.
-4. Semantics: §7.9.
+4. Semantics: §7.9. A lone source (a snippet compiled without a folder) has no file to include:
+   every `include`, and in v5 every `import … from "path"` (at the path), is `AI_NOT_EXISTING`.
 
 ### 4.12 Annotations (v4+)
 
@@ -1603,6 +1612,19 @@ the same sequence. They are listed in each rule. **Open:** duplicate counts are 
 `@deprecated` (references warn), `@nodiscard`/`@pure` (discarded result warns), `@unused` (no
 unused warning), `@override` (must override), `@todo` (warns), `@tailrec` (checked in v5 only),
 v5 test annotations. Unknown → `ANNOTATION_UNKNOWN`.
+
+`@pure` (v4+, LeekScript `87f304f`, recorded only when the program has a `@pure` function): each
+side effect of a `@pure` function's own body is a warning `ANNOTATION_NOT_PURE` at the whole
+expression — an assignment or increment of a global, a field, a static field, `this`, a variable
+captured from an enclosing function, or of the value of a parameter (`p[i] = …`, `p.f = …`; param:
+the variable's name); a call of `debug`/`debugW`/`debugE`/`debugC`, or of a library mutator
+(`push`, `pushAll`, `pop`, `shift`, `unshift`, `insert`, `remove`, `removeElement`, `removeKey`,
+`fill`, `sort`, `shuffle`, `reverse`, `arrayClear`, `arrayRemoveAll`, `assocSort`, `assocReverse`,
+`keySort`, the `map*` mutators, `setPut`, `setPutAll`, `setRemove`, `setClear`, and their v5 method
+forms on typed containers) whose first argument or receiver is such outside state (param: the name
+called). A call of a user function that is impure — directly or through its own calls, resolved
+after the whole program — is reported at the call (param: the callee's name). Lambdas are their own
+functions.
 
 ### 9.7 Built-in types
 

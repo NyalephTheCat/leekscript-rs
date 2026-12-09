@@ -79,6 +79,14 @@ impl LegacyArray {
         self.entries.borrow().get(&Key(key.clone())).cloned()
     }
 
+    /// The key object stored for a (normalised) key.
+    pub fn stored_key(&self, key: &Value) -> Option<Value> {
+        self.entries
+            .borrow()
+            .get_key_value(&Key(key.clone()))
+            .map(|(k, _)| k.0.clone())
+    }
+
     /// Whether a (normalised) key is present.
     pub fn contains_key(&self, key: &Value) -> bool {
         self.entries.borrow().contains_key(&Key(key.clone()))
@@ -303,9 +311,16 @@ impl Drop for LegacyArray {
 // ---------------------------------------------------------------------------------------------
 // Charges
 
-/// `U(2)`: one element lookup.
-pub fn lookup_charge(ctx: &mut Ctx) {
+/// `U(2)`: one element lookup of `k` in `a`; finding a long string key stored as another
+/// string object also pays its comparison (Java equality, operations §3.2).
+pub fn lookup_charge(ctx: &mut Ctx, a: &LegacyArray, k: &Value) {
     ctx.charge_unchecked(2);
+    if let Value::Str(s) = k
+        && s.len() >= crate::render::STRING_CHARS_PER_OPERATION
+        && let Some(Value::Str(stored)) = a.stored_key(k)
+    {
+        ctx.charge_unchecked(crate::render::string_equals_cost(&stored, s) as i64);
+    }
 }
 
 /// Element creation: `C(1)` (element box) then `U(2 + ⌊⌊√size⌋ / 3⌋)`, `size` counted
@@ -359,7 +374,7 @@ pub fn literal_entries(
     presize_charge(ctx, 2 * entries.len());
     for (k, v) in entries {
         let k = key(ctx, &k)?;
-        lookup_charge(ctx);
+        lookup_charge(ctx, &a, &k);
         if a.put(k, v)? {
             create_charge(ctx, a.len())?;
         }
@@ -383,7 +398,7 @@ pub fn build_entries(ctx: &mut Ctx, entries: Vec<(Value, Value)>) -> Result<Valu
     let ram = ctx.ram.clone();
     let a = LegacyArray::new(&ram)?;
     for (k, v) in entries {
-        lookup_charge(ctx);
+        lookup_charge(ctx, &a, &k);
         if a.put(k, v)? {
             create_charge(ctx, a.len())?;
         }
@@ -394,14 +409,14 @@ pub fn build_entries(ctx: &mut Ctx, entries: Vec<(Value, Value)>) -> Result<Valu
 /// `a[k]` read: lookup `U(2)`; a missing key reads null.
 pub fn get(ctx: &mut Ctx, a: &LegacyArray, k: &Value) -> Result<Value, RuntimeError> {
     let k = key(ctx, k)?;
-    lookup_charge(ctx);
+    lookup_charge(ctx, a, &k);
     Ok(a.get(&k).unwrap_or_default())
 }
 
 /// `a[k] = v`: lookup `U(2)`, creation when the key is new. Returns `v`.
 pub fn set(ctx: &mut Ctx, a: &LegacyArray, k: &Value, v: Value) -> Result<Value, RuntimeError> {
     let k = key(ctx, k)?;
-    lookup_charge(ctx);
+    lookup_charge(ctx, a, &k);
     if a.put(k, v.clone())? {
         create_charge(ctx, a.len())?;
     }
@@ -425,7 +440,7 @@ fn append_element(
 ) -> Result<(), RuntimeError> {
     match k {
         Value::Str(_) => {
-            lookup_charge(ctx);
+            lookup_charge(ctx, a, k);
             if a.put(k.clone(), v)? {
                 create_charge(ctx, a.len())?;
             }
@@ -521,7 +536,7 @@ pub fn clone_array(
     presize_charge(ctx, entries.len());
     let next = depth.wrapping_sub(1);
     for (k, v) in entries {
-        lookup_charge(ctx);
+        lookup_charge(ctx, &r, &k);
         let v = if deep {
             v1_copy_d(ctx, &v, guard + 1)?
         } else if next != 0 {

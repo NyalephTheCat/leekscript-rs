@@ -169,12 +169,22 @@ impl Encoder {
                     off += c.fields.len();
                 }
                 let values = inst.values();
+                let v5 = h.ctx().v(5);
                 let mut fields = Vec::new();
                 for (ci, c) in chain.iter().enumerate().rev() {
                     for (fi, f) in c.fields.iter().enumerate() {
+                        // v5: the fields readable from outside only.
+                        if v5 && f.visibility != crate::value::Visibility::Public {
+                            continue;
+                        }
                         let val = values.get(offsets[ci] + fi).cloned().unwrap_or_default();
                         fields.push((f.name.encode_utf16().collect::<Vec<u16>>(), val));
                     }
+                }
+                // Before v5 the instance's internal id follows, unless a field is named `id`.
+                let id: Vec<u16> = "id".encode_utf16().collect();
+                if !v5 && !fields.iter().any(|(k, _)| *k == id) {
+                    fields.push((id, Value::Int(inst.id)));
                 }
                 self.object(h, fields)?;
             }
@@ -568,6 +578,16 @@ fn to_value(h: &mut dyn Host, n: Node) -> Result<Value, RuntimeError> {
             Value::Object(o)
         }
     })
+}
+
+/// A JSON text built by the host turned into LeekScript values, as the reference's
+/// `parseJSON` does for host data (a loadout…): no up-front charge, `C(1)` per object field,
+/// objects with sorted keys (legacy arrays before v4). Null for an empty or invalid text.
+pub fn parse_json(h: &mut dyn Host, s: &LStr) -> Result<Value, RuntimeError> {
+    match parse(s.units()) {
+        Ok(Some(node)) => to_value(h, node),
+        _ => Ok(Value::Null),
+    }
 }
 
 /// `jsonDecode(s)`: `C(10 · len)` up front; parse failures and budget errors during the

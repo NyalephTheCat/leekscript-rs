@@ -49,6 +49,10 @@ pub enum ErrorCode {
     PrivateMethod,
     /// Protected method call (logged).
     ProtectedMethod,
+    /// Private static method call (logged).
+    PrivateStaticMethod,
+    /// Protected static method call (logged).
+    ProtectedStaticMethod,
     /// Indexing or slicing a non-container (logged).
     ValueIsNotAnArray,
     /// Array index out of range (logged; fatal in strict mode writes).
@@ -101,6 +105,8 @@ impl ErrorCode {
             ErrorCode::ProtectedStaticField => 81,
             ErrorCode::PrivateMethod => 82,
             ErrorCode::ProtectedMethod => 83,
+            ErrorCode::PrivateStaticMethod => 86,
+            ErrorCode::ProtectedStaticMethod => 87,
             ErrorCode::ValueIsNotAnArray => 92,
             ErrorCode::ArrayOutOfBound => 96,
             ErrorCode::WrongArgumentType => 98,
@@ -139,6 +145,8 @@ impl ErrorCode {
             ErrorCode::ProtectedStaticField => "PROTECTED_STATIC_FIELD",
             ErrorCode::PrivateMethod => "PRIVATE_METHOD",
             ErrorCode::ProtectedMethod => "PROTECTED_METHOD",
+            ErrorCode::PrivateStaticMethod => "PRIVATE_STATIC_METHOD",
+            ErrorCode::ProtectedStaticMethod => "PROTECTED_STATIC_METHOD",
             ErrorCode::ValueIsNotAnArray => "VALUE_IS_NOT_AN_ARRAY",
             ErrorCode::ArrayOutOfBound => "ARRAY_OUT_OF_BOUND",
             ErrorCode::WrongArgumentType => "WRONG_ARGUMENT_TYPE",
@@ -211,9 +219,15 @@ impl RuntimeError {
         }
     }
 
-    /// `AI_INTERRUPTED` carrying a Java exception message (e.g. `/ by zero`).
+    /// `AI_INTERRUPTED` carrying a Java exception message (e.g. `Negative exponent`).
     pub fn interrupted(message: &str) -> Self {
         RuntimeError::with_params(ErrorCode::AiInterrupted, vec![message.to_string()])
+    }
+
+    /// `DIVISION_BY_ZERO`: an integer or big-integer division or remainder by zero (the
+    /// reference maps Java's arithmetic "by zero" exceptions to it, without parameters).
+    pub fn division_by_zero() -> Self {
+        RuntimeError::new(ErrorCode::DivisionByZero)
     }
 
     /// `TOO_MUCH_OPERATIONS`.

@@ -49,6 +49,9 @@ pub(crate) struct Lowerer<'a> {
     constants: HashMap<(usize, String), Value>,
     /// Eliminable named functions and static methods.
     elim: HashMap<FuncId, Elim>,
+    /// String literals by content: one string object per content, like the reference's
+    /// interned compile-time constants (string identity decides some equality charges).
+    strings: std::cell::RefCell<HashMap<String, LStr>>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -70,6 +73,24 @@ impl<'a> Lowerer<'a> {
             class_ctx: None,
             constants: HashMap::new(),
             elim: HashMap::new(),
+            strings: std::cell::RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// The interned string object of a literal.
+    fn intern(&self, s: &str) -> LStr {
+        self.strings
+            .borrow_mut()
+            .entry(s.to_owned())
+            .or_insert_with(|| LStr::from(s))
+            .clone()
+    }
+
+    /// [`literal_value`], with string literals interned.
+    fn literal(&self, e: &ast::Expr) -> Option<Value> {
+        match &e.kind {
+            ExprKind::String(s) => Some(Value::Str(self.intern(&s.value))),
+            _ => literal_value(e),
         }
     }
 
@@ -187,7 +208,7 @@ impl<'a> Lowerer<'a> {
                     } = &m.kind
                         && m.static_span.is_some()
                         && m.final_span.is_some()
-                        && let Some(v) = literal_value(init)
+                        && let Some(v) = self.literal(init)
                     {
                         // The literal takes the declared type: `static final real R = 5` is
                         // `5.0` (oracle); other mismatches are left to the run-time conversion.
@@ -421,7 +442,7 @@ impl<'a> Lowerer<'a> {
 
     /// A literal or a foldable static final field.
     fn fold_value(&self, e: &ast::Expr) -> Option<Value> {
-        if let Some(v) = literal_value(e) {
+        if let Some(v) = self.literal(e) {
             return Some(v);
         }
         match &e.kind {
@@ -1545,7 +1566,7 @@ impl<'a> Lowerer<'a> {
                 }
             }
             ExprKind::Number(_) | ExprKind::String(_) | ExprKind::Bool(_) | ExprKind::Null => {
-                (Expr::Const(literal_value(e).unwrap_or(Value::Null)), 0)
+                (Expr::Const(self.literal(e).unwrap_or(Value::Null)), 0)
             }
             ExprKind::Template(parts) => {
                 let mut xs = Vec::new();
@@ -1553,7 +1574,7 @@ impl<'a> Lowerer<'a> {
                 for p in parts {
                     match p {
                         ast::TemplatePart::Text(s, _) => {
-                            xs.push(Expr::Const(Value::from(s.value.as_str())));
+                            xs.push(Expr::Const(Value::Str(self.intern(&s.value))));
                         }
                         ast::TemplatePart::Expr(x) => {
                             let (x, c) = self.expr(x);
@@ -2150,6 +2171,28 @@ impl<'a> Lowerer<'a> {
                 };
                 let a = big_operand(self, a, left);
                 let b = big_operand(self, b, right);
+                // Bitwise operators and `\` use the big-integer operator only when an operand is
+                // statically a big integer (or an integer/big-integer union); otherwise the
+                // integer operator applies, a big value read as its low 64 bits.
+                let (a, b) = if matches!(
+                    bop,
+                    BinOp::IntDiv
+                        | BinOp::BitAnd
+                        | BinOp::BitOr
+                        | BinOp::BitXor
+                        | BinOp::Shl
+                        | BinOp::Shr
+                        | BinOp::UShr
+                ) {
+                    let (tl, tr) = (self.an.type_of(left), self.an.type_of(right));
+                    if statically_big(&tl) || statically_big(&tr) {
+                        (a, b)
+                    } else {
+                        (low64(a, &tl), low64(b, &tr))
+                    }
+                } else {
+                    (a, b)
+                };
                 let both_null =
                     matches!(left.kind, ExprKind::Null) && matches!(right.kind, ExprKind::Null);
                 if both_null && op == Sub {
@@ -2550,6 +2593,32 @@ fn int_label(e: &ast::Expr) -> Option<i64> {
 }
 
 /// The value of a scalar literal (number, string, boolean, null).
+/// Whether a static type makes a bitwise operator a big-integer one: a big integer (nullable
+/// included), or a union of integers, big integers and null with a big integer.
+fn statically_big(t: &Type) -> bool {
+    if t.without_null() == Type::Big {
+        return true;
+    }
+    match t {
+        Type::Union(ms) => {
+            ms.contains(&Type::Big)
+                && ms
+                    .iter()
+                    .all(|m| matches!(m, Type::Int | Type::Big | Type::Null))
+        }
+        _ => false,
+    }
+}
+
+/// An operand of the integer form of a bitwise operator: read as 64 bits when it may hold a
+/// big integer at run time.
+fn low64(x: Expr, t: &Type) -> Expr {
+    match t {
+        Type::Int | Type::Real | Type::Bool | Type::Str | Type::Null => x,
+        _ => Expr::Low64(Box::new(x)),
+    }
+}
+
 pub(crate) fn literal_value(e: &ast::Expr) -> Option<Value> {
     match &e.kind {
         ExprKind::Number(n) => Some(match &n.value {

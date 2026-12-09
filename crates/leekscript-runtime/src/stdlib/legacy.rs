@@ -130,6 +130,9 @@ pub fn value_order(a: &Value, b: &Value, v1: bool) -> Ordering {
         (Value::Int(x), Value::Int(y)) => x.cmp(y),
         (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
         (Value::Str(x), Value::Str(y)) => x.units().cmp(y.units()),
+        // An integer against a real exactly (Java `compareNumbers`).
+        (Value::Int(x), Value::Real(y)) => super::array::long_double_cmp(*x, *y),
+        (Value::Real(x), Value::Int(y)) => super::array::long_double_cmp(*y, *x).reverse(),
         _ if a.is_number() && b.is_number() => double_cmp(num_f64(a), num_f64(b)),
         _ if a.type_id() == crate::value::TYPE_ARRAY => container_len(a).cmp(&container_len(b)),
         _ => Ordering::Equal,
@@ -289,7 +292,7 @@ pub fn remove_key(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeErro
     let a = larr(h, args, 0)?;
     h.ctx().charge(1 + a.len() as i64)?;
     let k = legacy::key(h.ctx(), &arg(args, 1))?;
-    legacy::lookup_charge(h.ctx());
+    legacy::lookup_charge(h.ctx(), &a, &k);
     a.remove_key(&k);
     Ok(Value::Null)
 }
@@ -538,6 +541,7 @@ pub fn join(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
             return Err(string_too_long(out.len()));
         }
     }
+    crate::render::string_ops(h.ctx(), out.len())?;
     Ok(Value::Str(LStr::from_units(out)))
 }
 

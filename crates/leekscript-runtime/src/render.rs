@@ -16,6 +16,30 @@ use crate::value::{Bounds, Value};
 /// Maximum length of a string built by concatenation helpers, `join`, `string`, JSON.
 pub const MAX_STRING_LENGTH: usize = 1 << 25;
 
+/// Characters compared or copied per operation (string equality, built strings): nothing
+/// below this length.
+pub const STRING_CHARS_PER_OPERATION: usize = 64;
+
+/// Work on `len` characters (compared, copied, scanned): `C(⌊len / 64⌋)`, nothing (not even a
+/// limit check) below 64 (operations §3.2).
+pub fn string_ops(ctx: &mut crate::ctx::Ctx, len: usize) -> Result<(), RuntimeError> {
+    let n = len / STRING_CHARS_PER_OPERATION;
+    if n > 0 {
+        ctx.charge(n as i64)?;
+    }
+    Ok(())
+}
+
+/// Operations of a strict string equality: only two distinct string objects of the same
+/// length are compared, `⌊len / 64⌋` (operations §3.2).
+pub fn string_equals_cost(a: &LStr, b: &LStr) -> usize {
+    if a.len() == b.len() && !a.same_object(b) {
+        a.len() / STRING_CHARS_PER_OPERATION
+    } else {
+        0
+    }
+}
+
 /// Rendering mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -106,21 +130,32 @@ pub fn java_bit_length(b: &BigInt) -> u64 {
 }
 
 /// Big integer rendering (semantics §5.2): full form up to 66 bits, otherwise
-/// `head...tail`. Charges `U(10)` (+ `U(100)` + `U(bits / 128)` when cropped).
-pub fn big_to_string(h: &mut dyn Host, b: &BigInt) -> String {
+/// `head...tail`. Charges `U(10)`, plus `U(100 + bits / 128)` when cropped, plus on the
+/// value's first cropped rendering `U(max(0, bits·⌊√bits⌋ / 4096 − bits / 128))` (the
+/// leading digits cost a division the size of the number; the text is then kept).
+pub fn big_to_string(h: &mut dyn Host, big: &crate::value::BigValue) -> String {
     h.ctx().charge_unchecked(10);
+    let b = &big.value;
     let bits = java_bit_length(b);
     if (bits as f64) <= 20.0 / crate::jmath::log10(2.0) {
         return b.to_string();
     }
-    h.ctx().charge_unchecked(100 + (bits / 128) as i64);
+    let bits = bits as i64;
+    h.ctx().charge_unchecked(100 + bits / 128);
+    if let Some(s) = big.cropped() {
+        return s.to_owned();
+    }
+    let root = (bits as f64).sqrt() as i64;
+    h.ctx()
+        .charge_unchecked((bits * root / 4096 - bits / 128).max(0));
     let digits = (bits as f64 * crate::jmath::log10(2.0)).floor() as i64;
     let scale = BigInt::from(10u32).pow((digits - 10).max(0) as u32);
     let head_full = (b / &scale).to_string();
     let head_len = if b.is_negative() { 11 } else { 10 };
     let head: String = head_full.chars().take(head_len).collect();
     let tail_mod = b.abs() % BigInt::from(10_000_000_000u64);
-    format!("{head}...{:0>10}", tail_mod.to_string())
+    big.set_cropped(format!("{head}...{:0>10}", tail_mod.to_string()))
+        .to_owned()
 }
 
 fn check_visited(v: &Value, visited: &mut HashSet<usize>, buf: &mut Vec<u16>) -> bool {
@@ -164,6 +199,9 @@ fn render_into(
     buf: &mut Vec<u16>,
     visited: &mut HashSet<usize>,
 ) -> Result<(), RuntimeError> {
+    // A container's text is a string built on its own (operations §3.2): its length is
+    // billed when it is complete, nested containers first.
+    let start = buf.len();
     match v {
         Value::Null => push_str(buf, "null"),
         Value::Bool(b) => push_str(buf, if *b { "true" } else { "false" }),
@@ -176,7 +214,7 @@ fn render_into(
             push_str(buf, &s);
         }
         Value::Big(b) => {
-            let s = big_to_string(h, &b.value);
+            let s = big_to_string(h, b);
             push_str(buf, &s);
         }
         Value::Str(s) => {
@@ -335,6 +373,17 @@ fn render_into(
             buf.push(b'>' as u16);
         }
         Value::Function(f) => push_str(buf, &f.display_name()),
+    }
+    if matches!(
+        v,
+        Value::Array(_)
+            | Value::Legacy(_)
+            | Value::Map(_)
+            | Value::Set(_)
+            | Value::Object(_)
+            | Value::Instance(_)
+    ) {
+        string_ops(h.ctx(), buf.len() - start)?;
     }
     Ok(())
 }

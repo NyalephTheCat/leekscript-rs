@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use leekscript_syntax::{ErrorCode, ParseOptions, Version, parse};
+use leekscript_syntax::{ErrorCode, ParseOptions, Version, parse, parse_with_includes};
 use serde_json::Value;
 
 /// Minimum pass rates (percent) enforced so that regressions fail, per version (1 to 5): value
@@ -96,7 +96,9 @@ fn conformance() {
                 strict,
                 allow_unreleased: true,
             };
-            let parsed = parse(code, &options);
+            // A lone snippet has no folder: its includes and imports are missing.
+            let parsed =
+                parse_with_includes("snippet", code, &options, &mut |_: &str, _: &str| None).parsed;
             let first = parsed.first_error().map(|d| d.code);
             let file = id.split(':').next().unwrap_or(id).to_string();
             let (ok, what) = if expect.get("equals").is_some()

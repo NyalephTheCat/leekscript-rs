@@ -14,8 +14,8 @@ method: `code` = all, `code_v4` = v4 only, `code_v4_` = v4 and later, `code_v1_4
 | `ops` | the exact operation count |
 | `almost` | a number within a tolerance |
 
-At commit `14f4d10`: 7,058 cases (847 non-literal ones skipped), 5,750 applying to v4 and
-5,338 to v5. The output (`conformance/cases.json`) is local and never committed (decision D-004:
+At commit `87f304f` (the one the official fight generator pins, decision L-002): 6,952 cases
+(797 non-literal ones skipped). The output (`conformance/cases.json`) is local and never committed (decision D-004:
 upstream material is fetched, not redistributed).
 
 ## Java oracle
@@ -37,16 +37,16 @@ agree / runs compared), at commit time:
 
 | version | outcome | diagnostic codes | + positions | + parameters | ops (successful runs) | log |
 |---|---|---|---|---|---|---|
-| v1 | 99.96% | 99.36% | 98.88% | 98.11% | 100% | 100% |
-| v2 | 99.94% | 98.71% | 98.35% | 97.37% | 100% | 100% |
-| v3 | 99.94% | 98.78% | 98.43% | 97.52% | 100% | 100% |
-| v4 | 99.96% | 98.88% | 98.61% | 97.44% | 99.84% | 100% |
-| v5 | 99.98% | 98.75% | 98.48% | 97.09% | 99.85% | 100% |
+| v1 | 99.96% | 99.36% | 98.64% | 97.87% | 100% | 100% |
+| v2 | 99.94% | 98.73% | 98.21% | 97.24% | 100% | 100% |
+| v3 | 99.94% | 98.79% | 98.31% | 97.41% | 100% | 100% |
+| v4 | 99.96% | 98.91% | 98.59% | 97.41% | 99.87% | 99.98% |
+| v5 | 99.98% | 98.76% | 98.41% | 97.04% | 99.87% | 100% |
 
 Known differences: the last bit of `pow` (and the other functions HotSpot computes with CPU
 stubs, stdlib §3 "Precision"); the v1 element alias above; secondary diagnostics the official
 tests do not check (pragma positions use the reference's 1-based quirk, expression parameters are
 printed by the reference from its syntax tree rather than the source text, a few warnings of
 analyses not modelled, e.g. the warning-silencing of present map entries); a handful of operation
-counts on big-integer fields and `toFixed`, and the `OUT_OF_MEMORY` point of RAM stress tests
+counts on big-integer fields and `toFixed`, the depth (hence the count) of a stack overflow, and the `OUT_OF_MEMORY` point of RAM stress tests
 (garbage-collector timing in the reference, semantics §9 item 4).

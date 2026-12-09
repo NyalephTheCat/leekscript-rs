@@ -325,14 +325,14 @@ pub fn rand_int(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError>
     let (Some(a), Some(b)) = (int_param(h, args, 0)?, int_param(h, args, 1)?) else {
         return Ok(Value::Int(0));
     };
-    let (a, b) = (a as i32, b as i32);
+    // `[min, max)`, drawn in the int range when both bounds fit (bounds beyond it are not
+    // truncated).
+    let (min, max) = (a.min(b), a.max(b).wrapping_sub(1));
     let rng = &mut h.ctx().rng;
-    let r = if a <= b {
-        rng.get_int(a, b.wrapping_sub(1))
-    } else {
-        rng.get_int(b, a.wrapping_sub(1))
-    };
-    Ok(Value::Int(r as i64))
+    if min >= i32::MIN as i64 && max <= i32::MAX as i64 {
+        return Ok(Value::Int(rng.get_int(min as i32, max as i32) as i64));
+    }
+    Ok(Value::Int(rng.get_long(min, max)))
 }
 
 /// `randReal(a, b)` / `randFloat(a, b)`: `lo + nextDouble() × (hi − lo)`.

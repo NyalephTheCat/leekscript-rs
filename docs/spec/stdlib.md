@@ -427,10 +427,10 @@ Versions `(real) → integer`, `(integer) → integer`, `(big) → integer`
 ### 3.10 Random numbers: `rand()`, `randInt(a, b)`, `randReal(a, b)`, `randFloat(a, b)`
 (`LeekFunctions.java:83-86`, `NumberClass.java:148-168`; generator: §1.11)
 * `rand() → real`: one `nextDouble()`, in [0, 1).
-* `randInt(a, b) → integer`: both bounds are first reduced to **32-bit ints** (low 32 bits of
-  the 64-bit integers). If a ≤ b: `getInt(a, b − 1)`, i.e. uniform in **[a, b)**; if a > b:
-  `getInt(b, a − 1)`, uniform in [b, a). Quirks: `randInt(5, 5)` → `getInt(5, 4)` returns **0**
-  (empty range, no draw); ranges whose 32-bit span overflows also return 0.
+* `randInt(a, b) → integer`: uniform in **[min(a, b), max(a, b))**: `getInt` when both ends fit in
+  32 bits, else `getLong` (`min + trunc(nextDouble() × span)`, LeekScript `87f304f`; before, the
+  bounds were cut to 32 bits). Quirks: `randInt(5, 5)` returns **0** (empty range, no draw); ranges
+  whose span overflows also return 0.
 * `randReal(a, b) → real`: if a > b the bounds are swapped; result `lo + nextDouble() × (hi − lo)`,
   in [lo, hi). Available v1+ (current name).
 * `randFloat` — v1–3 only (`maxVersion 3`, replacement `randReal`); identical to `randReal`.
@@ -661,9 +661,11 @@ Returns a **sorted copy**; `a` is unchanged (`ArrayLeekValue.java:629-662`).
 `ArrayLeekValue.java:531-564`.
 * 2 arguments: index of the first element **strictly equal** (`===`) to `v`, or **−1**.
   Structural for nested arrays (`search([[1]], [1])` finds it).
-* 3 arguments: scan from `max(0, start)` (start truncated to 32 bits) using **native**
-  equality (§1.8); index or −1. Quirk: the two forms use different equalities (e.g. with 3
-  arguments `1` does not match `1.0` and `[1]` matches only the same array).
+* 3 arguments: scan from `start` clamped to `[0, size]` (before any narrowing: a start of 2³² is
+  past the end) using **native** equality (§1.8) until v4, strict equality in v5 (LeekScript
+  `87f304f`); index or −1. Quirk: until v4 the two forms use different equalities (e.g. with 3
+  arguments `1` does not match `1.0` and `[1]` matches only the same array). `arrayRemoveAll`
+  and `mapRemoveAll` follow the same rule (v5: strict equality).
 * v1–3 return a key or `null` instead (§6).
 
 ### 5.19 `inArray(a, v) → boolean`
@@ -1103,8 +1105,10 @@ Builds a JSON tree (`AI.java:2253-2285`) then serialises it compactly (no spaces
   units (keys that render identically collapse, the later one wins) (`MapLeekValue.java:630-646`).
 * plain objects → JSON objects with field names sorted (`ObjectLeekValue.java:568-586`).
 * class instances → every declared field (own class first, then superclasses, in declaration
-  order), unsorted (`AI.java:307-334`). **Open:** private fields are included (reflection over
-  all declared fields) — confirm.
+  order), unsorted (`AI.java:307-334`), private ones included; until v4 followed by `"id"`, the
+  instance's object number (objects — arrays, maps, sets, intervals, `{}` objects, instances —
+  are numbered from 0 in creation order per AI), unless a field is named `id`; v5: the public
+  fields only, no id (LeekScript `87f304f`, oracle).
 * legacy arrays (v1–3): if keys are exactly 0..n−1 in order → JSON array, else JSON object with
   `key.toString()` names in sequence order (`LegacyArrayLeekValue.java:565-589`).
 * real intervals → `{}`. **Open:** sets, integer intervals, functions and classes are handed to
@@ -1192,7 +1196,10 @@ namespace). Arguments are *to-integer*.
 * `color(r, g, b)`: identical, **v1–3 only** (replacement `getColor`).
 * `getRed(c)` = `(c >> 16) & 255`, `getGreen(c)` = `(c >> 8) & 255`, `getBlue(c)` = `c & 255`
   (arithmetic shift on the 64-bit value).
-Constants: `COLOR_RED` 0xFF0000, `COLOR_GREEN` 0x00FF00, `COLOR_BLUE` 0x0000FF.
+Constants: `COLOR_RED` 0xFF0000, `COLOR_GREEN` 0x00FF00, `COLOR_BLUE` 0x0000FF; v5 only (the names
+are free before): `COLOR_BLACK` 0x000000, `COLOR_WHITE` 0xFFFFFF, `COLOR_GRAY` 0x808080,
+`COLOR_YELLOW` 0xFFFF00, `COLOR_CYAN` 0x00FFFF, `COLOR_MAGENTA` 0xFF00FF, `COLOR_ORANGE` 0xFFA500,
+`COLOR_PURPLE` 0x800080, `COLOR_PINK` 0xFFC0CB, `COLOR_BROWN` 0xA52A2A.
 
 ## 13. Test framework asserts (v5 only)
 

@@ -57,9 +57,26 @@ fn num_f64(v: &Value) -> f64 {
     }
 }
 
+/// An integer against a real, exactly (as reals, integers beyond 2^53 would lose their units
+/// and the order would not be transitive).
+pub(crate) fn long_double_cmp(l: i64, d: f64) -> Ordering {
+    let c = double_compare(l as f64, d);
+    if c != Ordering::Equal {
+        return c;
+    }
+    // `d` is then an integer equal to `l` rounded; 2^63 is above every i64.
+    if d >= 9_223_372_036_854_775_808.0 {
+        Ordering::Less
+    } else {
+        l.cmp(&(d as i64))
+    }
+}
+
 fn numeric_cmp(a: &Value, b: &Value) -> Ordering {
     match (a, b) {
         (Value::Int(x), Value::Int(y)) => x.cmp(y),
+        (Value::Int(x), Value::Real(y)) => long_double_cmp(*x, *y),
+        (Value::Real(x), Value::Int(y)) => long_double_cmp(*y, *x).reverse(),
         (Value::Big(x), Value::Big(y)) => x.value.cmp(&y.value),
         (Value::Big(x), Value::Int(y)) => x.value.cmp(&(*y).into()),
         (Value::Int(x), Value::Big(y)) => num_bigint::BigInt::from(*x).cmp(&y.value),
@@ -289,11 +306,19 @@ pub fn remove_all(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeErro
     };
     h.ctx().charge(1 + a.len() as i64)?;
     let v = arg(args, 1);
-    let kept: Vec<Value> = a
-        .to_vec()
-        .into_iter()
-        .filter(|e| !e.native_eq(&v))
-        .collect();
+    // v5: the same equality as `search(a, v)` (`1 == 1.0`); before, Java `equals`.
+    let loose = h.ctx().v(5);
+    let mut kept: Vec<Value> = Vec::new();
+    for e in a.to_vec() {
+        let found = if loose {
+            strict_eq(h.ctx(), &v, &e)?
+        } else {
+            crate::operators::value_equals(h.ctx(), &v, &e)
+        };
+        if !found {
+            kept.push(e);
+        }
+    }
     a.replace_all(kept)?;
     Ok(Value::Null)
 }
@@ -435,9 +460,17 @@ pub fn search(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
         let Some(start) = int_param(h, args, 2)? else {
             return Ok(Value::Int(0));
         };
-        let start = (start as i32).max(0) as usize;
+        // Clamped before any narrowing (a start of 2^32 is past the end).
+        let start = start.clamp(0, items.len() as i64) as usize;
+        // v5: the same equality as `search(a, v)` (`1 == 1.0`); before, Java `equals`.
+        let loose = h.ctx().v(5);
         for (i, e) in items.iter().enumerate().skip(start) {
-            if e.native_eq(&v) {
+            let found = if loose {
+                strict_eq(h.ctx(), &v, e)?
+            } else {
+                crate::operators::value_equals(h.ctx(), &v, e)
+            };
+            if found {
                 h.ctx().charge(i as i64)?;
                 return Ok(Value::Int(i as i64));
             }
@@ -492,6 +525,7 @@ pub fn join(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
             return Err(string_too_long(out.len()));
         }
     }
+    crate::render::string_ops(h.ctx(), out.len())?;
     Ok(Value::Str(LStr::from_units(out)))
 }
 
@@ -837,7 +871,8 @@ pub fn frequencies(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeErr
             Some(Value::Int(c)) => c + 1,
             _ => 1,
         };
-        m.insert(e, Value::Int(c))?;
+        // Java `merge`: one billed lookup per element.
+        m.insert_unbilled(e, Value::Int(c))?;
     }
     Ok(Value::Map(m))
 }
@@ -877,9 +912,9 @@ pub fn unique(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
     let ram = h.ctx().ram.clone();
     let seen = Set::new(&ram)?;
     let mut out = Vec::new();
+    // A plain Java set in the reference: no lookup billed.
     for e in items {
-        if !seen.contains(&e) {
-            seen.insert(e.clone())?;
+        if seen.insert_unbilled(e.clone())? {
             out.push(e);
         }
     }

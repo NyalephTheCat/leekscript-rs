@@ -1,6 +1,6 @@
 //! Operation counting and RAM accounting (operations spec §1 and §5).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use crate::error::RuntimeError;
@@ -14,9 +14,13 @@ pub const DEFAULT_OPERATIONS_LIMIT: i64 = 20_000_000;
 ///   `TOO_MUCH_OPERATIONS` if the counter is `>=` the limit (the counter keeps the overflowing
 ///   amount).
 /// * [`Ops::charge_unchecked`] is `U(n)`: add, never fail.
+///
+/// The counter is shared with the AI's [`Ram`] handle once linked ([`Ram::link_ops`]), so that
+/// containers can bill unchecked work of their own (hash-key lookups, operations §3.5): a clone
+/// of an `Ops` shares its counter.
 #[derive(Debug, Clone)]
 pub struct Ops {
-    counter: i64,
+    counter: Rc<Cell<i64>>,
     limit: i64,
 }
 
@@ -29,38 +33,44 @@ impl Default for Ops {
 impl Ops {
     /// A counter at 0 with the given limit.
     pub fn new(limit: i64) -> Self {
-        Ops { counter: 0, limit }
+        Ops {
+            counter: Rc::new(Cell::new(0)),
+            limit,
+        }
     }
 
     /// Checked charge `C(n)`. `n` is saturated to `2^31 - 1` (the reference's `long` overload);
     /// negative charges are allowed and simply decrement before the check.
+    #[inline]
     pub fn charge(&mut self, n: i64) -> Result<(), RuntimeError> {
         let n = n.min(i32::MAX as i64);
-        self.counter = self.counter.wrapping_add(n);
-        if self.counter >= self.limit {
+        let c = self.counter.get().wrapping_add(n);
+        self.counter.set(c);
+        if c >= self.limit {
             return Err(RuntimeError::too_much_operations());
         }
         Ok(())
     }
 
     /// Unchecked charge `U(n)`: the overflow is detected by the next checked charge.
+    #[inline]
     pub fn charge_unchecked(&mut self, n: i64) {
-        self.counter = self.counter.wrapping_add(n);
+        self.counter.set(self.counter.get().wrapping_add(n));
     }
 
     /// The counter value (`getOperations()`).
     pub fn operations(&self) -> i64 {
-        self.counter
+        self.counter.get()
     }
 
     /// Sets the counter (e.g. plant awakenings restore a previous value).
     pub fn set_operations(&mut self, value: i64) {
-        self.counter = value;
+        self.counter.set(value);
     }
 
     /// Resets the counter to 0 (turn start).
     pub fn reset(&mut self) {
-        self.counter = 0;
+        self.counter.set(0);
     }
 
     /// The limit (`getMaxOperations()`).
@@ -98,6 +108,10 @@ pub const RAM_INSTANCE_FIELD: i64 = 2;
 struct RamState {
     used: Cell<i64>,
     limit: Cell<i64>,
+    /// The operation counter of the AI (see [`Ram::link_ops`]).
+    ops: RefCell<Option<Rc<Cell<i64>>>>,
+    /// Next object id ([`Ram::next_object_id`]).
+    objects: Cell<i64>,
 }
 
 /// Shared RAM accounting handle of one AI.
@@ -123,7 +137,31 @@ impl Ram {
         Ram(Rc::new(RamState {
             used: Cell::new(0),
             limit: Cell::new(limit),
+            ops: RefCell::new(None),
+            objects: Cell::new(0),
         }))
+    }
+
+    /// The id of a new object of the AI (array, map, set, interval, object, class instance),
+    /// in creation order from 0: the reference numbers them, and a class instance's number
+    /// shows in its JSON encoding before v5.
+    pub fn next_object_id(&self) -> i64 {
+        let id = self.0.objects.get();
+        self.0.objects.set(id + 1);
+        id
+    }
+
+    /// Links the AI's operation counter, so that containers can bill their own unchecked work
+    /// ([`Ram::charge_unchecked`]).
+    pub fn link_ops(&self, ops: &Ops) {
+        *self.0.ops.borrow_mut() = Some(ops.counter.clone());
+    }
+
+    /// Unchecked charge `U(n)` on the linked operation counter (none linked: nothing).
+    pub fn charge_unchecked(&self, n: i64) {
+        if let Some(c) = &*self.0.ops.borrow() {
+            c.set(c.get().wrapping_add(n));
+        }
     }
 
     /// An effectively unlimited handle (tests, constant folding).

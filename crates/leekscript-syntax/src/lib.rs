@@ -86,7 +86,7 @@ impl Parsed {
 /// turn strict mode on (spec §1.2).
 pub fn parse(source: &str, options: &ParseOptions) -> Parsed {
     let max_version = if options.allow_unreleased { 5 } else { 4 };
-    let pragmas = pragma::read_pragmas(source, max_version);
+    let pragmas = pragma::read_pragmas(source, options.version.number(), max_version);
     let version = pragmas
         .version
         .and_then(Version::from_number)

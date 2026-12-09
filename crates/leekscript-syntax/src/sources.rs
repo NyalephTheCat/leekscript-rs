@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 
+use crate::ast::StmtKind;
 use crate::diagnostic::{Diagnostic, ErrorCode};
 use crate::lexer::{self, decode_string};
 use crate::parser;
@@ -198,7 +199,7 @@ pub fn parse_with_includes(
     resolver: &mut dyn IncludeResolver,
 ) -> ParsedProgram {
     let max_version = if options.allow_unreleased { 5 } else { 4 };
-    let pragmas = pragma::read_pragmas(root, max_version);
+    let pragmas = pragma::read_pragmas(root, options.version.number(), max_version);
     let version = pragmas
         .version
         .and_then(Version::from_number)
@@ -271,8 +272,21 @@ pub fn parse_with_includes(
         hoisted: std::mem::take(&mut parser.hoisted),
         span: Span::new(0, len),
     };
-    let diagnostics = std::mem::take(&mut parser.diags);
+    let mut diagnostics = std::mem::take(&mut parser.diags);
     drop(parser);
+    // v5 modules: an imported file the resolver does not have is `AI_NOT_EXISTING`, reported
+    // at its path.
+    if version.at_least(5) {
+        for s in &program.statements {
+            let (path, span) = match &s.kind {
+                StmtKind::Import(i) => (&i.path, i.path_span),
+                _ => continue,
+            };
+            if resolver.resolve(root_name, &path.value).is_none() {
+                diagnostics.push(not_existing(&path.value, span));
+            }
+        }
+    }
     ParsedProgram {
         parsed: Parsed {
             program,

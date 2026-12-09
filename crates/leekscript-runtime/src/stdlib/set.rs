@@ -113,18 +113,41 @@ pub fn union(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
     })
 }
 
-/// `setIntersection(a, b)`.
+/// `setIntersection(a, b)`: a copy of `a` (each element's lookup billed), then every element
+/// looked up in `b` (billed again).
 pub fn intersection(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
-    binary(h, args, 2, |a, b| {
-        a.values().into_iter().filter(|v| b.contains(v)).collect()
-    })
+    let (Some(a), Some(b)) = (set_param(args, 0)?, set_param(args, 1)?) else {
+        return empty_set(h);
+    };
+    h.ctx().charge(2 * (a.len() + b.len()) as i64)?;
+    let ram = h.ctx().ram.clone();
+    let values = a.values();
+    Set::bill_keys(&ram, &values);
+    let kept = values.into_iter().filter(|v| b.contains(v)).collect();
+    Ok(Value::Set(Set::from_values_unbilled(&ram, kept)?))
 }
 
-/// `setDifference(a, b)`.
+/// `setDifference(a, b)`: a copy of `a` (billed), then Java's `removeAll`: the smaller side is
+/// walked, `b`'s elements removed from the copy when the copy is larger, else the copy's
+/// elements looked up in `b` (billed either way).
 pub fn difference(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
-    binary(h, args, 2, |a, b| {
-        a.values().into_iter().filter(|v| !b.contains(v)).collect()
-    })
+    let (Some(a), Some(b)) = (set_param(args, 0)?, set_param(args, 1)?) else {
+        return empty_set(h);
+    };
+    h.ctx().charge(2 * (a.len() + b.len()) as i64)?;
+    let ram = h.ctx().ram.clone();
+    let values = a.values();
+    Set::bill_keys(&ram, &values);
+    if a.len() > b.len() {
+        Set::bill_keys(&ram, &b.values());
+    } else {
+        Set::bill_keys(&ram, &values);
+    }
+    let kept = values
+        .into_iter()
+        .filter(|v| !b.contains_unbilled(v))
+        .collect();
+    Ok(Value::Set(Set::from_values_unbilled(&ram, kept)?))
 }
 
 /// `setDisjunction(a, b)`: symmetric difference, `C(4(n_a + n_b))`.

@@ -81,6 +81,8 @@ pub enum ErrorCode {
     AnnotationInvalidContext,
     /// `ANNOTATION_NODISCARD`.
     AnnotationNodiscard,
+    /// `ANNOTATION_NOT_PURE`: a `@pure` function has a side effect (warning).
+    AnnotationNotPure,
     /// `ANNOTATION_OVERRIDE_NO_PARENT`.
     AnnotationOverrideNoParent,
     /// `ANNOTATION_TAILREC_NOT_TAIL`.
@@ -391,6 +393,7 @@ impl ErrorCode {
         Self::AnnotationDeprecatedCall,
         Self::AnnotationInvalidContext,
         Self::AnnotationNodiscard,
+        Self::AnnotationNotPure,
         Self::AnnotationOverrideNoParent,
         Self::AnnotationTailrecNotTail,
         Self::AnnotationTodo,
@@ -553,6 +556,7 @@ impl ErrorCode {
             Self::AnnotationDeprecatedCall => "ANNOTATION_DEPRECATED_CALL",
             Self::AnnotationInvalidContext => "ANNOTATION_INVALID_CONTEXT",
             Self::AnnotationNodiscard => "ANNOTATION_NODISCARD",
+            Self::AnnotationNotPure => "ANNOTATION_NOT_PURE",
             Self::AnnotationOverrideNoParent => "ANNOTATION_OVERRIDE_NO_PARENT",
             Self::AnnotationTailrecNotTail => "ANNOTATION_TAILREC_NOT_TAIL",
             Self::AnnotationTodo => "ANNOTATION_TODO",
@@ -719,6 +723,7 @@ impl ErrorCode {
             Self::AiNotExisting => Some(16),
             Self::AiTimeout => Some(65),
             Self::AnnotationArgumentInvalid => Some(180),
+            Self::AnnotationNotPure => Some(185),
             Self::AnnotationInvalidContext => Some(154),
             Self::AnnotationUnknown => Some(153),
             Self::ArrayOutOfBound => Some(96),

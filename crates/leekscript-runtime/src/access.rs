@@ -4,7 +4,7 @@
 
 use std::rc::Rc;
 
-use crate::convert::{int32, longint, real, trunc32};
+use crate::convert::{int32, longint, real, trunc};
 use crate::ctx::{Host, log_error};
 use crate::error::{ErrorCode, RuntimeError};
 use crate::lstr::LStr;
@@ -304,9 +304,10 @@ pub fn interval_slice(
         return Ok(Value::Null);
     }
     // Spec §7.4.6 (Open): integer intervals do not check boundedness here.
-    let (from, to) = match iv.bounds {
-        Bounds::Int(f, t) => (f as f64, t as f64),
-        Bounds::Real(f, t) => (f, t),
+    // The span is computed in the bounds' type (64-bit integers wrap).
+    let (from, to, span) = match iv.bounds {
+        Bounds::Int(f, t) => (f as f64, t as f64, t.wrapping_sub(f) as f64),
+        Bounds::Real(f, t) => (f, t, t - f),
     };
     let mut step = if stride.is_null() {
         1.0
@@ -316,16 +317,17 @@ pub fn interval_slice(
     if step == 0.0 {
         step = 1.0;
     }
-    let count = trunc32((to - from) / step.abs()) as i64 + 1;
+    // 64-bit positions: beyond 2^31 values a 32-bit size would saturate.
+    let count = trunc(span / step.abs()).wrapping_add(1);
     let clamp_pos = |h: &mut dyn Host, v: &Value, dflt: i64| -> Result<i64, RuntimeError> {
         if v.is_null() {
             return Ok(dflt);
         }
-        let mut p = int32(h.ctx(), v)? as i64;
+        let mut p = longint(h.ctx(), v)?;
         if p < 0 {
-            p += count;
+            p = p.wrapping_add(count);
         }
-        Ok(p.clamp(0, count))
+        Ok(p.clamp(0, count.max(0)))
     };
     let s = clamp_pos(h, start, 0)?;
     let e = clamp_pos(h, end, count)?;

@@ -34,6 +34,11 @@ via `BytecodeWriter`); its test harness requires identical operation counts from
 (`TEST/TestCommon.java:445-456`). This spec follows the Java-source generator; bytecode citations are
 given where they clarify.
 
+**Target version.** The behaviour described here is that of LeekScript `87f304f` (2026-12-08), the
+commit the official fight generator pins; the Java oracle of this repository is built from it. Rules
+introduced since the reading that produced the citations (`14f4d10`) are marked *(87f)* and were
+established with the oracle.
+
 **Open (global): provenance.** The checkout is a fork that contains features absent from the historical
 public game (v5, compile-time constant folding §2.6, A* "searched cell" metering §4.4, typed content checks,
 etc.). Everything below describes *this* code. Where a rule is version-gated, the gate is stated.
@@ -381,7 +386,9 @@ v1 variables and parameters, captured variables, v1 globals, foreach loop variab
 | Conversion real → string | `U(3)` | `AI.java:2153-2154` |
 | Conversion string → number (`integer`, `real`, `longint`, `number` coercions) | `C(len)` unless the string is `"true"`, `"false"` or empty | `AI.java:1385-1530` |
 | Loose equality `eq` (v1-3 `==`, `!=`, switch chains, legacy `inArray`) | string vs string: `C(min(len₁, len₂))`; number vs non-trivial string: `C(len)`; array vs array: see container `eq` | `AI.java:1125-1240` |
-| Strict equality (v4+ `==`, `===`, `search`) | free for same-kind primitives; containers of equal kind go through `eq` | `AI.java:1252-1273` |
+| Strict equality (v4+ `==`, `===`, `search`, `inArray`) | free for same-kind primitives, except two strings *(87f)*: two distinct string objects of the same length cost `C(⌊len / 64⌋)` (nothing below 64, nothing for the same object — literals of equal text are one object); containers of equal kind go through `eq` | `AI.java:1252-1273` |
+| Big integer against big integer *(87f)*: `==`, `!=`, `eq`, `<`, `<=`, `>`, `>=` | `C(⌊min(bitsA, bitsB) / 512⌋)` (nothing below 512 bits); a non-big integer operand of an ordering is first converted (creation `C(4)`) | |
+| Java equality (`search(a, v, from)`, `arrayRemoveAll`, `mapRemoveAll`, `mapContains` before v5; legacy key lookups) *(87f)* | identity is free; two strings `U(⌊len / 64⌋)` when distinct and of the same length; two big integers `U(⌊min bits / 512⌋)` | |
 | Ordering `< <= > >=` | free for numbers; operands converted with `real()` otherwise (string → `C(len)`) | `AI.java:1279-1328` |
 | Container equality: array | `C(1)`; if sizes equal and non-zero `C(n)`; elements compared with `eq` | `ArrayLeekValue.java:1117-1132` |
 | Container equality: map | `C(1)`; if sizes equal and non-zero `C(2n)`; then each lookup in the other map `U(2)` | `MapLeekValue.java:596-612` |
@@ -398,7 +405,7 @@ v1 variables and parameters, captured variables, v1 globals, foreach loop variab
 | Interval literal, array/map/set literal construction | free (only RAM) | |
 | Legacy array literal | §3.7 | |
 | Object literal | `C(1)` per field (field boxes) | `ObjectLeekValue.java:41-46`, `:62-65` |
-| Container → string (string conversion, `debug`, concatenation) | array/map/legacy/object: `C(1 + 2n)` + each element's conversion; set: `C(1)` + elements; interval `C(1)`; elements are rendered in "export" form (strings quoted, integers `C(3)`, reals `U(3)`) | `ArrayLeekValue.java:1092-1112`, `MapLeekValue.java:547-560`, `SetLeekValue.java:151-171`, `LegacyArrayLeekValue.java:1669-1672`, `ObjectLeekValue.java:502-515`, `IntegerIntervalLeekValue.java:93-94` |
+| Container → string (string conversion, `debug`, concatenation) | array/map/legacy/object: `C(1 + 2n)` + each element's conversion; set: `C(1)` + elements; interval `C(1)`; elements are rendered in "export" form (strings quoted, integers `C(3)`, reals `U(3)`). *(87f)* The text of each array, map, set, legacy array, object and class instance (without a `string()` method) is a built string: once complete, `C(⌊length / 64⌋)` (nothing below 64), nested containers first; `join` likewise on its result. An empty map (`[:]`) is not built | `ArrayLeekValue.java:1092-1112`, `MapLeekValue.java:547-560`, `SetLeekValue.java:151-171`, `LegacyArrayLeekValue.java:1669-1672`, `ObjectLeekValue.java:502-515`, `IntegerIntervalLeekValue.java:93-94` |
 
 ### 3.3 Cloning (`clone()`, v1 value semantics, typed copies)
 
@@ -450,6 +457,11 @@ Charges inside the helper, at its start unless noted. "found at i" = 0-based pos
 | `arrayToSet` | `C(1 + 2n)` |
 | `arrayGet`, `count`, `isEmpty`, `arrayClear` | none |
 
+*(87f)* `search(a, v, from)`: `from` is clamped to `[0, size]` before any narrowing (a start of 2³² is past
+the end); before v5 the elements are compared with Java equality (§3.2), in v5 with `==`. `arrayRemoveAll`
+likewise. `arrayUnique` uses a plain Java set (no key charge); `arrayFrequencies` pays one key lookup
+per element (§3.5).
+
 Callback calls pass (value, index, array) and pay the callee's entry and body. Source: `ArrayLeekValue.java:405-1132`.
 
 **Sorting comparisons (Open for exactness):** with a user comparator, the number and order of comparator
@@ -481,6 +493,15 @@ Source: `MapLeekValue.java:117-612`.
 
 Iteration order is insertion order; key identity follows Java equality (integer 1 and real 1.0 are distinct keys).
 
+**Key lookups *(87f)*.** Every lookup of a key in a map's hash table — reads `m[k]`, `mapGet`, writes,
+compound writes, `k in m`, `mapContainsKey`, `mapPut`, `mapRemove`, `mapReplace`, map literals, copies
+(`clone`, `mapMerge`'s copy of its first map, `getMessages`), `mapPutAll`, the `putIfAbsent` of `m + n`,
+`m += n` and `mapMerge` (one lookup per key of the second map), `arrayFrequencies` — costs
+`U(⌊length / 64⌋)` for a string key and `U(⌊bits / 512⌋)` for a big integer key (nothing for other keys).
+Iterating does not look keys up: `mapRemoveAll` removes while iterating (no charge), `mapContains` compares
+values with Java equality (§3.2). `m1 == m2` looks each key of `m1` up in `m2` once (a second lookup only
+for a null value).
+
 ### 3.6 Sets
 
 Source: `SetLeekValue.java:117-400`.
@@ -497,6 +518,12 @@ Source: `SetLeekValue.java:117-400`.
 | `setToMap` (v5) | `C(1 + 5n)` (oracle) |
 | `setToArray` (v4 and v1-3 variants) | `C(2n)` |
 | `setEvery`, `setSome` | `U(1)`, then `C(2i)` / `C(2n)` |
+
+*(87f)* Adding, finding or removing an element pays the key lookup of §3.5 (`setPut`, `in`, `setContains`,
+`setRemove`, literals, copies, unions). `setIntersection(a, b)`: a copy of `a` (each element looked up) then
+each element looked up in `b`. `setDifference(a, b)`: a copy of `a`, then Java's `removeAll`: when the copy
+is larger than `b`, each element of `b` is looked up (removed from the copy), otherwise each element of the
+copy is looked up in `b`. `setDisjunction`: each element looked up in the other set, the kept ones added.
 
 ### 3.7 Legacy arrays (v1-v3 `array`)
 
@@ -546,7 +573,13 @@ Source: `StringClass.java:36-140`. Let `L` = length of the subject string, `m` =
 | `indexOf(s, n, from)` | `C(search(L − clamp(from, 0, L), m))` |
 | `split(s, d[, limit])` (all versions) | `C(max(1 + L, search(L, len(d))))` (+ legacy element creation in v1-3) |
 | `toLower`, `toUpper`, `startsWith`, `endsWith` | `C(1 + L)` |
-| `charAt`, `codePointAt`, `fromCodePoint`, `trim` | fixed cost only |
+| `trim` *(87f)* | `C(⌊L / 64⌋)` |
+| `charAt`, `codePointAt`, `fromCodePoint` | fixed cost only |
+
+*(87f)* `number(s)` on a string costs `C(⌊L / 64⌋)` before parsing. A function that keeps its whole
+argument answers the same string object (`substring` of all of it, `replace` without an occurrence,
+`toLower`/`toUpper` without a change, `trim` without blanks), which matters for the string equality
+charge (§3.2).
 
 ### 3.10 Objects and class instances
 
@@ -567,7 +600,7 @@ Source: `StringClass.java:36-140`. Let `L` = length of the subject string, `m` =
 | `jsonEncode(v)` | while building: `C(10)` per value node visited (shared sub-values re-encoded each time); then `C(10 · max(0, len(json) − nodes))`; failure → error log + attempted `C(100)` | `AI.java:2253-2258`, `JSONClass.java:12-39` |
 | `jsonDecode(s)` | `C(10 · len(s))` before parsing; parse failure → log + attempted `C(100)` | `JSONClass.java:41-60` |
 | `toFixed` | fixed 40 + `C(len(result) / 3)` in the decimal formatting path | `NumberClass.java:304-306` |
-| big integers | creation `C(4 + ⌊bits/1000⌋)`; add/sub `C(1 + ⌊bits/1000⌋)` per operand; mul/div/mod/remainder `C(mulCost)`; `**` trivial `C(1 + …)` else `C(mulCost(r/2, r/2))` with r = exponent × base bits; `and` `C(⌊b/128⌋ + ⌊b/1000⌋)` per operand, `or` /512, `xor`/`not` /256; shifts `C(1 + …)` or `C(shift/2000 + …)` for ≥ 4000; `setBit` 1 or `1 + bits/128`; to-string `U(10)` (+`U(100)` + `U(bits/128)` when cropped); radix string `C(2 + ⌊bits²/400⌋/radix + …)`; `bitCount` `C(1 + bits/256)`, `trailingZeros` `C(1 + bits/512)`. mulCost(a, b) = `1 + max(1, a/64) · max(1, b/64) / 8`. "…" = `⌊bits/1000⌋` of the receiver. Results over 2²⁰ bits → `OUT_OF_MEMORY`. | `BigIntegerValue.java:75-200`, `:313-414`, `NumberClass.java:190-200` |
+| big integers | creation `C(4 + ⌊bits/1000⌋)`; comparisons *(87f)* `C(⌊min bits / 512⌋)` (§3.2); shifts by their effective direction *(87f)*: a right shift (`x >> n`, or `x << -n`) always `C(1 + …)`, a left shift `C(1 + …)` below 4000 and `C(shift/2000 + …)` from 4000 (`x >> -n` is a left shift); an exponent beyond the int range becomes the largest int of the same parity (`(-1L) ** 2³²` is 1, `0L ** 2³²` is 0, `2L ** 2³²` is `OUT_OF_MEMORY`); rendering *(87f)*: `U(10)`, beyond 66 bits `U(100 + bits/128)`, plus on the value's first rendering only `U(max(0, bits·⌊√bits⌋/4096 − bits/128))` (the cropped text is then kept); add/sub `C(1 + ⌊bits/1000⌋)` per operand; mul/div/mod/remainder `C(mulCost)`; `**` trivial `C(1 + …)` else `C(mulCost(r/2, r/2))` with r = exponent × base bits; `and` `C(⌊b/128⌋ + ⌊b/1000⌋)` per operand, `or` /512, `xor`/`not` /256; shifts `C(1 + …)` or `C(shift/2000 + …)` for ≥ 4000; `setBit` 1 or `1 + bits/128`; to-string (above); radix string `C(2 + ⌊bits²/400⌋/radix + …)`; `bitCount` `C(1 + bits/256)`, `trailingZeros` `C(1 + bits/512)`. mulCost(a, b) = `1 + max(1, a/64) · max(1, b/64) / 8`. "…" = `⌊bits/1000⌋` of the receiver. Results over 2²⁰ bits → `OUT_OF_MEMORY`. | `BigIntegerValue.java:75-200`, `:313-414`, `NumberClass.java:190-200` |
 
 ### 3.12 v5 typed content checks
 
@@ -668,7 +701,7 @@ path search closed (`Map.getSearchedCells()` delta; A* increments once per cell 
 | `getMessages([leek])` | `C(100)`, then (if the box is readable) `C(100 · messageCount)`; converting each message to a value clones its payload (§3.3) or, across array families, `C(1 + n)` per converted container | `GEN/NetworkClass.java:77-95`, `GEN/EntityAI.java:68-121` |
 | loadout JSON parse | `C(10 · len(json))` | `GEN/LoadoutClass.java:61-62` |
 | `getInventory`-style reads | `C(10 + available + availablePieces)` | `GEN/LoadoutClass.java:325-334` |
-| current-loadout read | `C(10 + weapons + chips + templates)` | `GEN/LoadoutClass.java:416-420` |
+| current-loadout read | `C(10 + weapons + chips + templates)`, then the result is built from JSON: `C(1)` per object field | `GEN/LoadoutClass.java:416-420` |
 | actions refused during hooks; null target warnings | log charges (§1.8) | |
 
 **Open:** `S` depends on the exact A*/BFS implementation (heap order and tie-breaking, neighbour order,
@@ -767,6 +800,8 @@ AI by version (`AI.java:345`, `:1894-1900`, `:1906-1920`).
 ## 7. Open points (summary)
 
 1. Fork provenance: v5, call elimination, A* metering, typed checks may not match the live game (§0).
+   Legacy arrays *(87f)* charge `U(steps − 8)` when a hash-chain walk passes more than 8 links (keys colliding
+   in one bucket); not reproduced (it needs the reference's bucket layout and only adversarial keys reach it).
 2. Stack-overflow depth is JVM-dependent (§1.2).
 3. Summon/bulb operations seem absent from the `ops` report; production statistics manager not available (§1.6).
 4. Checked vs unchecked 10 000-op log charges must be classified per call site in fight code (§1.8).

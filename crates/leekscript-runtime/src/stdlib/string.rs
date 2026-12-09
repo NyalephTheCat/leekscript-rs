@@ -62,6 +62,10 @@ pub fn substring(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError
         if start < 0 || start >= l {
             return Ok(Value::Null);
         }
+        // Java `substring` answers the string itself when it keeps all of it.
+        if start == 0 {
+            return Ok(Value::Str(s));
+        }
         return Ok(Value::Str(LStr::from_slice(&s.units()[start as usize..])));
     }
     let Some(len) = int_param(h, args, 2)? else {
@@ -70,6 +74,9 @@ pub fn substring(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError
     h.ctx().charge(1 + len.max(0) / 10)?;
     if start < 0 || start >= l || len < 0 || start as i128 + len as i128 > l as i128 {
         return Ok(Value::Null);
+    }
+    if start == 0 && len == l {
+        return Ok(Value::Str(s));
     }
     Ok(Value::Str(LStr::from_slice(
         &s.units()[start as usize..(start + len) as usize],
@@ -84,6 +91,10 @@ pub fn replace(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> 
     let l = s.len();
     h.ctx()
         .charge((l as i64 * b.len().max(1) as i64).max(1) + search_cost(l, a.len()))?;
+    // Java `String.replace` answers the string itself when the target does not occur.
+    if !a.is_empty() && !s.units().windows(a.len()).any(|w| w == a.units()) {
+        return Ok(Value::Str(s));
+    }
     let (s, a, b) = (s.units(), a.units(), b.units());
     let mut out = Vec::with_capacity(s.len());
     if a.is_empty() {
@@ -249,19 +260,36 @@ fn map_case(units: &[u16], upper: bool) -> Vec<u16> {
 pub fn to_lower(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
     let s = str_param(h, args, 0)?;
     h.ctx().charge(1 + s.len() as i64)?;
-    Ok(Value::Str(LStr::from_units(map_case(s.units(), false))))
+    Ok(Value::Str(same_or(s, map_case_of(false))))
 }
 
 /// `toUpper(s)`: `C(1 + L)`.
 pub fn to_upper(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
     let s = str_param(h, args, 0)?;
     h.ctx().charge(1 + s.len() as i64)?;
-    Ok(Value::Str(LStr::from_units(map_case(s.units(), true))))
+    Ok(Value::Str(same_or(s, map_case_of(true))))
 }
 
-/// `trim(s)`: removes leading/trailing code units ≤ U+0020.
+/// Case mapping as a function of the units.
+fn map_case_of(upper: bool) -> impl Fn(&[u16]) -> Vec<u16> {
+    move |u| map_case(u, upper)
+}
+
+/// The string itself when `f` leaves it unchanged (Java answers the same object then), else
+/// the new string.
+fn same_or(s: LStr, f: impl Fn(&[u16]) -> Vec<u16>) -> LStr {
+    let out = f(s.units());
+    if out.as_slice() == s.units() {
+        s
+    } else {
+        LStr::from_units(out)
+    }
+}
+
+/// `trim(s)`: removes leading/trailing code units ≤ U+0020; `C(⌊L / 64⌋)`.
 pub fn trim(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
     let s = str_param(h, args, 0)?;
+    crate::render::string_ops(h.ctx(), s.len())?;
     let u = s.units();
     let mut a = 0;
     let mut b = u.len();
@@ -270,6 +298,9 @@ pub fn trim(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
     }
     while b > a && u[b - 1] <= 0x20 {
         b -= 1;
+    }
+    if a == 0 && b == u.len() {
+        return Ok(Value::Str(s));
     }
     Ok(Value::Str(LStr::from_slice(&u[a..b])))
 }

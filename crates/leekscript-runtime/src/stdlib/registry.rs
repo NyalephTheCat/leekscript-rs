@@ -508,7 +508,25 @@ pub static FUNCTIONS: &[FnDef] = &[
 
 /// A language constant (stdlib §14.2) for a version.
 pub fn constant(name: &str, version: u8) -> Option<Value> {
-    let _ = version;
+    // v5 only: before, these names are free (AIs declare their own).
+    if version >= 5 {
+        let v5 = match name {
+            "COLOR_BLACK" => Some(0x000000),
+            "COLOR_WHITE" => Some(0xFFFFFF),
+            "COLOR_GRAY" => Some(0x808080),
+            "COLOR_YELLOW" => Some(0xFFFF00),
+            "COLOR_CYAN" => Some(0x00FFFF),
+            "COLOR_MAGENTA" => Some(0xFF00FF),
+            "COLOR_ORANGE" => Some(0xFFA500),
+            "COLOR_PURPLE" => Some(0x800080),
+            "COLOR_PINK" => Some(0xFFC0CB),
+            "COLOR_BROWN" => Some(0xA52A2A),
+            _ => None,
+        };
+        if let Some(c) = v5 {
+            return Some(Value::Int(c));
+        }
+    }
     Some(match name {
         "PI" | "π" => Value::Real(consts::PI),
         "E" => Value::Real(consts::E),

@@ -131,8 +131,9 @@ fn to_real_interval(i: &Interval) -> Interval {
     }
 }
 
-fn combine_like(args: &[Value], intersect: bool) -> Result<Value, RuntimeError> {
+fn combine_like(h: &mut dyn Host, args: &[Value], intersect: bool) -> Result<Value, RuntimeError> {
     let (Some(a), Some(b)) = (interval_param(args, 0)?, interval_param(args, 1)?) else {
+        h.ctx().ram.next_object_id();
         return Ok(Value::Interval(Rc::new(Interval::empty_int())));
     };
     let both_int = a.is_int() && b.is_int();
@@ -156,6 +157,7 @@ fn combine_like(args: &[Value], intersect: bool) -> Result<Value, RuntimeError> 
     } else {
         intersect_or_combine(&a, &b, false)
     };
+    h.ctx().ram.next_object_id();
     Ok(Value::Interval(Rc::new(result)))
 }
 
@@ -222,13 +224,13 @@ fn intersect_or_combine(a: &Interval, b: &Interval, intersect: bool) -> Interval
 }
 
 /// `intervalIntersection(a, b)`.
-pub fn intersection(_h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
-    combine_like(args, true)
+pub fn intersection(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
+    combine_like(h, args, true)
 }
 
 /// `intervalCombine(a, b)`.
-pub fn combine(_h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
-    combine_like(args, false)
+pub fn combine(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
+    combine_like(h, args, false)
 }
 
 /// Elements of an interval for `intervalToArray` / `intervalToSet`; `None` after logging

@@ -123,6 +123,10 @@ pub struct HostFunction {
     /// Replacement name, reported when the function is used after `until`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replacement: Option<String>,
+    /// The first argument names a file of the AI and must be a string literal, like
+    /// `fileRead`'s (`FILE_PATH_EXPECTED` otherwise, syntax §4.11).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub file_argument: bool,
 }
 
 impl HostFunction {
@@ -139,7 +143,14 @@ impl HostFunction {
             until: None,
             deprecated: false,
             replacement: None,
+            file_argument: false,
         }
+    }
+
+    /// Marks the first argument as a file path literal ([`HostFunction::file_argument`]).
+    pub fn file_argument(mut self) -> Self {
+        self.file_argument = true;
+        self
     }
 
     /// Adds a parameter.
