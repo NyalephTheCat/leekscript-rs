@@ -183,10 +183,7 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
     fn put(&mut self, dst: u32, v: Value) {
         if let Some(slot) = self.temps.get_mut(dst as usize) {
             // Temporaries are null when free: only drop when that does not hold.
-            match std::mem::replace(slot, v) {
-                Value::Null => {}
-                old => drop(old),
-            }
+            discard(std::mem::replace(slot, v));
         }
     }
 
@@ -224,7 +221,10 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
     /// Moves the value of frame slot `slot` (a plain local the backend keeps itself) into
     /// temporary `dst`.
     pub fn load_slot(&mut self, slot: usize, dst: u32) {
-        let v = std::mem::replace(&mut self.frame.slots[slot], Slot::Val(Value::Null)).get();
+        let v = match std::mem::replace(&mut self.frame.slots[slot], Slot::Val(Value::Null)) {
+            Slot::Val(v) => v,
+            other => other.get(),
+        };
         self.put(dst, v);
     }
 
@@ -232,7 +232,10 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
     /// value is dropped with the frame as in the interpreter).
     pub fn restore_slot(&mut self, slot: usize, t: u32) {
         let v = self.take(t);
-        self.frame.slots[slot] = Slot::Val(v);
+        match std::mem::replace(&mut self.frame.slots[slot], Slot::Val(v)) {
+            Slot::Val(old) => discard(old),
+            other => drop(other),
+        }
     }
 
     /// `x op= v` on an untyped plain local whose value is in temporary `told` (the right
@@ -292,12 +295,13 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
     /// Drops temporary `t`.
     pub fn drop_temp(&mut self, t: u32) {
         let v = self.take(t);
-        drop(v);
+        discard(v);
     }
 
     /// Stores the returned value (taken from temporary `t`).
     pub fn ret(&mut self, t: u32) {
-        self.ret = self.take(t);
+        let v = self.take(t);
+        discard(std::mem::replace(&mut self.ret, v));
     }
 
     // -----------------------------------------------------------------------------------------
@@ -320,23 +324,34 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
 
     /// The integer in frame slot `slot` (0 if it is not an integer).
     pub fn int_slot(&self, slot: usize) -> i64 {
-        match self.frame.slots[slot].get() {
-            Value::Int(i) => i,
-            _ => 0,
+        match &self.frame.slots[slot] {
+            Slot::Val(Value::Int(i)) => *i,
+            Slot::Val(_) => 0,
+            other => match other.get() {
+                Value::Int(i) => i,
+                _ => 0,
+            },
         }
     }
 
     /// The real in frame slot `slot` (0 if it is not a real).
     pub fn real_slot(&self, slot: usize) -> f64 {
-        match self.frame.slots[slot].get() {
-            Value::Real(r) => r,
-            _ => 0.0,
+        match &self.frame.slots[slot] {
+            Slot::Val(Value::Real(r)) => *r,
+            Slot::Val(_) => 0.0,
+            other => match other.get() {
+                Value::Real(r) => r,
+                _ => 0.0,
+            },
         }
     }
 
     /// The boolean in frame slot `slot`.
     pub fn bool_slot(&self, slot: usize) -> bool {
-        matches!(self.frame.slots[slot].get(), Value::Bool(true))
+        match &self.frame.slots[slot] {
+            Slot::Val(v) => matches!(v, Value::Bool(true)),
+            other => matches!(other.get(), Value::Bool(true)),
+        }
     }
 
     /// Truthiness of temporary `t` (left in place).
@@ -506,7 +521,9 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
         } else {
             self.vm.get_member(o, name, from)?
         };
-        drop(owned);
+        if let Some(o) = owned {
+            discard(o);
+        }
         self.put(dst, v);
         Ok(())
     }
@@ -536,8 +553,10 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
             Expr::Index(_, _, _, check) if !check.is_none() => self.vm.read_cast(v, check)?,
             _ => v,
         };
-        drop(owned);
-        drop(k);
+        if let Some(o) = owned {
+            discard(o);
+        }
+        discard(k);
         self.put(dst, v);
         Ok(())
     }

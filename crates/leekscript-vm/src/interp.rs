@@ -261,6 +261,32 @@ fn member_name<'a>(p: &'a Place, k: &Value) -> std::borrow::Cow<'a, str> {
     }
 }
 
+/// Drops `v`, without a call for a scalar (null, boolean, integer, real: nothing to drop).
+/// The values of the hot paths are mostly scalars, and the out-of-line drop of a `Value`
+/// (a jump on its kind) is then pure overhead.
+#[inline(always)]
+pub(crate) fn discard(v: Value) {
+    if matches!(
+        v,
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Real(_)
+    ) {
+        std::mem::forget(v);
+    } else {
+        drop(v);
+    }
+}
+
+/// Drops the values of `slots` in order (as dropping the vector would) and empties it.
+#[inline]
+fn clear_slots(slots: &mut Vec<Slot>) {
+    for s in slots.drain(..) {
+        match s {
+            Slot::Val(v) => discard(v),
+            other => drop(other),
+        }
+    }
+}
+
 /// Most buffers kept in each pool of [`VmState`].
 const POOL_MAX: usize = 256;
 
@@ -317,7 +343,7 @@ impl<'p, 'h> Vm<'p, 'h> {
     /// `this`), keeping its slot buffer for the next frames.
     #[inline]
     fn free_frame(&mut self, mut frame: Frame) {
-        frame.slots.clear();
+        clear_slots(&mut frame.slots);
         if self.s.slot_pool.len() < POOL_MAX {
             self.s.slot_pool.push(std::mem::take(&mut frame.slots));
         }
@@ -338,7 +364,9 @@ impl<'p, 'h> Vm<'p, 'h> {
     /// Drops the arguments left in `args` (in order) and keeps the buffer for the next calls.
     #[inline]
     fn recycle_args(&mut self, mut args: Vec<Value>) {
-        args.clear();
+        for v in args.drain(..) {
+            discard(v);
+        }
         if args.capacity() != 0 && args.capacity() <= 64 && self.s.arg_pool.len() < POOL_MAX {
             self.s.arg_pool.push(args);
         }
@@ -3462,7 +3490,11 @@ impl<'p, 'h> Vm<'p, 'h> {
     ) -> R<Value> {
         match callee {
             Callee::User(func) => {
-                self.invoke(*func, args, Value::Null, None, self.s.no_env.clone(), true)
+                let env = self.s.no_env.clone();
+                let r = self.invoke(*func, args, Value::Null, None, env, true);
+                discard(pre);
+                discard(pre2);
+                r
             }
             Callee::System(def) | Callee::Namespace(def) => {
                 let r = self.call_system(def, &args);
