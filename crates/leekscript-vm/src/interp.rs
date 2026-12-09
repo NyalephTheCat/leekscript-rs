@@ -176,16 +176,22 @@ pub(crate) struct VmState {
     slot_pool: Vec<Vec<Slot>>,
     /// Argument buffers of finished calls, reused by the next calls.
     arg_pool: Vec<Vec<Value>>,
-    /// Instance field reads of the interpreter, by member node address (direct-mapped):
-    /// the node, the instance's class, the reading class and the field's layout index.
+    /// Field reads of the interpreter, by node address (direct-mapped): the node, the
+    /// instance's class (the class of a static field), the reading class and the field's
+    /// layout index (the declaring class and index of a static field).
     member_cache: Vec<Option<MemberEntry>>,
+    /// [`Vm::field_slot`] results: class, declaring class, index there, layout index.
+    field_cache: Vec<Option<(ClassIdx, ClassIdx, usize, usize)>>,
 }
 
 /// An entry of [`VmState::member_cache`].
-type MemberEntry = (usize, ClassIdx, Option<ClassIdx>, usize);
+type MemberEntry = (usize, ClassIdx, Option<ClassIdx>, usize, usize);
 
 /// Entries of [`VmState::member_cache`].
 const MEMBER_CACHE: usize = 1024;
+
+/// Entries of [`VmState::field_cache`].
+const FIELD_CACHE: usize = 256;
 
 impl VmState {
     /// Fresh state for a lowered program.
@@ -223,6 +229,7 @@ impl VmState {
             slot_pool: Vec::new(),
             arg_pool: Vec::new(),
             member_cache: vec![None; MEMBER_CACHE],
+            field_cache: vec![None; FIELD_CACHE],
         }
     }
 
@@ -2169,7 +2176,7 @@ impl<'p, 'h> Vm<'p, 'h> {
         {
             let key = std::ptr::from_ref(e) as usize;
             let at = (key >> 4) % MEMBER_CACHE;
-            if let Some((k, c, fr, i)) = self.s.member_cache[at]
+            if let Some((k, c, fr, i, _)) = self.s.member_cache[at]
                 && k == key
                 && c == ci
                 && fr == from
@@ -2177,7 +2184,7 @@ impl<'p, 'h> Vm<'p, 'h> {
                 return Ok(inst.get(i).unwrap_or_default());
             }
             if let Some(i) = self.visible_field(ci, inst, n, from) {
-                self.s.member_cache[at] = Some((key, ci, from, i));
+                self.s.member_cache[at] = Some((key, ci, from, i, 0));
                 return Ok(inst.get(i).unwrap_or_default());
             }
         }
@@ -2212,11 +2219,8 @@ impl<'p, 'h> Vm<'p, 'h> {
                 )),
                 v => Ok(v.clone()),
             },
-            Expr::ThisField(n) => {
-                let this = f.this.clone();
-                self.get_field_direct(&this, n)
-            }
-            Expr::Static(c, n) => self.get_static(*c, n, f.class),
+            Expr::ThisField(n) => self.this_field(e, &f.this, n),
+            Expr::Static(c, n) => self.static_read(e, *c, n, f.class),
             Expr::FuncValue(i) => Ok(self.named_value(*i)),
             Expr::SystemValue(n) => Ok(self
                 .s
@@ -2766,6 +2770,31 @@ impl<'p, 'h> Vm<'p, 'h> {
         inst.class.field_index(name)
     }
 
+    /// A field of `this` named inside its class (`name` alone, node `e`): its layout index
+    /// through the node's cache entry, as [`Vm::get_field_direct`] finds it.
+    fn this_field(&mut self, e: &Expr, this: &Value, name: &str) -> R<Value> {
+        if let Value::Instance(inst) = this
+            && let Some(ci) = Self::class_idx(&inst.class)
+        {
+            let key = std::ptr::from_ref(e) as usize;
+            let at = (key >> 4) % MEMBER_CACHE;
+            if let Some((k, c, None, i, _)) = self.s.member_cache[at]
+                && k == key
+                && c == ci
+            {
+                return Ok(inst.get(i).unwrap_or_default());
+            }
+            return Ok(match self.field_index(inst, name) {
+                Some(i) => {
+                    self.s.member_cache[at] = Some((key, ci, None, i, 0));
+                    inst.get(i).unwrap_or_default()
+                }
+                None => Value::Null,
+            });
+        }
+        self.get_field_direct(this, name)
+    }
+
     fn get_field_direct(&mut self, this: &Value, name: &str) -> R<Value> {
         match this {
             Value::Instance(i) => match self.field_index(i, name) {
@@ -2801,6 +2830,34 @@ impl<'p, 'h> Vm<'p, 'h> {
             },
             _ => Ok(Value::Null),
         }
+    }
+
+    /// `C.name` read by node `e` from code of class `from`: the field through the node's
+    /// cache entry when [`Vm::get_static`] found it readable, else [`Vm::get_static`].
+    fn static_read(
+        &mut self,
+        e: &Expr,
+        c: ClassIdx,
+        name: &str,
+        from: Option<ClassIdx>,
+    ) -> R<Value> {
+        let key = std::ptr::from_ref(e) as usize;
+        let at = (key >> 4) % MEMBER_CACHE;
+        if let Some((k, cc, fr, dc, j)) = self.s.member_cache[at]
+            && k == key
+            && cc == c
+            && fr == from
+        {
+            return Ok(self.s.classes[dc].statics.borrow()[j].clone());
+        }
+        if let Some((dc, j)) = self.static_field(c, name) {
+            let vis = self.prog.classes[dc].static_fields[j].visibility;
+            if self.visible(dc, vis, from) {
+                self.s.member_cache[at] = Some((key, c, from, dc, j));
+                return Ok(self.s.classes[dc].statics.borrow()[j].clone());
+            }
+        }
+        self.get_static(c, name, from)
     }
 
     fn get_static(&mut self, c: ClassIdx, name: &str, from: Option<ClassIdx>) -> R<Value> {
@@ -2973,7 +3030,7 @@ impl<'p, 'h> Vm<'p, 'h> {
     /// user class `ci` from code of class `from`, when the read is allowed (else `None`: the
     /// full read logs or finds no field).
     fn visible_field(
-        &self,
+        &mut self,
         ci: ClassIdx,
         inst: &Instance,
         name: &str,
@@ -2982,12 +3039,36 @@ impl<'p, 'h> Vm<'p, 'h> {
         if name == "class" {
             return None;
         }
+        let (c, j, k) = self.field_slot(ci, inst, name)?;
+        let vis = self.prog.classes[c].fields[j].visibility;
+        self.visible(c, vis, from).then_some(k)
+    }
+
+    /// The declaration of the field `name` of an instance of user class `ci` (the most
+    /// derived one: declaring class and index among its fields) and its layout index, through
+    /// a small cache by class and name (an entry is used only when its field has this name).
+    fn field_slot(
+        &mut self,
+        ci: ClassIdx,
+        inst: &Instance,
+        name: &str,
+    ) -> Option<(ClassIdx, usize, usize)> {
+        let prog = self.prog;
+        let at = ((name.as_ptr() as usize >> 3)
+            ^ name.len().wrapping_mul(0x9E37)
+            ^ ci.wrapping_mul(0x85EB))
+            % FIELD_CACHE;
+        if let Some((cci, c, j, k)) = self.s.field_cache[at]
+            && cci == ci
+            && prog.classes[c].fields[j].name == name
+        {
+            return Some((c, j, k));
+        }
         for c in self.chain_iter(ci) {
-            if let Some(fd) = self.prog.classes[c].fields.iter().find(|x| x.name == name) {
-                if !self.visible(c, fd.visibility, from) {
-                    return None;
-                }
-                return Some(self.field_index(inst, name).unwrap_or(0));
+            if let Some(j) = prog.classes[c].fields.iter().position(|x| x.name == name) {
+                let k = self.field_index(inst, name).unwrap_or(0);
+                self.s.field_cache[at] = Some((ci, c, j, k));
+                return Some((c, j, k));
             }
         }
         None
@@ -3003,21 +3084,19 @@ impl<'p, 'h> Vm<'p, 'h> {
                     return Ok(Value::Null);
                 };
                 // Field lookup (most derived declaration).
-                for c in self.chain_iter(ci) {
-                    if let Some(fd) = self.prog.classes[c].fields.iter().find(|x| x.name == name) {
-                        if !self.visible(c, fd.visibility, from) {
-                            let code = if fd.visibility == Visibility::Private {
-                                ErrorCode::PrivateField
-                            } else {
-                                ErrorCode::ProtectedField
-                            };
-                            let cname = Value::from(&*inst.class.name);
-                            log_error(self, code, &[cname, Value::from(name)])?;
-                            return Ok(Value::Null);
-                        }
-                        let k = self.field_index(inst, name).unwrap_or(0);
-                        return Ok(inst.get(k).unwrap_or_default());
+                if let Some((c, j, k)) = self.field_slot(ci, inst, name) {
+                    let vis = self.prog.classes[c].fields[j].visibility;
+                    if !self.visible(c, vis, from) {
+                        let code = if vis == Visibility::Private {
+                            ErrorCode::PrivateField
+                        } else {
+                            ErrorCode::ProtectedField
+                        };
+                        let cname = Value::from(&*inst.class.name);
+                        log_error(self, code, &[cname, Value::from(name)])?;
+                        return Ok(Value::Null);
                     }
+                    return Ok(inst.get(k).unwrap_or_default());
                 }
                 if self.has_method(ci, name, false) {
                     // v5: read with the reader's rights (none of the overloads readable: logged,
@@ -3237,49 +3316,45 @@ impl<'p, 'h> Vm<'p, 'h> {
                 let Some(ci) = Self::class_idx(&inst.class) else {
                     return Ok(Value::Null);
                 };
-                for c in self.chain_iter(ci) {
-                    if let Some(fd) = self.prog.classes[c].fields.iter().find(|x| x.name == name) {
-                        if fd.is_final && !(self.s.in_ctor && from == Some(c)) {
-                            log_error(
-                                self,
-                                ErrorCode::CannotAssignFinalField,
-                                &[Value::from(&*inst.class.name), Value::from(name)],
-                            )?;
-                            return Ok(Value::Null);
-                        }
-                        if !self.visible(c, fd.visibility, from) {
-                            let code = if fd.visibility == Visibility::Private {
-                                ErrorCode::PrivateField
-                            } else {
-                                ErrorCode::ProtectedField
-                            };
-                            log_error(
-                                self,
-                                code,
-                                &[Value::from(&*inst.class.name), Value::from(name)],
-                            )?;
-                            return Ok(Value::Null);
-                        }
-                        let conv = fd.conv.clone();
-                        let null = v.is_null();
-                        let container =
-                            matches!(conv, Conv::Array(..) | Conv::Map(..) | Conv::Set(..));
-                        let v = match self.convert(v, &conv) {
-                            Ok(v) => v,
-                            Err(e)
-                                if e.code == ErrorCode::ImpossibleCast && !null && !container =>
-                            {
-                                let params: Vec<Value> =
-                                    e.params.iter().map(|p| Value::from(p.as_str())).collect();
-                                log_error(self, ErrorCode::ImpossibleCast, &params)?;
-                                return Ok(Value::Null);
-                            }
-                            Err(e) => return Err(e),
-                        };
-                        let k = self.field_index(inst, name).unwrap_or(0);
-                        inst.set(k, v.clone());
-                        return Ok(v);
+                let prog = self.prog;
+                if let Some((c, j, k)) = self.field_slot(ci, inst, name) {
+                    let fd = &prog.classes[c].fields[j];
+                    if fd.is_final && !(self.s.in_ctor && from == Some(c)) {
+                        log_error(
+                            self,
+                            ErrorCode::CannotAssignFinalField,
+                            &[Value::from(&*inst.class.name), Value::from(name)],
+                        )?;
+                        return Ok(Value::Null);
                     }
+                    if !self.visible(c, fd.visibility, from) {
+                        let code = if fd.visibility == Visibility::Private {
+                            ErrorCode::PrivateField
+                        } else {
+                            ErrorCode::ProtectedField
+                        };
+                        log_error(
+                            self,
+                            code,
+                            &[Value::from(&*inst.class.name), Value::from(name)],
+                        )?;
+                        return Ok(Value::Null);
+                    }
+                    let conv = &fd.conv;
+                    let null = v.is_null();
+                    let container = matches!(conv, Conv::Array(..) | Conv::Map(..) | Conv::Set(..));
+                    let v = match self.convert(v, conv) {
+                        Ok(v) => v,
+                        Err(e) if e.code == ErrorCode::ImpossibleCast && !null && !container => {
+                            let params: Vec<Value> =
+                                e.params.iter().map(|p| Value::from(p.as_str())).collect();
+                            log_error(self, ErrorCode::ImpossibleCast, &params)?;
+                            return Ok(Value::Null);
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    inst.set(k, v.clone());
+                    return Ok(v);
                 }
                 log_error(
                     self,
