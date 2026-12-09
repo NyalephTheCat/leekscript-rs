@@ -1,0 +1,23 @@
+[package]
+name = "leekscript-wasm"
+description = "WebAssembly bindings (wasm-bindgen) of the LeekScript toolchain: parse, check, format, run, persistent AIs (unofficial)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["leekscript", "leekwars", "wasm", "bindings"]
+categories = ["development-tools", "wasm", "api-bindings"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+leekscript-json = { version = "0.1.0", path = "../leekscript-json" }
+# Pinned: the generated JS glue must match the `wasm-bindgen` CLI version exactly.
+wasm-bindgen = "=0.2.130"
+js-sys = "0.3"
+
+[lints]
+workspace = true

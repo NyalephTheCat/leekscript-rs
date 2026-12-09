@@ -1,0 +1,23 @@
+[package]
+name = "leekscript-json"
+description = "JSON request/response API over the LeekScript toolchain (parse, check, format, run, persistent AIs), shared by the C, Python and WASM bindings (unofficial)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["leekscript", "leekwars", "json", "bindings"]
+categories = ["development-tools", "api-bindings"]
+
+[dependencies]
+leekscript-syntax = { version = "0.1.0", path = "../leekscript-syntax" }
+leekscript-runtime = { version = "0.1.0", path = "../leekscript-runtime" }
+leekscript-host = { version = "0.1.0", path = "../leekscript-host" }
+leekscript-vm = { version = "0.1.0", path = "../leekscript-vm" }
+leekscript-fmt = { version = "0.1.0", path = "../leekscript-fmt", features = ["serde"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

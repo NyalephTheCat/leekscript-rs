@@ -1,0 +1,31 @@
+[package]
+name = "leekscript-py"
+description = "Python bindings (PyO3) of the LeekScript toolchain: parse, check, format, run, persistent AIs (unofficial)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["leekscript", "leekwars", "python", "bindings"]
+categories = ["development-tools", "api-bindings"]
+publish = false
+
+# A Python extension module only: no Rust tests link against libpython, so
+# `cargo test --workspace` needs no Python development files (see docs/bindings.md).
+[lib]
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[features]
+## Build as a Python extension module (libpython symbols resolved by the interpreter at load
+## time). Off by default; maturin turns it on (pyproject.toml).
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+leekscript-json = { version = "0.1.0", path = "../leekscript-json" }
+pyo3 = { version = "0.30", features = ["abi3-py39"] }
+
+[lints]
+workspace = true

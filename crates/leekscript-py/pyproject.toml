@@ -1,0 +1,22 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "leekscript-rs"
+description = "Python bindings of leekscript-rs, an unofficial LeekScript toolchain: parse, check, format, run"
+requires-python = ">=3.9"
+license = "MIT OR Apache-2.0"
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: Implementation :: CPython",
+]
+dynamic = ["version"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.maturin]
+module-name = "leekscript"
+# The extension module leaves libpython symbols to the interpreter; off in plain cargo builds.
+features = ["extension-module"]

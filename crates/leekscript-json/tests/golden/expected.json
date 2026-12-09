@@ -1,0 +1,512 @@
+{
+  "ai_budget": {
+    "ok": {
+      "check": {
+        "diagnostics": [],
+        "files": [
+          "/<snippet>"
+        ],
+        "ok": true,
+        "strict": false,
+        "version": 4
+      },
+      "turns": [
+        {
+          "error": null,
+          "logs": [],
+          "ops": 4,
+          "ram": 0,
+          "result": "1",
+          "trace": null
+        },
+        {
+          "error": {
+            "code": "TOO_MUCH_OPERATIONS",
+            "params": [],
+            "warning": null
+          },
+          "logs": [],
+          "ops": 5000,
+          "ram": 0,
+          "result": null,
+          "trace": "\t▶ AI /<snippet>, line 3\n"
+        },
+        {
+          "error": null,
+          "logs": [],
+          "ops": 3,
+          "ram": 0,
+          "result": "3",
+          "trace": null
+        }
+      ]
+    }
+  },
+  "ai_compile_error": {
+    "ok": {
+      "check": {
+        "diagnostics": [
+          {
+            "code": "UNKNOWN_VARIABLE_OR_FUNCTION",
+            "column": 7,
+            "end": 11,
+            "end_column": 11,
+            "end_line": 1,
+            "file": "/<snippet>",
+            "line": 1,
+            "params": [
+              "nope"
+            ],
+            "severity": "error",
+            "start": 7
+          }
+        ],
+        "files": [
+          "/<snippet>"
+        ],
+        "ok": false,
+        "strict": false,
+        "version": 4
+      },
+      "turns": []
+    }
+  },
+  "ai_turns": {
+    "ok": {
+      "check": {
+        "diagnostics": [],
+        "files": [
+          "/<snippet>"
+        ],
+        "ok": true,
+        "strict": false,
+        "version": 4
+      },
+      "turns": [
+        {
+          "error": null,
+          "logs": [
+            {
+              "color": null,
+              "kind": "console",
+              "level": "standard",
+              "text": "turn 1"
+            }
+          ],
+          "ops": 120,
+          "ram": 0,
+          "result": "10",
+          "trace": null
+        },
+        {
+          "error": null,
+          "logs": [
+            {
+              "color": null,
+              "kind": "console",
+              "level": "standard",
+              "text": "turn 2"
+            }
+          ],
+          "ops": 119,
+          "ram": 0,
+          "result": "20",
+          "trace": null
+        },
+        {
+          "error": null,
+          "logs": [
+            {
+              "color": null,
+              "kind": "console",
+              "level": "standard",
+              "text": "turn 3"
+            }
+          ],
+          "ops": 119,
+          "ram": 0,
+          "result": "30",
+          "trace": null
+        }
+      ]
+    }
+  },
+  "check_bad_version": {
+    "error": {
+      "kind": "bad_request",
+      "message": "version 9 is not between 1 and 5"
+    }
+  },
+  "check_include_error": {
+    "ok": {
+      "diagnostics": [
+        {
+          "code": "UNKNOWN_VARIABLE_OR_FUNCTION",
+          "column": 22,
+          "end": 36,
+          "end_column": 36,
+          "end_line": 1,
+          "file": "lib/u.leek",
+          "line": 1,
+          "params": [
+            "undefinedThing"
+          ],
+          "severity": "error",
+          "start": 22
+        }
+      ],
+      "files": [
+        "main.leek",
+        "lib/u.leek"
+      ],
+      "ok": false,
+      "strict": false,
+      "version": 4
+    }
+  },
+  "check_manifest": {
+    "ok": {
+      "diagnostics": [
+        {
+          "code": "UNKNOWN_VARIABLE_OR_FUNCTION",
+          "column": 31,
+          "end": 35,
+          "end_column": 35,
+          "end_line": 1,
+          "file": "/<snippet>",
+          "line": 1,
+          "params": [
+            "tock"
+          ],
+          "severity": "error",
+          "start": 31
+        },
+        {
+          "code": "INVALID_PARAMETER_COUNT",
+          "column": 22,
+          "end": 26,
+          "end_column": 26,
+          "end_line": 1,
+          "file": "/<snippet>",
+          "line": 1,
+          "params": [],
+          "severity": "error",
+          "start": 22
+        },
+        {
+          "code": "INVALID_PARAMETER_COUNT",
+          "column": 22,
+          "end": 28,
+          "end_column": 28,
+          "end_line": 1,
+          "file": "/<snippet>",
+          "line": 1,
+          "params": [],
+          "severity": "warning",
+          "start": 22
+        }
+      ],
+      "files": [
+        "/<snippet>"
+      ],
+      "ok": false,
+      "strict": false,
+      "version": 4
+    }
+  },
+  "check_unknown": {
+    "ok": {
+      "diagnostics": [
+        {
+          "code": "UNKNOWN_VARIABLE_OR_FUNCTION",
+          "column": 7,
+          "end": 24,
+          "end_column": 10,
+          "end_line": 2,
+          "file": "/<snippet>",
+          "line": 2,
+          "params": [
+            "foo"
+          ],
+          "severity": "error",
+          "start": 21
+        }
+      ],
+      "files": [
+        "/<snippet>"
+      ],
+      "ok": false,
+      "strict": false,
+      "version": 4
+    }
+  },
+  "check_unknown_field": {
+    "error": {
+      "kind": "bad_request",
+      "message": "unknown field `verison`, expected one of `source`, `name`, `files`, `version`, `strict`, `manifest` at line 1 column 30"
+    }
+  },
+  "check_warnings": {
+    "ok": {
+      "diagnostics": [
+        {
+          "code": "UNUSED_VARIABLE",
+          "column": 11,
+          "end": 12,
+          "end_column": 12,
+          "end_line": 1,
+          "file": "/<snippet>",
+          "line": 1,
+          "params": [
+            "a"
+          ],
+          "severity": "warning",
+          "start": 11
+        },
+        {
+          "code": "UNUSED_VARIABLE",
+          "column": 20,
+          "end": 21,
+          "end_column": 21,
+          "end_line": 1,
+          "file": "/<snippet>",
+          "line": 1,
+          "params": [
+            "b"
+          ],
+          "severity": "warning",
+          "start": 20
+        }
+      ],
+      "files": [
+        "/<snippet>"
+      ],
+      "ok": true,
+      "strict": true,
+      "version": 4
+    }
+  },
+  "format_config": {
+    "ok": {
+      "changed": true,
+      "formatted": "function f(x)\n{\n  if (x)\n  {\n    return 1\n  }\n  else\n  {\n    return 2\n  }\n}\n"
+    }
+  },
+  "format_default": {
+    "ok": {
+      "changed": true,
+      "formatted": "var a = 1 + 2 // sum\nif (a > 2) {\n\treturn a\n}\n"
+    }
+  },
+  "format_syntax_error": {
+    "error": {
+      "kind": "failed",
+      "message": "syntax errors (1): not formatted"
+    }
+  },
+  "format_unchanged": {
+    "ok": {
+      "changed": false,
+      "formatted": "return 1\n"
+    }
+  },
+  "parse_includes": {
+    "ok": {
+      "diagnostics": [
+        {
+          "code": "AI_NOT_EXISTING",
+          "column": 0,
+          "end": 45,
+          "end_column": 23,
+          "end_line": 2,
+          "file": "main.leek",
+          "line": 2,
+          "params": [
+            "missing.leek"
+          ],
+          "severity": "error",
+          "start": 22
+        }
+      ],
+      "files": [
+        "main.leek",
+        "lib/u.leek"
+      ],
+      "ok": false,
+      "strict": false,
+      "version": 4
+    }
+  },
+  "parse_ok": {
+    "ok": {
+      "diagnostics": [],
+      "files": [
+        "/<snippet>"
+      ],
+      "ok": true,
+      "strict": false,
+      "version": 4
+    }
+  },
+  "parse_syntax_error": {
+    "ok": {
+      "diagnostics": [
+        {
+          "code": "VAR_NAME_EXPECTED",
+          "column": 4,
+          "end": 5,
+          "end_column": 5,
+          "end_line": 1,
+          "file": "/<snippet>",
+          "line": 1,
+          "params": [],
+          "severity": "error",
+          "start": 4
+        }
+      ],
+      "files": [
+        "/<snippet>"
+      ],
+      "ok": false,
+      "strict": false,
+      "version": 4
+    }
+  },
+  "parse_version_pragma": {
+    "ok": {
+      "diagnostics": [],
+      "files": [
+        "/<snippet>"
+      ],
+      "ok": true,
+      "strict": true,
+      "version": 4
+    }
+  },
+  "run_compile_error": {
+    "ok": {
+      "diagnostics": [
+        {
+          "code": "UNCOMPLETE_EXPRESSION",
+          "column": 7,
+          "end": 8,
+          "end_column": 8,
+          "end_line": 1,
+          "file": "/<snippet>",
+          "line": 1,
+          "params": [],
+          "severity": "error",
+          "start": 7
+        }
+      ],
+      "error": null,
+      "logs": [],
+      "ops": 0,
+      "ram": 0,
+      "result": null
+    }
+  },
+  "run_logs": {
+    "ok": {
+      "diagnostics": [],
+      "error": null,
+      "logs": [
+        {
+          "color": null,
+          "kind": "console",
+          "level": "standard",
+          "text": "hello"
+        },
+        {
+          "color": null,
+          "kind": "console",
+          "level": "warning",
+          "text": "careful"
+        },
+        {
+          "color": null,
+          "kind": "console",
+          "level": "error",
+          "text": "bad"
+        },
+        {
+          "color": 16711680,
+          "kind": "console",
+          "level": "standard",
+          "text": "red"
+        }
+      ],
+      "ops": 425,
+      "ram": 0,
+      "result": "1024"
+    }
+  },
+  "run_manifest_constant": {
+    "ok": {
+      "diagnostics": [],
+      "error": null,
+      "logs": [],
+      "ops": 2,
+      "ram": 0,
+      "result": "42"
+    }
+  },
+  "run_random_seed": {
+    "ok": {
+      "diagnostics": [],
+      "error": null,
+      "logs": [],
+      "ops": 9,
+      "ram": 13,
+      "result": "[0.7275636800328681, 248]"
+    }
+  },
+  "run_result": {
+    "ok": {
+      "diagnostics": [],
+      "error": null,
+      "logs": [],
+      "ops": 13,
+      "ram": 14,
+      "result": "[1, 2, 3]"
+    }
+  },
+  "run_runtime_error": {
+    "ok": {
+      "diagnostics": [],
+      "error": {
+        "code": "STACKOVERFLOW",
+        "params": [],
+        "warning": null
+      },
+      "logs": [],
+      "ops": 100,
+      "ram": 0,
+      "result": null
+    }
+  },
+  "run_too_many_ops": {
+    "ok": {
+      "diagnostics": [],
+      "error": {
+        "code": "TOO_MUCH_OPERATIONS",
+        "params": [],
+        "warning": null
+      },
+      "logs": [],
+      "ops": 10000,
+      "ram": 0,
+      "result": null
+    }
+  },
+  "run_version_1": {
+    "ok": {
+      "diagnostics": [],
+      "error": null,
+      "logs": [],
+      "ops": 50,
+      "ram": 60,
+      "result": "[[1, 2], 3,5]"
+    }
+  }
+}
