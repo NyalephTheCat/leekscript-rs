@@ -1,0 +1,34 @@
+[package]
+name = "leekscript-jit"
+description = "Cranelift JIT for LeekScript: native function bodies with the reference interpreter's exact results, errors, operation counts and RAM accounting (unofficial)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["leekscript", "leekwars", "jit", "cranelift"]
+categories = ["compilers"]
+
+[dependencies]
+leekscript-vm = { version = "0.1.0", path = "../leekscript-vm" }
+leekscript-runtime = { version = "0.1.0", path = "../leekscript-runtime" }
+leekscript-host = { version = "0.1.0", path = "../leekscript-host" }
+cranelift-codegen = "0.138"
+cranelift-frontend = "0.138"
+cranelift-jit = "0.138"
+cranelift-module = "0.138"
+cranelift-native = "0.138"
+
+[dev-dependencies]
+leekscript-syntax = { version = "0.1.0", path = "../leekscript-syntax" }
+serde_json.workspace = true
+
+# Decision D-036: `unsafe` is allowed in this crate only (calling generated code and the
+# runtime helpers it calls back), each block justified by a `// SAFETY:` comment.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

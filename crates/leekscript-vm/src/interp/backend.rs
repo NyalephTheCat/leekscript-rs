@@ -1,0 +1,831 @@
+//! Support for compiling backends: a [`Backend`] runs function bodies in place of the
+//! interpreter, through the operations of a [`Body`].
+//!
+//! A compiled body works on the interpreter's own activation record and state: the
+//! interpreter still performs calls (entry charges, argument conversions, call depth and
+//! `STACKOVERFLOW`, traces) and only hands the execution of the statements of a body to the
+//! backend. The [`Body`] exposes the evaluation steps of the interpreter one node at a time,
+//! on *value temporaries* numbered by the backend: every operation takes its operands out of
+//! their temporaries and stores its result into a destination temporary ([`NO_TEMP`] drops
+//! it), so that values live exactly as long as in the interpreter (RAM accounting follows the
+//! drops). Anything the backend does not compile can be handed back whole ([`Body::eval`],
+//! [`Body::exec`]).
+//!
+//! The operation counter can be charged inline through the pointers of
+//! [`leekscript_runtime::Ops::raw_parts`]; a compiled body must charge exactly where the
+//! interpreter does (operations spec §2, the charges carried by the [`crate::ir`]).
+
+use super::*;
+
+/// The destination "no temporary": the result is dropped at once.
+pub const NO_TEMP: u32 = u32::MAX;
+
+/// The inline cache of an instance field read: the instance's class, the reading class and
+/// the field's layout index of the last successful read.
+pub type MemberCache = std::cell::Cell<Option<(ClassIdx, Option<ClassIdx>, usize)>>;
+
+/// The object operand of a member or element read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operand {
+    /// Taken from a temporary.
+    Temp(u32),
+    /// Read in place from a temporary (left there).
+    Borrow(u32),
+    /// `this`.
+    This,
+}
+
+/// [`Body::peek`] tag of `null`.
+pub const TAG_NULL: i32 = 0;
+/// [`Body::peek`] tag of a boolean (bits 0 or 1).
+pub const TAG_BOOL: i32 = 1;
+/// [`Body::peek`] tag of an integer (its bits).
+pub const TAG_INT: i32 = 2;
+/// [`Body::peek`] tag of a real (its IEEE bits).
+pub const TAG_REAL: i32 = 3;
+/// [`Body::peek`] tag of any other value (bits 0).
+pub const TAG_REF: i32 = 4;
+
+/// A compiling backend attached to an [`crate::Ai`].
+pub trait Backend {
+    /// Whether the body of function `func` is compiled (else it is interpreted).
+    fn compiled(&self, func: FuncIdx) -> bool;
+
+    /// Runs the compiled body of `func` on `body` (the frame holds the parameters).
+    fn run(&self, func: FuncIdx, body: &mut Body<'_, '_, '_>) -> Result<Exit, RuntimeError>;
+}
+
+/// How a compiled body ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exit {
+    /// The end of the body was reached (or a `break` / `continue` outside of any loop).
+    End,
+    /// A `return` (or the main block's final expression): the value was stored with
+    /// [`Body::ret`].
+    Return,
+}
+
+/// How a statement handed to the interpreter ([`Body::exec`]) ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// Normally.
+    Normal,
+    /// With a `break` for the enclosing loop.
+    Break,
+    /// With a `continue` for the enclosing loop.
+    Continue,
+    /// With a `return` (the value is stored as by [`Body::ret`]).
+    Return,
+}
+
+/// One running compiled body: the interpreter, the activation record, the value
+/// temporaries, the `for … in` walks in progress and the returned value.
+pub struct Body<'a, 'p, 'h> {
+    vm: &'a mut Vm<'p, 'h>,
+    frame: &'a mut Frame,
+    /// Value temporaries (all null between uses; only the first `used` are in use).
+    temps: Vec<Value>,
+    used: usize,
+    /// Walks in progress, with the key of the current element when the loop has no key
+    /// variable (the interpreter keeps it alive for the whole iteration).
+    iters: Vec<(ForIter, Value)>,
+    ret: Value,
+    error: Option<RuntimeError>,
+}
+
+impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
+    pub(crate) fn new(vm: &'a mut Vm<'p, 'h>, frame: &'a mut Frame) -> Self {
+        let (temps, iters) = vm.s.temp_pool.pop().unwrap_or_default();
+        Body {
+            vm,
+            frame,
+            temps,
+            used: 0,
+            iters,
+            ret: Value::Null,
+            error: None,
+        }
+    }
+
+    /// Drops the temporaries and the walks (in that order), then returns the returned value.
+    pub(crate) fn finish(mut self) -> Value {
+        for t in &mut self.temps[..self.used] {
+            if !t.is_null() {
+                *t = Value::Null;
+            }
+        }
+        for w in &mut self.iters {
+            if !matches!(w.0, ForIter::Done) || !w.1.is_null() {
+                *w = (ForIter::Done, Value::Null);
+            }
+        }
+        let temps = std::mem::take(&mut self.temps);
+        let iters = std::mem::take(&mut self.iters);
+        if self.vm.s.temp_pool.len() < 64 {
+            self.vm.s.temp_pool.push((temps, iters));
+        }
+        std::mem::take(&mut self.ret)
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Bookkeeping
+
+    /// Makes room for `temps` value temporaries and `iters` `for … in` walks.
+    pub fn reserve(&mut self, temps: usize, iters: usize) {
+        self.used = temps;
+        if self.temps.len() < temps {
+            self.temps.resize(temps, Value::Null);
+        }
+        if self.iters.len() < iters {
+            self.iters
+                .resize_with(iters, || (ForIter::Done, Value::Null));
+        }
+    }
+
+    /// Records the error that ends the body (taken by [`Body::take_error`]).
+    pub fn set_error(&mut self, e: RuntimeError) {
+        self.error = Some(e);
+    }
+
+    /// The recorded error (an unknown error if none was recorded).
+    pub fn take_error(&mut self) -> RuntimeError {
+        self.error.take().unwrap_or_else(|| {
+            RuntimeError::with_params(ErrorCode::UnknownError, vec!["jit".to_owned()])
+        })
+    }
+
+    /// The operation counter (for its [`leekscript_runtime::Ops::raw_parts`]).
+    pub fn ops(&self) -> &leekscript_runtime::Ops {
+        &self.vm.s.ctx.ops
+    }
+
+    /// The position of the running statement as last recorded (file, line).
+    pub fn current_line(&self) -> (u32, u32) {
+        self.vm.s.lines.last().copied().unwrap_or((0, 0))
+    }
+
+    /// Position of the running statement ([`Stmt::Line`]).
+    pub fn line(&mut self, file: u32, line: u32) {
+        if let Some(top) = self.vm.s.lines.last_mut() {
+            *top = (file, line);
+        }
+    }
+
+    #[inline]
+    fn take(&mut self, t: u32) -> Value {
+        match self.temps.get_mut(t as usize) {
+            Some(v) => std::mem::take(v),
+            None => Value::Null,
+        }
+    }
+
+    #[inline]
+    fn put(&mut self, dst: u32, v: Value) {
+        if let Some(slot) = self.temps.get_mut(dst as usize) {
+            // Temporaries are null when free: only drop when that does not hold.
+            match std::mem::replace(slot, v) {
+                Value::Null => {}
+                old => drop(old),
+            }
+        }
+    }
+
+    /// Moves temporary `src` into `dst`.
+    pub fn mov(&mut self, src: u32, dst: u32) {
+        let v = self.take(src);
+        self.put(dst, v);
+    }
+
+    /// The kind of the value in temporary `t` (`TAG_*`) and, for a scalar, its bits.
+    pub fn peek(&self, t: u32) -> (i32, i64) {
+        match self.temps.get(t as usize) {
+            None | Some(Value::Null) => (TAG_NULL, 0),
+            Some(Value::Bool(b)) => (TAG_BOOL, i64::from(*b)),
+            Some(Value::Int(i)) => (TAG_INT, *i),
+            Some(Value::Real(r)) => (TAG_REAL, r.to_bits() as i64),
+            Some(_) => (TAG_REF, 0),
+        }
+    }
+
+    /// Copies temporary `src` into `dst`.
+    pub fn clone_temp(&mut self, src: u32, dst: u32) {
+        let v = self.temps.get(src as usize).cloned().unwrap_or_default();
+        self.put(dst, v);
+    }
+
+    /// The value of a typed local declared without initialiser (`conv` its type), into
+    /// `dst`.
+    pub fn default_value(&mut self, conv: &Conv, dst: u32) -> Result<(), RuntimeError> {
+        let v = self.vm.type_default(conv, true)?;
+        self.put(dst, v);
+        Ok(())
+    }
+
+    /// Moves the value of frame slot `slot` (a plain local the backend keeps itself) into
+    /// temporary `dst`.
+    pub fn load_slot(&mut self, slot: usize, dst: u32) {
+        let v = std::mem::replace(&mut self.frame.slots[slot], Slot::Val(Value::Null)).get();
+        self.put(dst, v);
+    }
+
+    /// Moves temporary `t` back into frame slot `slot` (at the end of the body, so that the
+    /// value is dropped with the frame as in the interpreter).
+    pub fn restore_slot(&mut self, slot: usize, t: u32) {
+        let v = self.take(t);
+        self.frame.slots[slot] = Slot::Val(v);
+    }
+
+    /// `x op= v` on an untyped plain local whose value is in temporary `told` (the right
+    /// operand in `tv`): the stored value, into `dst`.
+    pub fn compound_value(
+        &mut self,
+        op: AssignOp,
+        told: u32,
+        tv: u32,
+        dst: u32,
+    ) -> Result<(), RuntimeError> {
+        let old = self.take(told);
+        let v = self.take(tv);
+        let in_place = if self.vm.s.v1 {
+            matches!(old, Value::Legacy(_))
+        } else {
+            true
+        };
+        let r = self.vm.compute(op, &old, &v, in_place)?;
+        let r = match (op, r) {
+            (AssignOp::Div, Value::Int(i)) => Value::Real(i as f64),
+            (_, r) => r,
+        };
+        self.put(dst, r);
+        Ok(())
+    }
+
+    /// `x++` and the other forms on an untyped plain local whose value is in temporary `t`
+    /// (updated in place); the expression's value into `dst`.
+    pub fn incdec_temp(
+        &mut self,
+        t: u32,
+        inc: bool,
+        prefix: bool,
+        dst: u32,
+    ) -> Result<(), RuntimeError> {
+        let one = Value::Int(1);
+        let old = self.temps.get(t as usize).cloned().unwrap_or_default();
+        let new = if inc {
+            operators::add(self.vm, &old, &one)?
+        } else {
+            operators::sub(&mut self.vm.s.ctx, &old, &one)?
+        };
+        self.put(t, new.clone());
+        let r = if prefix {
+            new
+        } else if inc {
+            operators::sub(&mut self.vm.s.ctx, &new, &one)?
+        } else {
+            operators::add(self.vm, &new, &one)?
+        };
+        self.put(dst, r);
+        drop(old);
+        Ok(())
+    }
+
+    /// Drops temporary `t`.
+    pub fn drop_temp(&mut self, t: u32) {
+        let v = self.take(t);
+        drop(v);
+    }
+
+    /// Stores the returned value (taken from temporary `t`).
+    pub fn ret(&mut self, t: u32) {
+        self.ret = self.take(t);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Scalars
+
+    /// Stores an integer into `dst`.
+    pub fn box_int(&mut self, dst: u32, i: i64) {
+        self.put(dst, Value::Int(i));
+    }
+
+    /// Stores a real into `dst`.
+    pub fn box_real(&mut self, dst: u32, r: f64) {
+        self.put(dst, Value::Real(r));
+    }
+
+    /// Stores a boolean into `dst`.
+    pub fn box_bool(&mut self, dst: u32, b: bool) {
+        self.put(dst, Value::Bool(b));
+    }
+
+    /// The integer in frame slot `slot` (0 if it is not an integer).
+    pub fn int_slot(&self, slot: usize) -> i64 {
+        match self.frame.slots[slot].get() {
+            Value::Int(i) => i,
+            _ => 0,
+        }
+    }
+
+    /// The real in frame slot `slot` (0 if it is not a real).
+    pub fn real_slot(&self, slot: usize) -> f64 {
+        match self.frame.slots[slot].get() {
+            Value::Real(r) => r,
+            _ => 0.0,
+        }
+    }
+
+    /// The boolean in frame slot `slot`.
+    pub fn bool_slot(&self, slot: usize) -> bool {
+        matches!(self.frame.slots[slot].get(), Value::Bool(true))
+    }
+
+    /// Truthiness of temporary `t` (left in place).
+    pub fn truthy(&self, t: u32) -> bool {
+        self.temps.get(t as usize).is_some_and(truthy)
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Whole nodes
+
+    /// Evaluates `e` with the interpreter into `dst`.
+    pub fn eval(&mut self, e: &Expr, dst: u32) -> Result<(), RuntimeError> {
+        let v = self.vm.eval(e, self.frame)?;
+        self.put(dst, v);
+        Ok(())
+    }
+
+    /// Executes `s` with the interpreter.
+    pub fn exec(&mut self, s: &Stmt) -> Result<Step, RuntimeError> {
+        Ok(match self.vm.exec(s, self.frame)? {
+            Flow::Normal => Step::Normal,
+            Flow::Break => Step::Break,
+            Flow::Continue => Step::Continue,
+            Flow::Return(v) => {
+                self.ret = v;
+                Step::Return
+            }
+        })
+    }
+
+    /// Reads frame slot `slot` (plain or boxed) into `dst`.
+    pub fn local(&mut self, slot: usize, dst: u32) {
+        let v = self.frame.slots[slot].get();
+        self.put(dst, v);
+    }
+
+    /// Reads global `g` into `dst`.
+    pub fn global(&mut self, g: usize, dst: u32) {
+        let v = self.vm.s.globals[g].clone();
+        self.put(dst, v);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Operators and conversions
+
+    /// The step of a node with one operand already evaluated into `t`: unary operators,
+    /// conversions (`Cast`, `As`, `CheckElem`, `NonNull`, `Unbox`, `Low64`), `Required`,
+    /// `Left` and member reads.
+    pub fn post1(&mut self, e: &Expr, t: u32, dst: u32) -> Result<(), RuntimeError> {
+        let v = self.take(t);
+        let vm = &mut *self.vm;
+        let r = match e {
+            Expr::Unary(op, _) => match op {
+                UnOp::Neg => operators::neg(&mut vm.s.ctx, &v)?,
+                UnOp::Not => operators::not(&v),
+                UnOp::BitNot => operators::bit_not(&mut vm.s.ctx, &v)?,
+            },
+            Expr::Required(_) => match v {
+                Value::Null => {
+                    return Err(RuntimeError::with_params(
+                        ErrorCode::UnknownField,
+                        vec!["null".into()],
+                    ));
+                }
+                v => v,
+            },
+            Expr::Member(_, n, optional) => {
+                if *optional && v.is_null() {
+                    Value::Null
+                } else {
+                    vm.get_member(&v, n, self.frame.class)?
+                }
+            }
+            Expr::Cast(_, conv) => vm.convert(v, conv)?,
+            Expr::Low64(_) => match v {
+                Value::Big(b) => Value::Int(convert::big_low64(&b.value)),
+                v => v,
+            },
+            Expr::Unbox(_, conv) => vm.unbox(v, conv)?,
+            Expr::As(_, conv) => vm.convert_at(v, conv, CAST_SITE)?,
+            Expr::CheckElem(_, conv) => vm.convert_elem(v, conv)?,
+            Expr::NonNull(_, conv) => {
+                if v.is_null() && !conv.is_none() {
+                    let t = match conv {
+                        Conv::Int(_) => "integer",
+                        _ => "real",
+                    };
+                    return Err(RuntimeError::with_params(
+                        ErrorCode::ImpossibleCast,
+                        vec!["null".into(), t.into()],
+                    ));
+                }
+                v
+            }
+            _ => v,
+        };
+        self.put(dst, r);
+        Ok(())
+    }
+
+    /// Converts temporary `t` with `conv` (typed-slot conversion) into `dst`.
+    pub fn convert(&mut self, t: u32, conv: &Conv, dst: u32) -> Result<(), RuntimeError> {
+        let v = self.take(t);
+        let r = self.vm.convert(v, conv)?;
+        self.put(dst, r);
+        Ok(())
+    }
+
+    /// `a op b` on temporaries `ta` and `tb`, into `dst`.
+    pub fn binary(&mut self, op: BinOp, ta: u32, tb: u32, dst: u32) -> Result<(), RuntimeError> {
+        let a = self.take(ta);
+        let b = self.take(tb);
+        let r = self.vm.binary(op, &a, &b)?;
+        self.put(dst, r);
+        Ok(())
+    }
+
+    /// `a op b` for an operator yielding a boolean (comparisons, equalities, `xor`, `in`,
+    /// `instanceof`).
+    pub fn binary_bool(&mut self, op: BinOp, ta: u32, tb: u32) -> Result<bool, RuntimeError> {
+        let a = self.take(ta);
+        let b = self.take(tb);
+        Ok(matches!(self.vm.binary(op, &a, &b)?, Value::Bool(true)))
+    }
+
+    fn operand_value(&mut self, src: Operand) -> Option<Value> {
+        match src {
+            Operand::Temp(t) => Some(self.take(t)),
+            _ => None,
+        }
+    }
+
+    /// `o.name` (an [`Expr::Member`] node) on operand `src`, into `dst`, with the inline
+    /// cache `cache` of the node for instance fields.
+    pub fn member(
+        &mut self,
+        e: &Expr,
+        src: Operand,
+        dst: u32,
+        cache: &MemberCache,
+    ) -> Result<(), RuntimeError> {
+        let Expr::Member(_, name, optional) = e else {
+            return Ok(());
+        };
+        let owned = self.operand_value(src);
+        let o: &Value = match (src, &owned) {
+            (_, Some(v)) => v,
+            (Operand::Borrow(t), _) => self.temps.get(t as usize).unwrap_or(&Value::Null),
+            _ => &self.frame.this,
+        };
+        let from = self.frame.class;
+        let v = if let Value::Instance(inst) = o
+            && let Some(ci) = Vm::class_idx(&inst.class)
+        {
+            match cache.get() {
+                Some((c, f, k)) if c == ci && f == from => inst.get(k).unwrap_or_default(),
+                _ => match self.vm.visible_field(ci, inst, name, from) {
+                    Some(k) => {
+                        cache.set(Some((ci, from, k)));
+                        inst.get(k).unwrap_or_default()
+                    }
+                    None => self.vm.get_member(o, name, from)?,
+                },
+            }
+        } else if *optional && o.is_null() {
+            Value::Null
+        } else {
+            self.vm.get_member(o, name, from)?
+        };
+        drop(owned);
+        self.put(dst, v);
+        Ok(())
+    }
+
+    /// `o[k]` (an [`Expr::Index`] node) on operand `src` and the key in temporary `tk` (or
+    /// the integer `int_key`), into `dst`.
+    pub fn index_of(
+        &mut self,
+        e: &Expr,
+        src: Operand,
+        tk: u32,
+        int_key: Option<i64>,
+        dst: u32,
+    ) -> Result<(), RuntimeError> {
+        let owned = self.operand_value(src);
+        let k = match int_key {
+            Some(i) => Value::Int(i),
+            None => self.take(tk),
+        };
+        let o: &Value = match (src, &owned) {
+            (_, Some(v)) => v,
+            (Operand::Borrow(t), _) => self.temps.get(t as usize).unwrap_or(&Value::Null),
+            _ => &self.frame.this,
+        };
+        let v = self.vm.index_get(o, &k, self.frame.class)?;
+        let v = match e {
+            Expr::Index(_, _, _, check) if !check.is_none() => self.vm.read_cast(v, check)?,
+            _ => v,
+        };
+        drop(owned);
+        drop(k);
+        self.put(dst, v);
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Literals
+
+    /// An array literal (a legacy one when `legacy`) of the `n` temporaries from `t0`.
+    pub fn array(&mut self, t0: u32, n: u32, legacy: bool, dst: u32) -> Result<(), RuntimeError> {
+        let vs: Vec<Value> = (t0..t0 + n).map(|t| self.take(t)).collect();
+        let v = if legacy {
+            Value::Legacy(legacy::literal(&mut self.vm.s.ctx, vs)?)
+        } else {
+            let ram = self.vm.s.ctx.ram.clone();
+            Value::Array(Array::from_vec(&ram, vs)?)
+        };
+        self.put(dst, v);
+        Ok(())
+    }
+
+    /// A legacy key/value literal of the `n` (key, value) temporary pairs from `t0`.
+    pub fn legacy_map(&mut self, t0: u32, n: u32, dst: u32) -> Result<(), RuntimeError> {
+        let mut vs = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            let k = self.take(t0 + 2 * i);
+            let v = self.take(t0 + 2 * i + 1);
+            vs.push((k, v));
+        }
+        let v = Value::Legacy(legacy::literal_entries(&mut self.vm.s.ctx, vs)?);
+        self.put(dst, v);
+        Ok(())
+    }
+
+    /// An empty map (a map literal before its entries) into `dst`.
+    pub fn map_new(&mut self, dst: u32) -> Result<(), RuntimeError> {
+        let ram = self.vm.s.ctx.ram.clone();
+        let m = Map::new(&ram)?;
+        self.put(dst, Value::Map(m));
+        Ok(())
+    }
+
+    /// Inserts an entry of a map literal.
+    pub fn map_insert(&mut self, tm: u32, tk: u32, tv: u32) -> Result<(), RuntimeError> {
+        let k = self.take(tk);
+        let v = self.take(tv);
+        if let Some(Value::Map(m)) = self.temps.get(tm as usize) {
+            m.insert(k, v)?;
+        }
+        Ok(())
+    }
+
+    /// An empty object (an object literal before its fields) into `dst`.
+    pub fn object_new(&mut self, dst: u32) -> Result<(), RuntimeError> {
+        let ram = self.vm.s.ctx.ram.clone();
+        let o = Object::new(&ram)?;
+        self.put(dst, Value::Object(o));
+        Ok(())
+    }
+
+    /// Sets field `name` of an object literal (its charge is the backend's).
+    pub fn object_set(&mut self, to: u32, name: &str, tv: u32) -> Result<(), RuntimeError> {
+        let v = self.take(tv);
+        if let Some(Value::Object(o)) = self.temps.get(to as usize) {
+            o.set(LStr::from(name), v)?;
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Calls
+
+    /// A call once its parts are evaluated (versions 2+): `pre` holds the called value, the
+    /// receiver (not null for `?.`) or the object, `pre2` the key of `o[k](…)` ([`NO_TEMP`]
+    /// when unused); the `n` arguments are in the temporaries from `t0`.
+    pub fn call(
+        &mut self,
+        callee: &Callee,
+        pre: u32,
+        pre2: u32,
+        t0: u32,
+        n: u32,
+        dst: u32,
+    ) -> Result<(), RuntimeError> {
+        let a = self.take(pre);
+        let b = self.take(pre2);
+        let args: Vec<Value> = (t0..t0 + n).map(|t| self.take(t)).collect();
+        let v = self.vm.call_dispatch(callee, a, b, args, self.frame)?;
+        self.put(dst, v);
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Places
+
+    /// Stores temporary `t` into a variable, global, `this` field or static field place;
+    /// the stored value goes to `dst`.
+    pub fn write(&mut self, p: &Place, t: u32, dst: u32) -> Result<(), RuntimeError> {
+        let v = self.take(t);
+        let r = self.vm.write_simple(p, self.frame, v)?;
+        self.put(dst, r);
+        Ok(())
+    }
+
+    fn place_key(&mut self, p: &Place, tk: u32) -> Value {
+        match p {
+            Place::Member(_, n) => Value::from(n.as_str()),
+            _ => self.take(tk),
+        }
+    }
+
+    /// `o[k] = v` / `o.name = v` (the key temporary is unused for a member).
+    pub fn write_obj(
+        &mut self,
+        p: &Place,
+        to: u32,
+        tk: u32,
+        tv: u32,
+        dst: u32,
+    ) -> Result<(), RuntimeError> {
+        let o = self.take(to);
+        let k = self.place_key(p, tk);
+        let v = self.take(tv);
+        let r = self.vm.write_obj(p, &o, &k, v, self.frame.class)?;
+        self.put(dst, r);
+        Ok(())
+    }
+
+    /// The current value of the target of a compound assignment (variable, global, field,
+    /// static field), into `dst`.
+    pub fn compound_old(&mut self, op: AssignOp, p: &Place, dst: u32) -> Result<(), RuntimeError> {
+        let v = self.vm.compound_old(op, p, self.frame)?;
+        self.put(dst, v);
+        Ok(())
+    }
+
+    /// Completes a compound assignment begun by [`Body::compound_old`].
+    pub fn compound_finish(
+        &mut self,
+        op: AssignOp,
+        p: &Place,
+        told: u32,
+        tv: u32,
+        dst: u32,
+    ) -> Result<(), RuntimeError> {
+        let old = self.take(told);
+        let v = self.take(tv);
+        let r = self.vm.compound_finish(op, p, old, v, self.frame)?;
+        self.put(dst, r);
+        Ok(())
+    }
+
+    /// `o[k] op= v` / `o.name op= v`.
+    pub fn compound_obj(
+        &mut self,
+        op: AssignOp,
+        p: &Place,
+        to: u32,
+        tk: u32,
+        tv: u32,
+        dst: u32,
+    ) -> Result<(), RuntimeError> {
+        let o = self.take(to);
+        let k = self.place_key(p, tk);
+        let v = self.take(tv);
+        let r = self.vm.compound_obj(op, p, o, k, v, self.frame)?;
+        self.put(dst, r);
+        Ok(())
+    }
+
+    /// `o[k]++` and the other forms (an [`Expr::IncDec`] on an element or member).
+    pub fn incdec_obj(&mut self, e: &Expr, to: u32, tk: u32, dst: u32) -> Result<(), RuntimeError> {
+        let Expr::IncDec { place, inc, prefix } = e else {
+            return Ok(());
+        };
+        let o = self.take(to);
+        let k = self.place_key(place, tk);
+        let r = self.vm.incdec_obj(place, o, k, *inc, *prefix, self.frame)?;
+        self.put(dst, r);
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Statements
+
+    /// Completes the declaration `s` of a plain (not captured) local: converts the
+    /// initialiser's value in temporary `t` (or makes the default value) and stores it.
+    pub fn decl(&mut self, s: &Stmt, t: u32) -> Result<(), RuntimeError> {
+        let Stmt::Decl {
+            slot, init, conv, ..
+        } = s
+        else {
+            return Ok(());
+        };
+        let v = match init {
+            Some(_) => {
+                let v = self.take(t);
+                self.vm.convert(v, conv)?
+            }
+            None => self.vm.type_default(conv, true)?,
+        };
+        self.frame.slots[*slot] = Slot::Val(v);
+        Ok(())
+    }
+
+    /// Whether `global g = …` (global `index`) runs now: true the first time only.
+    pub fn global_begin(&mut self, index: usize) -> bool {
+        if self.vm.s.globals_init[index] {
+            return false;
+        }
+        self.vm.s.globals_init[index] = true;
+        true
+    }
+
+    /// Completes `global g = …` (statement `s`) with the initialiser's value in `t`.
+    pub fn global_set(&mut self, s: &Stmt, t: u32) -> Result<(), RuntimeError> {
+        let Stmt::Global {
+            index, init, conv, ..
+        } = s
+        else {
+            return Ok(());
+        };
+        let v = match init {
+            Some(_) => {
+                let v = self.take(t);
+                self.vm.convert(v, conv)?
+            }
+            None => self.vm.type_default(conv, true)?,
+        };
+        self.vm.s.globals[*index] = v;
+        Ok(())
+    }
+
+    /// Starts the `for … in` statement `s` on the iterated value in temporary `t`, as walk
+    /// `it`: false when there is nothing to walk (a non-iterable value is logged, or skipped
+    /// in v1). Creates the cells of captured loop variables and charges the declarations.
+    pub fn iter_start(&mut self, s: &Stmt, t: u32, it: u32) -> Result<bool, RuntimeError> {
+        let Stmt::ForIn {
+            decl_cost,
+            fresh_boxes,
+            ..
+        } = s
+        else {
+            return Ok(false);
+        };
+        let c = self.take(t);
+        let iterable_ok = matches!(
+            c,
+            Value::Array(_) | Value::Map(_) | Value::Set(_) | Value::Interval(_) | Value::Legacy(_)
+        );
+        if !iterable_ok && self.vm.s.v1 {
+            return Ok(false);
+        }
+        if !iterable_ok {
+            log_error(self.vm, ErrorCode::NotIterable, std::slice::from_ref(&c))?;
+            return Ok(false);
+        }
+        for &slot in fresh_boxes {
+            self.frame.slots[slot] = Slot::Cell(Rc::new(RefCell::new(Value::Null)));
+        }
+        self.vm.s.ctx.charge(*decl_cost)?;
+        self.iters[it as usize] = (ForIter::new(c), Value::Null);
+        Ok(true)
+    }
+
+    /// The next element of walk `it`: its key into `tk`, its value into `tv`; false at the
+    /// end. The key is dropped by the next step when `tk` is [`NO_TEMP`] (as the
+    /// interpreter keeps it for the whole iteration).
+    pub fn iter_next(&mut self, it: u32, tk: u32, tv: u32) -> Result<bool, RuntimeError> {
+        let walk = &mut self.iters[it as usize];
+        walk.1 = Value::Null;
+        match walk.0.next()? {
+            Some((k, v)) => {
+                if tk == NO_TEMP {
+                    walk.1 = k;
+                } else {
+                    self.put(tk, k);
+                }
+                self.put(tv, v);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Ends walk `it` (drops the iterated value).
+    pub fn iter_end(&mut self, it: u32) {
+        let walk = &mut self.iters[it as usize];
+        walk.1 = Value::Null;
+        walk.0 = ForIter::Done;
+    }
+}

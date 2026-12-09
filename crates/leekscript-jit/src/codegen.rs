@@ -1,0 +1,2980 @@
+//! Translation of IR function bodies to Cranelift IR.
+//!
+//! A compiled body has the signature `fn(body: *mut Body, counter: *mut i64, limit: *mut i64)
+//! -> i32` and returns 0 at the end of the body, 3 after a `return` (value stored in the
+//! body) and 4 after an error (recorded in the body).
+//!
+//! Values are represented three ways at compile time:
+//!
+//! * static scalars (integer, real, boolean) in machine registers, when the analysis proves
+//!   the kind ([`crate::analysis::kind`]) — including the *native* slots;
+//! * dynamic values: a run-time tag (`TAG_*` of `leekscript_vm`) and 64 bits in registers,
+//!   the value itself living in a value temporary of the body only when it is not a scalar
+//!   (or when a helper produced it). Untyped plain locals out of the interpreter's reach are
+//!   kept this way (*dynamic* slots): reading or writing a scalar costs no call;
+//! * values in the interpreter's frame (captured variables, slots a node handed to the
+//!   interpreter can reach), read and written by helpers.
+//!
+//! Native: control flow, the static charges (inline add to the counter and limit check where
+//! the interpreter checks), the statement position, scalar and dynamic slots, the integer,
+//! real and boolean operators and comparisons whenever the operands' tags are scalar,
+//! truthiness, `null` tests. Through helpers, one node at a time: everything else (the
+//! interpreter's own operations on value temporaries). Handed whole to the interpreter: the
+//! nodes of [`crate::analysis::expr_fallback`] and [`crate::analysis::stmt_fallback`].
+
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::{
+    AbiParam, Block, FuncRef, InstBuilder, MemFlagsData, Signature, StackSlotData, StackSlotKind,
+    UserFuncName, Value, types,
+};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+use cranelift_jit::{JITBuilder, JITModule};
+use cranelift_module::{FuncId, Linkage, Module, ModuleError};
+
+use leekscript_runtime::Value as LsValue;
+use leekscript_vm::ir::{BinOp, Callee, Conv, Expr, FuncIdx, Place, Program, Stmt, UnOp};
+use leekscript_vm::{MemberCache, NO_TEMP, TAG_BOOL, TAG_INT, TAG_NULL, TAG_REAL, TAG_REF};
+
+use crate::analysis::{self, Facts, Kind};
+use crate::helpers as h;
+
+/// Tag returned by a helper that failed.
+const TAG_ERR: i64 = 5;
+
+/// Native code statistics (IR nodes by how they are executed).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Coverage {
+    /// Nodes executed natively (no call, at least on their fast path).
+    pub native: usize,
+    /// Nodes executed by a runtime helper (one node at a time).
+    pub helper: usize,
+    /// Nodes handed to the interpreter (with their whole subtree).
+    pub interpreted: usize,
+}
+
+impl Coverage {
+    pub(crate) fn add(&mut self, o: &Coverage) {
+        self.native += o.native;
+        self.helper += o.helper;
+        self.interpreted += o.interpreted;
+    }
+}
+
+/// The helpers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(usize)]
+enum H {
+    Line,
+    GetLine,
+    Fail,
+    Eval,
+    Exec,
+    Local,
+    Global,
+    LoadSlot,
+    StoreSlot,
+    Clone,
+    BoxInt,
+    BoxReal,
+    BoxBool,
+    BoxDyn,
+    IntSlot,
+    RealSlot,
+    BoolSlot,
+    Truthy,
+    Drop,
+    Mov,
+    Ret,
+    Post1,
+    Default,
+    Convert,
+    Binary,
+    BinaryBool,
+    Member,
+    IndexOf,
+    Array,
+    LegacyMap,
+    MapNew,
+    MapInsert,
+    ObjectNew,
+    ObjectSet,
+    Call,
+    Write,
+    WriteObj,
+    CompoundOld,
+    CompoundFinish,
+    CompoundObj,
+    CompoundDyn,
+    IncDecObj,
+    IncDecDyn,
+    Decl,
+    GlobalBegin,
+    GlobalSet,
+    IterStart,
+    IterNext,
+    IterEnd,
+    LongPow,
+    JavaPow,
+    Fmod,
+}
+
+const HELPER_COUNT: usize = H::Fmod as usize + 1;
+
+const ALL: [H; HELPER_COUNT] = [
+    H::Line,
+    H::GetLine,
+    H::Fail,
+    H::Eval,
+    H::Exec,
+    H::Local,
+    H::Global,
+    H::LoadSlot,
+    H::StoreSlot,
+    H::Clone,
+    H::BoxInt,
+    H::BoxReal,
+    H::BoxBool,
+    H::BoxDyn,
+    H::IntSlot,
+    H::RealSlot,
+    H::BoolSlot,
+    H::Truthy,
+    H::Drop,
+    H::Mov,
+    H::Ret,
+    H::Post1,
+    H::Default,
+    H::Convert,
+    H::Binary,
+    H::BinaryBool,
+    H::Member,
+    H::IndexOf,
+    H::Array,
+    H::LegacyMap,
+    H::MapNew,
+    H::MapInsert,
+    H::ObjectNew,
+    H::ObjectSet,
+    H::Call,
+    H::Write,
+    H::WriteObj,
+    H::CompoundOld,
+    H::CompoundFinish,
+    H::CompoundObj,
+    H::CompoundDyn,
+    H::IncDecObj,
+    H::IncDecDyn,
+    H::Decl,
+    H::GlobalBegin,
+    H::GlobalSet,
+    H::IterStart,
+    H::IterNext,
+    H::IterEnd,
+    H::LongPow,
+    H::JavaPow,
+    H::Fmod,
+];
+
+impl H {
+    /// Symbol name, address, parameter and result types (`P` pointer, `I` i64, `W` i32,
+    /// `F` f64; helpers taking the out pointer list it last as `O`).
+    fn def(self) -> (&'static str, *const u8, &'static str, &'static str) {
+        match self {
+            H::Line => ("ls_line", h::h_line as *const u8, "PI", ""),
+            H::GetLine => ("ls_get_line", h::h_get_line as *const u8, "P", "I"),
+            H::Fail => ("ls_fail", h::h_fail as *const u8, "PII", ""),
+            H::Eval => ("ls_eval", h::h_eval as *const u8, "PIIO", "W"),
+            H::Exec => ("ls_exec", h::h_exec as *const u8, "PI", "W"),
+            H::Local => ("ls_local", h::h_local as *const u8, "PIIO", "W"),
+            H::Global => ("ls_global", h::h_global as *const u8, "PIIO", "W"),
+            H::LoadSlot => ("ls_load_slot", h::h_load_slot as *const u8, "PIIO", "W"),
+            H::StoreSlot => ("ls_store_slot", h::h_store_slot as *const u8, "PIIW", ""),
+            H::Clone => ("ls_clone", h::h_clone as *const u8, "PII", ""),
+            H::BoxInt => ("ls_box_int", h::h_box_int as *const u8, "PII", ""),
+            H::BoxReal => ("ls_box_real", h::h_box_real as *const u8, "PIF", ""),
+            H::BoxBool => ("ls_box_bool", h::h_box_bool as *const u8, "PIW", ""),
+            H::BoxDyn => ("ls_box_dyn", h::h_box_dyn as *const u8, "PIWI", ""),
+            H::IntSlot => ("ls_int_slot", h::h_int_slot as *const u8, "PI", "I"),
+            H::RealSlot => ("ls_real_slot", h::h_real_slot as *const u8, "PI", "F"),
+            H::BoolSlot => ("ls_bool_slot", h::h_bool_slot as *const u8, "PI", "W"),
+            H::Truthy => ("ls_truthy", h::h_truthy as *const u8, "PI", "W"),
+            H::Drop => ("ls_drop", h::h_drop as *const u8, "PI", ""),
+            H::Mov => ("ls_mov", h::h_mov as *const u8, "PII", ""),
+            H::Ret => ("ls_ret", h::h_ret as *const u8, "PI", ""),
+            H::Post1 => ("ls_post1", h::h_post1 as *const u8, "PIIIO", "W"),
+            H::Default => ("ls_default", h::h_default as *const u8, "PIIO", "W"),
+            H::Convert => ("ls_convert", h::h_convert as *const u8, "PIIIO", "W"),
+            H::Binary => ("ls_binary", h::h_binary as *const u8, "PIIIIO", "W"),
+            H::BinaryBool => ("ls_binary_bool", h::h_binary_bool as *const u8, "PIII", "W"),
+            H::Member => ("ls_member", h::h_member as *const u8, "PIIIIIO", "W"),
+            H::IndexOf => ("ls_index_of", h::h_index_of as *const u8, "PIIIIIIIO", "W"),
+            H::Array => ("ls_array", h::h_array as *const u8, "PIIII", "W"),
+            H::LegacyMap => ("ls_legacy_map", h::h_legacy_map as *const u8, "PIII", "W"),
+            H::MapNew => ("ls_map_new", h::h_map_new as *const u8, "PI", "W"),
+            H::MapInsert => ("ls_map_insert", h::h_map_insert as *const u8, "PIII", "W"),
+            H::ObjectNew => ("ls_object_new", h::h_object_new as *const u8, "PI", "W"),
+            H::ObjectSet => ("ls_object_set", h::h_object_set as *const u8, "PIII", "W"),
+            H::Call => ("ls_call", h::h_call as *const u8, "PIIIIIIO", "W"),
+            H::Write => ("ls_write", h::h_write as *const u8, "PIIIO", "W"),
+            H::WriteObj => ("ls_write_obj", h::h_write_obj as *const u8, "PIIIIIO", "W"),
+            H::CompoundOld => (
+                "ls_compound_old",
+                h::h_compound_old as *const u8,
+                "PIIO",
+                "W",
+            ),
+            H::CompoundFinish => (
+                "ls_compound_finish",
+                h::h_compound_finish as *const u8,
+                "PIIIIO",
+                "W",
+            ),
+            H::CompoundObj => (
+                "ls_compound_obj",
+                h::h_compound_obj as *const u8,
+                "PIIIIIO",
+                "W",
+            ),
+            H::CompoundDyn => (
+                "ls_compound_dyn",
+                h::h_compound_dyn as *const u8,
+                "PIIIIO",
+                "W",
+            ),
+            H::IncDecObj => ("ls_incdec_obj", h::h_incdec_obj as *const u8, "PIIIIO", "W"),
+            H::IncDecDyn => ("ls_incdec_dyn", h::h_incdec_dyn as *const u8, "PIIIO", "W"),
+            H::Decl => ("ls_decl", h::h_decl as *const u8, "PII", "W"),
+            H::GlobalBegin => ("ls_global_begin", h::h_global_begin as *const u8, "PI", "W"),
+            H::GlobalSet => ("ls_global_set", h::h_global_set as *const u8, "PII", "W"),
+            H::IterStart => ("ls_iter_start", h::h_iter_start as *const u8, "PIII", "W"),
+            H::IterNext => ("ls_iter_next", h::h_iter_next as *const u8, "PIIIO", "W"),
+            H::IterEnd => ("ls_iter_end", h::h_iter_end as *const u8, "PI", ""),
+            H::LongPow => ("ls_long_pow", h::h_long_pow as *const u8, "II", "I"),
+            H::JavaPow => ("ls_java_pow", h::h_java_pow as *const u8, "FF", "F"),
+            H::Fmod => ("ls_fmod", h::h_fmod as *const u8, "FF", "F"),
+        }
+    }
+
+    /// Whether the helper takes the out pointer (last parameter).
+    fn takes_out(self) -> bool {
+        self.def().2.ends_with('O')
+    }
+
+    /// Whether the helper may raise an error, run LeekScript code or read the statement
+    /// position (the position is flushed before it is called).
+    fn needs_line(self) -> bool {
+        !matches!(
+            self,
+            H::Line
+                | H::GetLine
+                | H::Fail
+                | H::Local
+                | H::Global
+                | H::LoadSlot
+                | H::StoreSlot
+                | H::Clone
+                | H::BoxInt
+                | H::BoxReal
+                | H::BoxBool
+                | H::BoxDyn
+                | H::IntSlot
+                | H::RealSlot
+                | H::BoolSlot
+                | H::Truthy
+                | H::Drop
+                | H::Mov
+                | H::Ret
+                | H::GlobalBegin
+                | H::IterEnd
+                | H::LongPow
+                | H::JavaPow
+                | H::Fmod
+        )
+    }
+}
+
+fn ty(c: char) -> types::Type {
+    match c {
+        'P' | 'I' | 'O' => types::I64,
+        'W' => types::I32,
+        _ => types::F64,
+    }
+}
+
+/// A module being filled with compiled bodies.
+pub(crate) struct Compiler {
+    pub(crate) module: JITModule,
+    ctx: cranelift_codegen::Context,
+    fctx: FunctionBuilderContext,
+    helpers: Vec<FuncId>,
+    body_sig: Signature,
+}
+
+/// A compiled body's layout.
+pub(crate) struct Layout {
+    pub(crate) id: FuncId,
+    pub(crate) temps: u32,
+    pub(crate) iters: u32,
+    /// Dynamic slots and the temporary holding each one's non-scalar value.
+    pub(crate) dyn_slots: Vec<(usize, u32)>,
+    pub(crate) coverage: Coverage,
+    /// Inline caches the code refers to (boxed: their addresses are baked into the code).
+    #[allow(clippy::vec_box)]
+    pub(crate) caches: Vec<Box<MemberCache>>,
+}
+
+/// A module error as text.
+pub(crate) fn err(e: ModuleError) -> String {
+    e.to_string()
+}
+
+/// The address of an IR node, baked into code.
+fn addr<T>(x: &T) -> i64 {
+    std::ptr::from_ref(x) as usize as i64
+}
+
+impl Compiler {
+    pub(crate) fn new() -> Result<Compiler, String> {
+        let mut builder = JITBuilder::with_flags(
+            &[("opt_level", "speed"), ("enable_verifier", "false")],
+            cranelift_module::default_libcall_names(),
+        )
+        .map_err(err)?;
+        for hlp in ALL {
+            let (name, ptr, ..) = hlp.def();
+            builder.symbol(name, ptr);
+        }
+        let mut module = JITModule::new(builder);
+        let mut helpers = Vec::with_capacity(HELPER_COUNT);
+        for hlp in ALL {
+            let (name, _, params, results) = hlp.def();
+            let mut sig = module.make_signature();
+            sig.params
+                .extend(params.chars().map(|c| AbiParam::new(ty(c))));
+            sig.returns
+                .extend(results.chars().map(|c| AbiParam::new(ty(c))));
+            helpers.push(
+                module
+                    .declare_function(name, Linkage::Import, &sig)
+                    .map_err(err)?,
+            );
+        }
+        let mut body_sig = module.make_signature();
+        for _ in 0..3 {
+            body_sig.params.push(AbiParam::new(types::I64));
+        }
+        body_sig.returns.push(AbiParam::new(types::I32));
+        Ok(Compiler {
+            ctx: module.make_context(),
+            fctx: FunctionBuilderContext::new(),
+            module,
+            helpers,
+            body_sig,
+        })
+    }
+
+    /// Compiles the body of function `fi`.
+    pub(crate) fn compile(
+        &mut self,
+        prog: &Program,
+        fi: FuncIdx,
+        facts: &Facts,
+    ) -> Result<Layout, String> {
+        let id = self
+            .module
+            .declare_function(&format!("ls_body_{fi}"), Linkage::Local, &self.body_sig)
+            .map_err(err)?;
+        self.ctx.func.signature = self.body_sig.clone();
+        self.ctx.func.name = UserFuncName::user(0, id.as_u32());
+        let cfg = self.module.target_config();
+        let layout = {
+            let b = FunctionBuilder::new(&mut self.ctx.func, &mut self.fctx);
+            let mut g = Gen::new(b, &mut self.module, &self.helpers, prog, facts);
+            g.function(fi);
+            let layout = Layout {
+                id,
+                temps: g.max_top,
+                iters: g.iters,
+                dyn_slots: g.dyn_slots(),
+                coverage: g.cov,
+                caches: std::mem::take(&mut g.caches),
+            };
+            g.b.seal_all_blocks();
+            g.b.finalize(cfg);
+            layout
+        };
+        self.module
+            .define_function(id, &mut self.ctx)
+            .map_err(err)?;
+        self.module.clear_context(&mut self.ctx);
+        Ok(layout)
+    }
+}
+
+/// A compiled expression's value.
+#[derive(Clone, Copy)]
+enum CV {
+    /// A static integer (`i64`).
+    I(Value),
+    /// A static real (`f64`).
+    F(Value),
+    /// A static boolean (`i8`, 0 or 1).
+    B(Value),
+    /// A dynamic value: tag (`i32`) and bits (`i64`); the value is in temporary `temp` when
+    /// the tag is `TAG_REF`, or whatever the tag when `full`.
+    D {
+        tag: Value,
+        bits: Value,
+        temp: u32,
+        full: bool,
+    },
+}
+
+/// Where a frame slot lives in compiled code.
+#[derive(Clone, Copy)]
+enum Rep {
+    /// In the interpreter's frame.
+    Frame,
+    /// A static scalar in a variable.
+    Native(Variable, Kind),
+    /// Dynamic: tag and bits variables, non-scalar value in temporary `temp`.
+    Dyn(Variable, Variable, u32),
+}
+
+/// A temporary held while a construct runs (dropped at its end or when leaving it), with the
+/// tag of its value when only a non-scalar needs dropping.
+type Held = (u32, Option<Value>);
+
+/// A loop being compiled.
+struct Loop {
+    brk: Block,
+    cont: Block,
+    held: usize,
+}
+
+/// The translation state of one body.
+struct Gen<'a, 'b> {
+    b: FunctionBuilder<'b>,
+    module: &'a mut JITModule,
+    helpers: &'a [FuncId],
+    refs: [Option<FuncRef>; HELPER_COUNT],
+    prog: &'a Program,
+    facts: &'a Facts,
+    reps: Vec<Rep>,
+    body: Value,
+    ctr: Value,
+    lim: Value,
+    out: Value,
+    line: Variable,
+    line_dirty: bool,
+    top: u32,
+    max_top: u32,
+    iters: u32,
+    held: Vec<Held>,
+    loops: Vec<Loop>,
+    err_block: Block,
+    ret_block: Block,
+    end_block: Block,
+    cov: Coverage,
+    #[allow(clippy::vec_box)]
+    caches: Vec<Box<MemberCache>>,
+}
+
+fn cl_type(k: Kind) -> types::Type {
+    match k {
+        Kind::Real => types::F64,
+        Kind::Bool => types::I8,
+        _ => types::I64,
+    }
+}
+
+impl<'a, 'b> Gen<'a, 'b> {
+    fn new(
+        mut b: FunctionBuilder<'b>,
+        module: &'a mut JITModule,
+        helpers: &'a [FuncId],
+        prog: &'a Program,
+        facts: &'a Facts,
+    ) -> Self {
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        b.seal_block(entry);
+        let params = b.block_params(entry).to_vec();
+        let ss = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 32, 3));
+        let out = b.ins().stack_addr(types::I64, ss, 0);
+        let line = b.declare_var(types::I64);
+        let zero = b.ins().iconst(types::I64, 0);
+        b.def_var(line, zero);
+        let err_block = b.create_block();
+        let ret_block = b.create_block();
+        let end_block = b.create_block();
+        b.set_cold_block(err_block);
+        Gen {
+            b,
+            module,
+            helpers,
+            refs: [None; HELPER_COUNT],
+            prog,
+            facts,
+            reps: Vec::new(),
+            body: params[0],
+            ctr: params[1],
+            lim: params[2],
+            out,
+            line,
+            line_dirty: false,
+            top: 0,
+            max_top: 0,
+            iters: 0,
+            held: Vec::new(),
+            loops: Vec::new(),
+            err_block,
+            ret_block,
+            end_block,
+            cov: Coverage::default(),
+            caches: Vec::new(),
+        }
+    }
+
+    fn dyn_slots(&self) -> Vec<(usize, u32)> {
+        self.reps
+            .iter()
+            .enumerate()
+            .filter_map(|(s, r)| match r {
+                Rep::Dyn(_, _, t) => Some((s, *t)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Plumbing
+
+    fn kind(&self, e: &Expr) -> Kind {
+        analysis::kind(e, &self.facts.slots, self.prog)
+    }
+
+    fn rep(&self, slot: usize) -> Rep {
+        self.reps.get(slot).copied().unwrap_or(Rep::Frame)
+    }
+
+    fn native(&self, slot: usize) -> Option<(Variable, Kind)> {
+        match self.rep(slot) {
+            Rep::Native(v, k) => Some((v, k)),
+            _ => None,
+        }
+    }
+
+    fn func_ref(&mut self, hlp: H) -> FuncRef {
+        if let Some(r) = self.refs[hlp as usize] {
+            return r;
+        }
+        let r = self
+            .module
+            .declare_func_in_func(self.helpers[hlp as usize], self.b.func);
+        self.refs[hlp as usize] = Some(r);
+        r
+    }
+
+    fn flush_line(&mut self) {
+        if self.line_dirty {
+            self.line_dirty = false;
+            let l = self.b.use_var(self.line);
+            let body = self.body;
+            self.raw_call(H::Line, &[body, l]);
+        }
+    }
+
+    fn raw_call(&mut self, hlp: H, args: &[Value]) -> Option<Value> {
+        let r = self.func_ref(hlp);
+        let inst = self.b.ins().call(r, args);
+        self.b.inst_results(inst).first().copied()
+    }
+
+    fn iconst(&mut self, v: i64) -> Value {
+        self.b.ins().iconst(types::I64, v)
+    }
+
+    /// Calls a helper: the body, `args` (values), then the out pointer if it takes it.
+    fn call_vals(&mut self, hlp: H, args: &[Value]) -> Option<Value> {
+        if hlp.needs_line() {
+            self.flush_line();
+        }
+        let mut vals = vec![self.body];
+        vals.extend_from_slice(args);
+        if hlp.takes_out() {
+            vals.push(self.out);
+        }
+        self.raw_call(hlp, &vals)
+    }
+
+    /// [`Gen::call_vals`] with constant integer arguments.
+    fn call(&mut self, hlp: H, args: &[i64]) -> Option<Value> {
+        let vals: Vec<Value> = args.iter().map(|&a| self.iconst(a)).collect();
+        self.call_vals(hlp, &vals)
+    }
+
+    fn out_load(&mut self, i: i32) -> Value {
+        self.b
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), self.out, 8 * i)
+    }
+
+    /// Branches to the error exit when `status` is non-zero.
+    fn check(&mut self, status: Value) {
+        let ok = self.b.create_block();
+        self.b.ins().brif(status, self.err_block, &[], ok, &[]);
+        self.b.switch_to_block(ok);
+        self.b.seal_block(ok);
+    }
+
+    /// A fallible helper returning a status.
+    fn checked(&mut self, hlp: H, args: &[i64]) {
+        self.cov.helper += 1;
+        if let Some(s) = self.call(hlp, args) {
+            self.check(s);
+        }
+    }
+
+    /// A helper producing a value into temporary `dst`: its tag and bits.
+    fn tagged(&mut self, hlp: H, args: &[i64], dst: u32) -> CV {
+        self.cov.helper += 1;
+        let tag = self.call(hlp, args).expect("tag");
+        let err = self.b.ins().icmp_imm_s(IntCC::Equal, tag, TAG_ERR);
+        self.check(err);
+        let bits = self.out_load(0);
+        CV::D {
+            tag,
+            bits,
+            temp: dst,
+            full: true,
+        }
+    }
+
+    /// The value a tagged helper call returned.
+    fn tagged_result(&mut self, tag: Value, dst: u32) -> CV {
+        let err = self.b.ins().icmp_imm_s(IntCC::Equal, tag, TAG_ERR);
+        self.check(err);
+        let bits = self.out_load(0);
+        CV::D {
+            tag,
+            bits,
+            temp: dst,
+            full: true,
+        }
+    }
+
+    /// The object operand of a member or element read: `this` and non-scalar values of
+    /// dynamic slots are read in place, anything else is evaluated into a temporary.
+    fn operand(&mut self, x: &Expr) -> (Value, Value) {
+        // `Required(local)`: a non-scalar is never null, anything else is checked.
+        let (x, required) = match x {
+            Expr::Required(inner) if matches!(**inner, Expr::Local(_)) => (&**inner, Some(x)),
+            _ => (x, None),
+        };
+        match x {
+            Expr::This if required.is_none() => (self.iconst(2), self.iconst(0)),
+            Expr::Local(s) if matches!(self.rep(*s), Rep::Dyn(..)) => {
+                let Rep::Dyn(tv, bv, st) = self.rep(*s) else {
+                    unreachable!("dynamic slot");
+                };
+                let t = self.alloc(1);
+                let tag = self.b.use_var(tv);
+                let bits = self.b.use_var(bv);
+                let is_ref = self.is_tag(tag, TAG_REF);
+                let not_ref = self.b.ins().bxor_imm_s(is_ref, 1);
+                self.when(not_ref, |g| {
+                    let tt = g.iconst(i64::from(t));
+                    g.call_vals(H::BoxDyn, &[tt, tag, bits]);
+                    if let Some(req) = required {
+                        g.tagged(H::Post1, &[addr(req), i64::from(t), i64::from(t)], t);
+                    }
+                });
+                let one = self.iconst(1);
+                let zero = self.iconst(0);
+                let code = self.b.ins().select(is_ref, one, zero);
+                let a = self.iconst(i64::from(st));
+                let b = self.iconst(i64::from(t));
+                let idx = self.b.ins().select(is_ref, a, b);
+                (code, idx)
+            }
+            _ => {
+                let t = self.alloc(1);
+                self.value(required.unwrap_or(x), t);
+                (self.iconst(0), self.iconst(i64::from(t)))
+            }
+        }
+    }
+
+    /// A helper answering a question (0/1, 2 for an error): the answer as an `i8`.
+    fn answer(&mut self, hlp: H, args: &[i64]) -> Value {
+        self.cov.helper += 1;
+        let r = self.call(hlp, args).expect("answer");
+        self.answer_of(r)
+    }
+
+    fn answer_of(&mut self, r: Value) -> Value {
+        let err = self.b.ins().icmp_imm_s(IntCC::Equal, r, 2);
+        self.check(err);
+        self.b.ins().ireduce(types::I8, r)
+    }
+
+    fn alloc(&mut self, n: u32) -> u32 {
+        let t = self.top;
+        self.top += n;
+        self.max_top = self.max_top.max(self.top);
+        t
+    }
+
+    /// Continues in a fresh block after an unconditional jump (code that follows is dead).
+    fn dead(&mut self) {
+        let blk = self.b.create_block();
+        self.b.switch_to_block(blk);
+        self.b.seal_block(blk);
+    }
+
+    fn jump(&mut self, to: Block) {
+        self.b.ins().jump(to, &[]);
+    }
+
+    /// Switches to a block several paths reach.
+    fn join(&mut self, blk: Block) {
+        self.b.switch_to_block(blk);
+        self.line_dirty = true;
+    }
+
+    /// Starts a block reached by a single branch.
+    fn enter(&mut self, blk: Block) {
+        self.b.switch_to_block(blk);
+        self.b.seal_block(blk);
+    }
+
+    /// Calls `f` only when `cond` holds.
+    fn when(&mut self, cond: Value, f: impl FnOnce(&mut Self)) {
+        let yes = self.b.create_block();
+        let merge = self.b.create_block();
+        self.b.ins().brif(cond, yes, &[], merge, &[]);
+        let dirty = self.line_dirty;
+        self.enter(yes);
+        f(self);
+        self.jump(merge);
+        self.enter(merge);
+        self.line_dirty |= dirty;
+    }
+
+    /// The checked charge `C(n)`: add, then fail if the counter reached the limit.
+    fn charge(&mut self, n: i64) {
+        self.cov.native += 1;
+        let n = n.min(i64::from(i32::MAX));
+        let flags = MemFlagsData::trusted();
+        let c = self.b.ins().load(types::I64, flags, self.ctr, 0);
+        let c2 = self.b.ins().iadd_imm_s(c, n);
+        self.b.ins().store(flags, c2, self.ctr, 0);
+        let lim = self.b.ins().load(types::I64, flags, self.lim, 0);
+        let over = self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, c2, lim);
+        self.fail_if(over, 0);
+    }
+
+    /// Fails with native error `code` (0 operations, 1 division by zero) when `cond`.
+    fn fail_if(&mut self, cond: Value, code: i64) {
+        let cold = self.b.create_block();
+        let ok = self.b.create_block();
+        self.b.set_cold_block(cold);
+        self.b.ins().brif(cond, cold, &[], ok, &[]);
+        self.enter(cold);
+        let packed = if self.line_dirty {
+            self.b.use_var(self.line)
+        } else {
+            self.iconst(0)
+        };
+        let code = self.iconst(code);
+        let body = self.body;
+        self.raw_call(H::Fail, &[body, packed, code]);
+        self.jump(self.err_block);
+        self.enter(ok);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Dynamic values
+
+    fn tag_const(&mut self, tag: i32) -> Value {
+        self.b.ins().iconst(types::I32, i64::from(tag))
+    }
+
+    fn is_tag(&mut self, tag: Value, t: i32) -> Value {
+        self.b.ins().icmp_imm_s(IntCC::Equal, tag, i64::from(t))
+    }
+
+    fn f64_of_bits(&mut self, bits: Value) -> Value {
+        self.b.ins().bitcast(types::F64, MemFlagsData::new(), bits)
+    }
+
+    fn bits_of_f64(&mut self, f: Value) -> Value {
+        self.b.ins().bitcast(types::I64, MemFlagsData::new(), f)
+    }
+
+    /// The tag and bits of a value, its non-scalar value moved into `dst` when it is not
+    /// there.
+    fn dyn_parts(&mut self, cv: CV, dst: u32) -> (Value, Value) {
+        match cv {
+            CV::I(v) => (self.tag_const(TAG_INT), v),
+            CV::F(v) => {
+                let bits = self.bits_of_f64(v);
+                (self.tag_const(TAG_REAL), bits)
+            }
+            CV::B(v) => {
+                let bits = self.b.ins().uextend(types::I64, v);
+                (self.tag_const(TAG_BOOL), bits)
+            }
+            CV::D {
+                tag, bits, temp, ..
+            } => {
+                if temp != dst {
+                    let r = self.is_tag(tag, TAG_REF);
+                    self.when(r, |g| {
+                        g.call(H::Mov, &[i64::from(temp), i64::from(dst)]);
+                    });
+                }
+                (tag, bits)
+            }
+        }
+    }
+
+    /// Puts the value into temporary `dst` (for a helper to take it).
+    fn materialize(&mut self, cv: CV, dst: u32) {
+        if dst == NO_TEMP {
+            return;
+        }
+        let d = self.iconst(i64::from(dst));
+        match cv {
+            CV::I(v) => {
+                self.call_vals(H::BoxInt, &[d, v]);
+            }
+            CV::F(v) => {
+                self.call_vals(H::BoxReal, &[d, v]);
+            }
+            CV::B(v) => {
+                let w = self.b.ins().uextend(types::I32, v);
+                self.call_vals(H::BoxBool, &[d, w]);
+            }
+            CV::D {
+                tag,
+                bits,
+                temp,
+                full,
+            } => {
+                if full {
+                    if temp != dst {
+                        self.call(H::Mov, &[i64::from(temp), i64::from(dst)]);
+                    }
+                    return;
+                }
+                let r = self.is_tag(tag, TAG_REF);
+                let yes = self.b.create_block();
+                let no = self.b.create_block();
+                let merge = self.b.create_block();
+                self.b.ins().brif(r, yes, &[], no, &[]);
+                self.enter(yes);
+                if temp != dst {
+                    self.call(H::Mov, &[i64::from(temp), i64::from(dst)]);
+                }
+                self.jump(merge);
+                self.enter(no);
+                let d = self.iconst(i64::from(dst));
+                self.call_vals(H::BoxDyn, &[d, tag, bits]);
+                self.jump(merge);
+                self.enter(merge);
+            }
+        }
+    }
+
+    /// A dynamic value known to have kind `k`, as a static scalar.
+    fn unbox(&mut self, cv: CV, k: Kind) -> Value {
+        match cv {
+            CV::I(v) | CV::F(v) | CV::B(v) => v,
+            CV::D { bits, .. } => match k {
+                Kind::Int => bits,
+                Kind::Real => self.f64_of_bits(bits),
+                _ => self.b.ins().icmp_imm_s(IntCC::NotEqual, bits, 0),
+            },
+        }
+    }
+
+    /// Truthiness (`i8`); a non-scalar value stays in its temporary.
+    fn truth(&mut self, cv: CV) -> Value {
+        match cv {
+            CV::I(v) => self.b.ins().icmp_imm_s(IntCC::NotEqual, v, 0),
+            CV::F(v) => {
+                let z = self.b.ins().f64const(0.0);
+                self.b.ins().fcmp(FloatCC::NotEqual, v, z)
+            }
+            CV::B(v) => v,
+            CV::D {
+                tag, bits, temp, ..
+            } => {
+                let r = self.b.declare_var(types::I8);
+                let is_ref = self.is_tag(tag, TAG_REF);
+                let yes = self.b.create_block();
+                let no = self.b.create_block();
+                let merge = self.b.create_block();
+                self.b.ins().brif(is_ref, yes, &[], no, &[]);
+                self.enter(yes);
+                let w = self.call(H::Truthy, &[i64::from(temp)]).expect("truthy");
+                let x = self.b.ins().ireduce(types::I8, w);
+                self.b.def_var(r, x);
+                self.jump(merge);
+                self.enter(no);
+                let f = self.f64_of_bits(bits);
+                let z = self.b.ins().f64const(0.0);
+                let tf = self.b.ins().fcmp(FloatCC::NotEqual, f, z);
+                let ti = self.b.ins().icmp_imm_s(IntCC::NotEqual, bits, 0);
+                let is_real = self.is_tag(tag, TAG_REAL);
+                let x = self.b.ins().select(is_real, tf, ti);
+                self.b.def_var(r, x);
+                self.jump(merge);
+                self.enter(merge);
+                self.b.use_var(r)
+            }
+        }
+    }
+
+    /// The tag of a value (constant for static scalars).
+    fn tag_of(&mut self, cv: CV) -> Value {
+        match cv {
+            CV::I(_) => self.tag_const(TAG_INT),
+            CV::F(_) => self.tag_const(TAG_REAL),
+            CV::B(_) => self.tag_const(TAG_BOOL),
+            CV::D { tag, .. } => tag,
+        }
+    }
+
+    /// Whether the value is an integer or a real (`i8`).
+    fn is_num(&mut self, cv: CV) -> Value {
+        match cv {
+            CV::I(_) | CV::F(_) => self.b.ins().iconst(types::I8, 1),
+            CV::B(_) => self.b.ins().iconst(types::I8, 0),
+            CV::D { tag, .. } => {
+                let i = self.is_tag(tag, TAG_INT);
+                let r = self.is_tag(tag, TAG_REAL);
+                self.b.ins().bor(i, r)
+            }
+        }
+    }
+
+    fn is_int(&mut self, cv: CV) -> Value {
+        match cv {
+            CV::I(_) => self.b.ins().iconst(types::I8, 1),
+            CV::F(_) | CV::B(_) => self.b.ins().iconst(types::I8, 0),
+            CV::D { tag, .. } => self.is_tag(tag, TAG_INT),
+        }
+    }
+
+    /// The integer bits of a value known to be an integer.
+    fn int_bits(&mut self, cv: CV) -> Value {
+        match cv {
+            CV::I(v) => v,
+            CV::D { bits, .. } => bits,
+            CV::F(v) => self.b.ins().fcvt_to_sint_sat(types::I64, v),
+            CV::B(v) => self.b.ins().uextend(types::I64, v),
+        }
+    }
+
+    /// The real value of a value known to be an integer or a real.
+    fn real_of(&mut self, cv: CV) -> Value {
+        match cv {
+            CV::I(v) => self.b.ins().fcvt_from_sint(types::F64, v),
+            CV::F(v) => v,
+            CV::B(v) => {
+                let i = self.b.ins().uextend(types::I64, v);
+                self.b.ins().fcvt_from_sint(types::F64, i)
+            }
+            CV::D { tag, bits, .. } => {
+                let fi = self.b.ins().fcvt_from_sint(types::F64, bits);
+                let fr = self.f64_of_bits(bits);
+                let is_int = self.is_tag(tag, TAG_INT);
+                self.b.ins().select(is_int, fi, fr)
+            }
+        }
+    }
+
+    /// Drops a held temporary (only a non-scalar when its tag is known).
+    fn drop_held_one(&mut self, held: Held) {
+        match held.1 {
+            None => {
+                self.call(H::Drop, &[i64::from(held.0)]);
+            }
+            Some(tag) => {
+                let r = self.is_tag(tag, TAG_REF);
+                self.when(r, |g| {
+                    g.call(H::Drop, &[i64::from(held.0)]);
+                });
+            }
+        }
+    }
+
+    fn held_of(cv: CV, t: u32) -> Option<Held> {
+        match cv {
+            CV::D { tag, .. } => Some((t, Some(tag))),
+            _ => None,
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Body
+
+    fn function(&mut self, fi: FuncIdx) {
+        let prog = self.prog;
+        let func = &prog.funcs[fi];
+        let n = self.facts.slots.len();
+        self.reps = vec![Rep::Frame; n];
+        for s in 0..n {
+            let k = self.facts.slots[s];
+            if k.scalar() {
+                let v = self.b.declare_var(cl_type(k));
+                let z = self.zero(k);
+                self.b.def_var(v, z);
+                self.reps[s] = Rep::Native(v, k);
+            } else if self.facts.dynamic[s] {
+                let tag = self.b.declare_var(types::I32);
+                let bits = self.b.declare_var(types::I64);
+                let t = self.alloc(1);
+                let z = self.tag_const(TAG_NULL);
+                self.b.def_var(tag, z);
+                let z = self.iconst(0);
+                self.b.def_var(bits, z);
+                self.reps[s] = Rep::Dyn(tag, bits, t);
+            }
+        }
+        for p in &func.params {
+            let slot = p.slot as i64;
+            match self.rep(p.slot) {
+                Rep::Native(v, k) => {
+                    let x = match k {
+                        Kind::Int => self.call(H::IntSlot, &[slot]),
+                        Kind::Real => self.call(H::RealSlot, &[slot]),
+                        _ => self
+                            .call(H::BoolSlot, &[slot])
+                            .map(|w| self.b.ins().ireduce(types::I8, w)),
+                    };
+                    if let Some(x) = x {
+                        self.b.def_var(v, x);
+                    }
+                }
+                Rep::Dyn(tag, bits, t) => {
+                    let tg = self.call(H::LoadSlot, &[slot, i64::from(t)]).expect("tag");
+                    let bt = self.out_load(0);
+                    self.b.def_var(tag, tg);
+                    self.b.def_var(bits, bt);
+                }
+                Rep::Frame => {}
+            }
+        }
+        self.stmts(&func.body);
+        self.jump(self.end_block);
+        for (blk, code) in [
+            (self.err_block, 4),
+            (self.ret_block, 3),
+            (self.end_block, 0),
+        ] {
+            self.b.switch_to_block(blk);
+            let c = self.b.ins().iconst(types::I32, code);
+            self.b.ins().return_(&[c]);
+        }
+    }
+
+    fn zero(&mut self, k: Kind) -> Value {
+        match k {
+            Kind::Real => self.b.ins().f64const(0.0),
+            Kind::Bool => self.b.ins().iconst(types::I8, 0),
+            _ => self.iconst(0),
+        }
+    }
+
+    fn stmts(&mut self, ss: &[Stmt]) {
+        for s in ss {
+            self.stmt(s);
+        }
+    }
+
+    /// Drops the held temporaries above `depth` (leaving a construct by a jump).
+    fn drop_held(&mut self, depth: usize) {
+        let held: Vec<Held> = self.held[depth..].to_vec();
+        for h in held.into_iter().rev() {
+            self.drop_held_one(h);
+        }
+    }
+
+    fn break_to(&mut self, cont: bool) {
+        match self.loops.last() {
+            Some(l) => {
+                let (target, depth) = (if cont { l.cont } else { l.brk }, l.held);
+                self.drop_held(depth);
+                self.jump(target);
+            }
+            None => {
+                let end = self.end_block;
+                self.jump(end);
+            }
+        }
+        self.dead();
+    }
+
+    fn stmt(&mut self, s: &Stmt) {
+        if analysis::stmt_fallback(s) {
+            self.exec_fallback(s);
+            return;
+        }
+        let mark = self.top;
+        match s {
+            Stmt::Line(file, line) => {
+                let packed = (i64::from(*file) << 32) | i64::from(*line);
+                let v = self.iconst(packed);
+                self.b.def_var(self.line, v);
+                self.line_dirty = true;
+            }
+            Stmt::Expr(e, cost) => {
+                self.effect(e);
+                if *cost > 0 {
+                    self.charge(*cost);
+                }
+            }
+            Stmt::Result(e, cost) => {
+                let t = self.alloc(1);
+                self.value(e, t);
+                if *cost > 0 {
+                    self.charge(*cost);
+                }
+                self.call(H::Ret, &[i64::from(t)]);
+                self.jump(self.ret_block);
+                self.dead();
+            }
+            Stmt::Decl {
+                slot,
+                init,
+                conv,
+                cost,
+                ..
+            } => {
+                self.cov.native += 1;
+                match self.rep(*slot) {
+                    Rep::Native(v, k) => {
+                        let x = match init {
+                            Some(e) => self.converted(e, conv, k),
+                            None => self.zero(k),
+                        };
+                        self.b.def_var(v, x);
+                    }
+                    Rep::Dyn(..) => {
+                        let t = self.alloc(1);
+                        let cv = match init {
+                            Some(e) => {
+                                let cv = self.expr(e, t);
+                                self.convert_dyn(cv, conv, t)
+                            }
+                            None if conv.is_none() => self.null_cv(t),
+                            None => self.tagged(H::Default, &[addr(conv), i64::from(t)], t),
+                        };
+                        self.store_dyn(*slot, cv, t);
+                    }
+                    Rep::Frame => {
+                        let t = self.alloc(1);
+                        if let Some(e) = init {
+                            self.value(e, t);
+                        }
+                        self.checked(H::Decl, &[addr(s), i64::from(t)]);
+                    }
+                }
+                self.charge(*cost);
+            }
+            Stmt::Global {
+                init, cost, index, ..
+            } => {
+                let go = self.call(H::GlobalBegin, &[*index as i64]).expect("answer");
+                let run = self.b.create_block();
+                let after = self.b.create_block();
+                self.b.ins().brif(go, run, &[], after, &[]);
+                self.enter(run);
+                let t = self.alloc(1);
+                if let Some(e) = init {
+                    self.value(e, t);
+                }
+                self.checked(H::GlobalSet, &[addr(s), i64::from(t)]);
+                if *cost > 0 {
+                    self.charge(*cost);
+                }
+                self.charge(1);
+                self.jump(after);
+                self.b.seal_block(after);
+                self.join(after);
+            }
+            Stmt::Return(e, cost) => {
+                if *cost > 0 {
+                    self.charge(*cost);
+                }
+                if let Some(e) = e {
+                    let t = self.alloc(1);
+                    self.value(e, t);
+                    self.call(H::Ret, &[i64::from(t)]);
+                }
+                self.jump(self.ret_block);
+                self.dead();
+            }
+            Stmt::ReturnOpt(e, cost) => {
+                if *cost > 0 {
+                    self.charge(*cost);
+                }
+                match e {
+                    None => {
+                        self.jump(self.ret_block);
+                        self.dead();
+                    }
+                    Some(e) => {
+                        let t = self.alloc(1);
+                        self.value(e, t);
+                        let c = self.call(H::Truthy, &[i64::from(t)]).expect("truthy");
+                        let yes = self.b.create_block();
+                        let no = self.b.create_block();
+                        self.b.ins().brif(c, yes, &[], no, &[]);
+                        self.enter(yes);
+                        self.call(H::Ret, &[i64::from(t)]);
+                        self.jump(self.ret_block);
+                        self.enter(no);
+                        self.call(H::Drop, &[i64::from(t)]);
+                    }
+                }
+            }
+            Stmt::If(c, a, bb) => {
+                let (cv, held) = self.cond(c);
+                let then = self.b.create_block();
+                let els = self.b.create_block();
+                let merge = self.b.create_block();
+                self.b.ins().brif(cv, then, &[], els, &[]);
+                if let Some(h) = held {
+                    self.held.push(h);
+                }
+                let dirty = self.line_dirty;
+                self.enter(then);
+                self.stmts(a);
+                self.jump(merge);
+                self.enter(els);
+                self.line_dirty = dirty;
+                self.stmts(bb);
+                self.jump(merge);
+                self.b.seal_block(merge);
+                self.join(merge);
+                if let Some(h) = held {
+                    self.held.pop();
+                    self.drop_held_one(h);
+                }
+            }
+            Stmt::While(c, body) => {
+                let head = self.b.create_block();
+                let body_blk = self.b.create_block();
+                let cont = self.b.create_block();
+                let exit = self.b.create_block();
+                self.jump(head);
+                self.join(head);
+                let (cv, held) = self.cond(c);
+                let no = self.b.create_block();
+                self.b.ins().brif(cv, body_blk, &[], no, &[]);
+                self.enter(no);
+                if let Some(h) = held {
+                    self.drop_held_one(h);
+                }
+                self.jump(exit);
+                self.enter(body_blk);
+                let depth = self.held.len();
+                if let Some(h) = held {
+                    self.held.push(h);
+                }
+                self.charge(1);
+                self.loops.push(Loop {
+                    brk: exit,
+                    cont,
+                    held: depth,
+                });
+                self.stmts(body);
+                self.loops.pop();
+                self.jump(cont);
+                self.b.seal_block(cont);
+                self.join(cont);
+                if let Some(h) = held {
+                    self.held.pop();
+                    self.drop_held_one(h);
+                }
+                self.jump(head);
+                self.b.seal_block(head);
+                self.b.seal_block(exit);
+                self.join(exit);
+            }
+            Stmt::DoWhile(body, c) => {
+                let head = self.b.create_block();
+                let cont = self.b.create_block();
+                let exit = self.b.create_block();
+                self.jump(head);
+                self.join(head);
+                self.charge(1);
+                let depth = self.held.len();
+                self.loops.push(Loop {
+                    brk: exit,
+                    cont,
+                    held: depth,
+                });
+                self.stmts(body);
+                self.loops.pop();
+                self.jump(cont);
+                self.b.seal_block(cont);
+                self.join(cont);
+                let (cv, held) = self.cond(c);
+                if let Some(h) = held {
+                    self.drop_held_one(h);
+                }
+                self.b.ins().brif(cv, head, &[], exit, &[]);
+                self.b.seal_block(head);
+                self.b.seal_block(exit);
+                self.join(exit);
+            }
+            Stmt::For {
+                init,
+                cond,
+                incr,
+                body,
+            } => {
+                self.stmts(init);
+                let head = self.b.create_block();
+                let body_blk = self.b.create_block();
+                let cont = self.b.create_block();
+                let exit = self.b.create_block();
+                self.jump(head);
+                self.join(head);
+                let (cv, held) = self.cond(cond);
+                let no = self.b.create_block();
+                self.b.ins().brif(cv, body_blk, &[], no, &[]);
+                self.enter(no);
+                if let Some(h) = held {
+                    self.drop_held_one(h);
+                }
+                self.jump(exit);
+                self.enter(body_blk);
+                let depth = self.held.len();
+                if let Some(h) = held {
+                    self.held.push(h);
+                }
+                self.charge(1);
+                self.loops.push(Loop {
+                    brk: exit,
+                    cont,
+                    held: depth,
+                });
+                self.stmts(body);
+                self.loops.pop();
+                self.jump(cont);
+                self.b.seal_block(cont);
+                self.join(cont);
+                self.effect(incr);
+                if let Some(h) = held {
+                    self.held.pop();
+                    self.drop_held_one(h);
+                }
+                self.jump(head);
+                self.b.seal_block(head);
+                self.b.seal_block(exit);
+                self.join(exit);
+            }
+            Stmt::ForIn {
+                key,
+                value,
+                iterable,
+                elem_cost,
+                body,
+                ..
+            } => self.for_in(s, key.as_ref(), value, iterable, *elem_cost, body),
+            Stmt::Break => {
+                self.charge(1);
+                self.break_to(false);
+            }
+            Stmt::Continue => {
+                self.charge(1);
+                self.break_to(true);
+            }
+            Stmt::Block(b) => self.stmts(b),
+            Stmt::Switch { .. } => self.exec_fallback(s),
+        }
+        self.top = mark;
+    }
+
+    fn exec_fallback(&mut self, s: &Stmt) {
+        self.cov.interpreted += count_stmt(s);
+        let r = self.call(H::Exec, &[addr(s)]).expect("step");
+        // The interpreter recorded positions of its own: take the current one back.
+        let body = self.body;
+        if let Some(l) = self.raw_call(H::GetLine, &[body]) {
+            self.b.def_var(self.line, l);
+        }
+        self.line_dirty = false;
+        let next = self.b.create_block();
+        let other = self.b.create_block();
+        self.b.ins().brif(r, other, &[], next, &[]);
+        self.enter(other);
+        let err = self.b.ins().icmp_imm_s(IntCC::Equal, r, 4);
+        self.check(err);
+        let ret = self.b.ins().icmp_imm_s(IntCC::Equal, r, 3);
+        let not_ret = self.b.create_block();
+        self.b.ins().brif(ret, self.ret_block, &[], not_ret, &[]);
+        self.enter(not_ret);
+        let is_break = self.b.ins().icmp_imm_s(IntCC::Equal, r, 1);
+        let brk = self.b.create_block();
+        let cont = self.b.create_block();
+        self.b.ins().brif(is_break, brk, &[], cont, &[]);
+        self.enter(brk);
+        self.break_to(false);
+        self.jump(next);
+        self.enter(cont);
+        self.break_to(true);
+        self.jump(next);
+        self.b.seal_block(next);
+        self.b.switch_to_block(next);
+    }
+
+    fn for_in(
+        &mut self,
+        s: &Stmt,
+        key: Option<&Place>,
+        value: &Place,
+        iterable: &Expr,
+        elem_cost: i64,
+        body: &[Stmt],
+    ) {
+        let t = self.alloc(1);
+        self.value(iterable, t);
+        let it = self.iters;
+        self.iters += 1;
+        let go = self.answer(H::IterStart, &[addr(s), i64::from(t), i64::from(it)]);
+        let head = self.b.create_block();
+        let after = self.b.create_block();
+        self.b.ins().brif(go, head, &[], after, &[]);
+        let tk = if key.is_some() {
+            self.alloc(1)
+        } else {
+            NO_TEMP
+        };
+        let tv = self.alloc(1);
+        self.join(head);
+        let has = self.answer(H::IterNext, &[i64::from(it), i64::from(tk), i64::from(tv)]);
+        let body_blk = self.b.create_block();
+        let exit = self.b.create_block();
+        self.b.ins().brif(has, body_blk, &[], exit, &[]);
+        self.enter(body_blk);
+        self.charge(elem_cost);
+        let vtag = self.call_out_tag(0);
+        let vbits = self.out_load(1);
+        let ktag = self.call_out_tag(2);
+        let kbits = self.out_load(3);
+        if let Some(k) = key {
+            let cv = CV::D {
+                tag: ktag,
+                bits: kbits,
+                temp: tk,
+                full: true,
+            };
+            self.store_place(k, cv, tk);
+        }
+        let cv = CV::D {
+            tag: vtag,
+            bits: vbits,
+            temp: tv,
+            full: true,
+        };
+        self.store_place(value, cv, tv);
+        let depth = self.held.len();
+        self.loops.push(Loop {
+            brk: exit,
+            cont: head,
+            held: depth,
+        });
+        self.stmts(body);
+        self.loops.pop();
+        self.jump(head);
+        self.b.seal_block(head);
+        self.b.seal_block(exit);
+        self.join(exit);
+        self.call(H::IterEnd, &[i64::from(it)]);
+        self.jump(after);
+        self.b.seal_block(after);
+        self.join(after);
+    }
+
+    /// The tag written at index `i` of the out area.
+    fn call_out_tag(&mut self, i: i32) -> Value {
+        let v = self.out_load(i);
+        self.b.ins().ireduce(types::I32, v)
+    }
+
+    /// Stores a loop variable's value (in temporary `t`) into place `p`.
+    fn store_place(&mut self, p: &Place, cv: CV, t: u32) {
+        if let Place::Local(s, conv) = p {
+            match self.rep(*s) {
+                Rep::Native(v, k) => {
+                    let d = self.tagged(H::Convert, &[addr(conv), i64::from(t), i64::from(t)], t);
+                    let x = self.unbox(d, k);
+                    self.b.def_var(v, x);
+                    return;
+                }
+                Rep::Dyn(..) => {
+                    let cv = self.convert_dyn(cv, conv, t);
+                    self.store_dyn(*s, cv, t);
+                    return;
+                }
+                Rep::Frame => {}
+            }
+        }
+        self.tagged(
+            H::Write,
+            &[addr(p), i64::from(t), i64::from(NO_TEMP)],
+            NO_TEMP,
+        );
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Dynamic slots
+
+    /// Applies the typed-slot conversion `conv` to a value (its non-scalar value in `t`).
+    fn convert_dyn(&mut self, cv: CV, conv: &Conv, t: u32) -> CV {
+        if conv.is_none() {
+            return cv;
+        }
+        self.materialize(cv, t);
+        self.tagged(H::Convert, &[addr(conv), i64::from(t), i64::from(t)], t)
+    }
+
+    fn read_dyn(&mut self, s: usize, dst: u32) -> CV {
+        let Rep::Dyn(tv, bv, st) = self.rep(s) else {
+            unreachable!("dynamic slot");
+        };
+        self.cov.native += 1;
+        let tag = self.b.use_var(tv);
+        let bits = self.b.use_var(bv);
+        if dst != NO_TEMP {
+            let r = self.is_tag(tag, TAG_REF);
+            self.when(r, |g| {
+                g.call(H::Clone, &[i64::from(st), i64::from(dst)]);
+            });
+        }
+        CV::D {
+            tag,
+            bits,
+            temp: dst,
+            full: false,
+        }
+    }
+
+    /// Stores `cv` (its non-scalar value in temporary `t`) into dynamic slot `s`.
+    fn store_dyn(&mut self, s: usize, cv: CV, t: u32) {
+        let Rep::Dyn(tv, bv, st) = self.rep(s) else {
+            unreachable!("dynamic slot");
+        };
+        let (tag, bits) = self.dyn_parts(cv, t);
+        let old = self.b.use_var(tv);
+        let new_ref = self.is_tag(tag, TAG_REF);
+        let old_ref = self.is_tag(old, TAG_REF);
+        let any = self.b.ins().bor(new_ref, old_ref);
+        self.when(any, |g| {
+            let a = g.iconst(i64::from(st));
+            let b = g.iconst(i64::from(t));
+            let w = g.b.ins().uextend(types::I32, new_ref);
+            g.call_vals(H::StoreSlot, &[a, b, w]);
+        });
+        self.b.def_var(tv, tag);
+        self.b.def_var(bv, bits);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Expressions
+
+    /// Evaluates `e` for its effects only.
+    fn effect(&mut self, e: &Expr) {
+        let mark = self.top;
+        self.expr(e, NO_TEMP);
+        self.top = mark;
+    }
+
+    /// Evaluates `e` into temporary `dst`.
+    fn value(&mut self, e: &Expr, dst: u32) {
+        let mark = self.top;
+        let cv = self.expr(e, dst);
+        self.materialize(cv, dst);
+        self.top = mark;
+    }
+
+    /// Evaluates `e`: a static scalar for scalar kinds, else a dynamic value whose
+    /// non-scalar value is in `dst`.
+    fn expr(&mut self, e: &Expr, dst: u32) -> CV {
+        let k = self.kind(e);
+        let mark = self.top;
+        let r = match k {
+            Kind::Int => CV::I(self.scalar_inner(e, k)),
+            Kind::Real => CV::F(self.scalar_inner(e, k)),
+            Kind::Bool => CV::B(self.scalar_inner(e, k)),
+            _ => self.dynamic(e, dst),
+        };
+        self.top = mark;
+        r
+    }
+
+    /// Evaluates `e`, whose kind is a scalar, natively.
+    fn scalar(&mut self, e: &Expr) -> Value {
+        let k = self.kind(e);
+        let mark = self.top;
+        let v = self.scalar_inner(e, k);
+        self.top = mark;
+        v
+    }
+
+    /// Truthiness of `e` as an `i8`, with the temporary holding its value when it may not be
+    /// a scalar (kept alive until the caller drops it, as the interpreter does).
+    fn cond(&mut self, e: &Expr) -> (Value, Option<Held>) {
+        match self.kind(e) {
+            k if k.scalar() => {
+                let v = self.scalar(e);
+                let cv = match k {
+                    Kind::Int => CV::I(v),
+                    Kind::Real => CV::F(v),
+                    _ => CV::B(v),
+                };
+                (self.truth(cv), None)
+            }
+            _ => {
+                let t = self.alloc(1);
+                let cv = self.expr(e, t);
+                let c = self.truth(cv);
+                (c, Self::held_of(cv, t))
+            }
+        }
+    }
+
+    /// Converts scalar `v` of kind `from` to kind `to` (as the typed-slot conversion does).
+    fn conv_scalar(&mut self, v: Value, from: Kind, to: Kind) -> Value {
+        if from == to {
+            return v;
+        }
+        match (from, to) {
+            (Kind::Real, Kind::Int) => self.b.ins().fcvt_to_sint_sat(types::I64, v),
+            (Kind::Bool, Kind::Int) => self.b.ins().uextend(types::I64, v),
+            (Kind::Int, Kind::Real) => self.b.ins().fcvt_from_sint(types::F64, v),
+            (Kind::Bool, Kind::Real) => {
+                let i = self.b.ins().uextend(types::I64, v);
+                self.b.ins().fcvt_from_sint(types::F64, i)
+            }
+            (Kind::Int, Kind::Bool) => self.b.ins().icmp_imm_s(IntCC::NotEqual, v, 0),
+            (Kind::Real, _) => {
+                let z = self.b.ins().f64const(0.0);
+                self.b.ins().fcmp(FloatCC::NotEqual, v, z)
+            }
+            _ => v,
+        }
+    }
+
+    /// Evaluates `e` and converts it with `conv` into a scalar of kind `to`.
+    fn converted(&mut self, e: &Expr, conv: &Conv, to: Kind) -> Value {
+        let k = self.kind(e);
+        if k.scalar() {
+            let v = self.scalar(e);
+            return self.conv_scalar(v, k, to);
+        }
+        let t = self.alloc(1);
+        self.value(e, t);
+        let d = self.tagged(H::Convert, &[addr(conv), i64::from(t), i64::from(t)], t);
+        self.unbox(d, to)
+    }
+
+    /// Integer `a op b` (`IntDiv`/`Mod` fail on zero; wrap on -1).
+    fn int_op(&mut self, op: BinOp, a: Value, b: Value) -> Value {
+        let ins = self.b.ins();
+        match op {
+            BinOp::Add => ins.iadd(a, b),
+            BinOp::Sub => ins.isub(a, b),
+            BinOp::Mul => ins.imul(a, b),
+            BinOp::BitAnd => ins.band(a, b),
+            BinOp::BitOr => ins.bor(a, b),
+            BinOp::BitXor => ins.bxor(a, b),
+            BinOp::Shl => ins.ishl(a, b),
+            BinOp::Shr => ins.sshr(a, b),
+            BinOp::UShr => ins.ushr(a, b),
+            BinOp::Pow => {
+                let r = self.func_ref(H::LongPow);
+                let inst = self.b.ins().call(r, &[a, b]);
+                self.b.inst_results(inst)[0]
+            }
+            _ => {
+                let zero = self.b.ins().icmp_imm_s(IntCC::Equal, b, 0);
+                self.fail_if(zero, 1);
+                let minus1 = self.b.ins().icmp_imm_s(IntCC::Equal, b, -1);
+                let one = self.iconst(1);
+                let safe_b = self.b.ins().select(minus1, one, b);
+                if op == BinOp::Mod {
+                    let r = self.b.ins().srem(a, safe_b);
+                    let z = self.iconst(0);
+                    self.b.ins().select(minus1, z, r)
+                } else {
+                    let r = self.b.ins().sdiv(a, safe_b);
+                    let neg = self.b.ins().ineg(a);
+                    self.b.ins().select(minus1, neg, r)
+                }
+            }
+        }
+    }
+
+    /// Real `a op b` (`+ - * / % **`).
+    fn real_op(&mut self, op: BinOp, x: Value, y: Value) -> Value {
+        match op {
+            BinOp::Add => self.b.ins().fadd(x, y),
+            BinOp::Sub => self.b.ins().fsub(x, y),
+            BinOp::Mul => self.b.ins().fmul(x, y),
+            BinOp::Pow | BinOp::Mod => {
+                let hlp = if op == BinOp::Pow {
+                    H::JavaPow
+                } else {
+                    H::Fmod
+                };
+                let r = self.func_ref(hlp);
+                let inst = self.b.ins().call(r, &[x, y]);
+                self.b.inst_results(inst)[0]
+            }
+            _ => self.b.ins().fdiv(x, y),
+        }
+    }
+
+    /// `a op b` on static scalars of kinds `ka`, `kb` (`binary_kind` is scalar).
+    fn arith(&mut self, op: BinOp, a: Value, ka: Kind, b: Value, kb: Kind) -> Value {
+        self.cov.native += 1;
+        if ka == Kind::Int && kb == Kind::Int {
+            if op == BinOp::Div {
+                let x = self.b.ins().fcvt_from_sint(types::F64, a);
+                let y = self.b.ins().fcvt_from_sint(types::F64, b);
+                return self.b.ins().fdiv(x, y);
+            }
+            return self.int_op(op, a, b);
+        }
+        let x = self.real_of(Self::static_cv(a, ka));
+        let y = self.real_of(Self::static_cv(b, kb));
+        self.real_op(op, x, y)
+    }
+
+    fn static_cv(v: Value, k: Kind) -> CV {
+        match k {
+            Kind::Int => CV::I(v),
+            Kind::Real => CV::F(v),
+            _ => CV::B(v),
+        }
+    }
+
+    /// A comparison (`< <= > >=`) of two numbers.
+    fn num_compare(&mut self, op: BinOp, a: CV, b: CV) -> Value {
+        let (icc, fcc) = match op {
+            BinOp::Lt => (IntCC::SignedLessThan, FloatCC::LessThan),
+            BinOp::Le => (IntCC::SignedLessThanOrEqual, FloatCC::LessThanOrEqual),
+            BinOp::Gt => (IntCC::SignedGreaterThan, FloatCC::GreaterThan),
+            _ => (IntCC::SignedGreaterThanOrEqual, FloatCC::GreaterThanOrEqual),
+        };
+        if let (CV::I(x), CV::I(y)) = (a, b) {
+            return self.b.ins().icmp(icc, x, y);
+        }
+        if matches!(a, CV::F(_)) || matches!(b, CV::F(_)) {
+            let x = self.real_of(a);
+            let y = self.real_of(b);
+            return self.b.ins().fcmp(fcc, x, y);
+        }
+        let ia = self.is_int(a);
+        let ib = self.is_int(b);
+        let both = self.b.ins().band(ia, ib);
+        let xi = self.int_bits(a);
+        let yi = self.int_bits(b);
+        let ri = self.b.ins().icmp(icc, xi, yi);
+        let x = self.real_of(a);
+        let y = self.real_of(b);
+        let rf = self.b.ins().fcmp(fcc, x, y);
+        self.b.ins().select(both, ri, rf)
+    }
+
+    /// `a == b` (strict) when at least one is null or both have the same scalar tag: the
+    /// condition (`i8`) and the result (`i8`).
+    fn strict_eq_fast(&mut self, a: CV, b: CV) -> (Value, Value) {
+        let ta = self.tag_of(a);
+        let tb = self.tag_of(b);
+        let (ba, bb) = (self.bits_any(a), self.bits_any(b));
+        let na = self.is_tag(ta, TAG_NULL);
+        let nb = self.is_tag(tb, TAG_NULL);
+        let anynull = self.b.ins().bor(na, nb);
+        let bothnull = self.b.ins().band(na, nb);
+        let same = self.b.ins().icmp(IntCC::Equal, ta, tb);
+        let not_ref = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::NotEqual, ta, i64::from(TAG_REF));
+        let same_scalar = self.b.ins().band(same, not_ref);
+        let ok = self.b.ins().bor(anynull, same_scalar);
+        let xf = self.f64_of_bits(ba);
+        let yf = self.f64_of_bits(bb);
+        let feq = self.b.ins().fcmp(FloatCC::Equal, xf, yf);
+        let ieq = self.b.ins().icmp(IntCC::Equal, ba, bb);
+        let is_real = self.is_tag(ta, TAG_REAL);
+        let veq = self.b.ins().select(is_real, feq, ieq);
+        let r = self.b.ins().select(anynull, bothnull, veq);
+        (ok, r)
+    }
+
+    /// The 64 bits of a value (IEEE bits for reals).
+    fn bits_any(&mut self, cv: CV) -> Value {
+        match cv {
+            CV::I(v) => v,
+            CV::F(v) => self.bits_of_f64(v),
+            CV::B(v) => self.b.ins().uextend(types::I64, v),
+            CV::D { bits, .. } => bits,
+        }
+    }
+
+    /// `a op b` for an operator yielding a boolean.
+    fn bool_binary(&mut self, e: &Expr, op: BinOp, a: &Expr, b: &Expr) -> Value {
+        let ta = self.alloc(2);
+        let ca = self.expr(a, ta);
+        let cb = self.expr(b, ta + 1);
+        let statics = !matches!(ca, CV::D { .. }) && !matches!(cb, CV::D { .. });
+        if op == BinOp::Xor {
+            self.cov.native += 1;
+            let x = self.truth(ca);
+            let y = self.truth(cb);
+            for (cv, t) in [(ca, ta), (cb, ta + 1)] {
+                if let Some(h) = Self::held_of(cv, t) {
+                    self.drop_held_one(h);
+                }
+            }
+            return self.b.ins().bxor(x, y);
+        }
+        // The fast-path condition and the native result.
+        let fast: Option<(Value, Value)> = match op {
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                if statics && (matches!(ca, CV::B(_)) || matches!(cb, CV::B(_))) {
+                    None
+                } else {
+                    let na = self.is_num(ca);
+                    let nb = self.is_num(cb);
+                    let ok = self.b.ins().band(na, nb);
+                    let r = self.num_compare(op, ca, cb);
+                    Some((ok, r))
+                }
+            }
+            BinOp::Eq | BinOp::Ne => {
+                let (ok, r) = self.strict_eq_fast(ca, cb);
+                let r = if op == BinOp::Ne {
+                    self.b.ins().bxor_imm_s(r, 1)
+                } else {
+                    r
+                };
+                Some((ok, r))
+            }
+            BinOp::LooseEq | BinOp::LooseNe => {
+                let ia = self.is_int(ca);
+                let ib = self.is_int(cb);
+                let ok = self.b.ins().band(ia, ib);
+                let x = self.int_bits(ca);
+                let y = self.int_bits(cb);
+                let cc = if op == BinOp::LooseEq {
+                    IntCC::Equal
+                } else {
+                    IntCC::NotEqual
+                };
+                let r = self.b.ins().icmp(cc, x, y);
+                Some((ok, r))
+            }
+            _ => None,
+        };
+        let Some((ok, r)) = fast else {
+            self.materialize(ca, ta);
+            self.materialize(cb, ta + 1);
+            return self.answer(H::BinaryBool, &[addr(e), i64::from(ta), i64::from(ta + 1)]);
+        };
+        self.cov.native += 1;
+        let var = self.b.declare_var(types::I8);
+        self.b.def_var(var, r);
+        let fast_blk = self.b.create_block();
+        let slow = self.b.create_block();
+        let merge = self.b.create_block();
+        self.b.ins().brif(ok, fast_blk, &[], slow, &[]);
+        let dirty = self.line_dirty;
+        self.enter(fast_blk);
+        if matches!(op, BinOp::Eq | BinOp::Ne) {
+            // Compared with null: a non-scalar operand is dropped as by the operator.
+            for (cv, t) in [(ca, ta), (cb, ta + 1)] {
+                if let Some(h) = Self::held_of(cv, t) {
+                    self.drop_held_one(h);
+                }
+            }
+        }
+        self.jump(merge);
+        self.enter(slow);
+        self.line_dirty = dirty;
+        self.materialize(ca, ta);
+        self.materialize(cb, ta + 1);
+        let x = self.answer(H::BinaryBool, &[addr(e), i64::from(ta), i64::from(ta + 1)]);
+        self.b.def_var(var, x);
+        self.jump(merge);
+        self.enter(merge);
+        self.line_dirty |= dirty;
+        self.b.use_var(var)
+    }
+
+    /// Arithmetic `a op b` of dynamic kind into `dst`: native when both operands are
+    /// numbers (integers for the integer-only operators), else the runtime operator.
+    fn arith_dyn(&mut self, e: &Expr, op: BinOp, a: &Expr, b: &Expr, dst: u32) -> CV {
+        let ta = self.alloc(2);
+        let ca = self.expr(a, ta);
+        let cb = self.expr(b, ta + 1);
+        let int_only = matches!(
+            op,
+            BinOp::IntDiv
+                | BinOp::BitAnd
+                | BinOp::BitOr
+                | BinOp::BitXor
+                | BinOp::Shl
+                | BinOp::Shr
+                | BinOp::UShr
+        );
+        let numeric = matches!(
+            op,
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Pow
+        );
+        if !int_only && !numeric {
+            self.materialize(ca, ta);
+            self.materialize(cb, ta + 1);
+            return self.tagged(
+                H::Binary,
+                &[addr(e), i64::from(ta), i64::from(ta + 1), i64::from(dst)],
+                dst,
+            );
+        }
+        self.cov.native += 1;
+        let tag_v = self.b.declare_var(types::I32);
+        let bits_v = self.b.declare_var(types::I64);
+        let ok = if int_only {
+            let ia = self.is_int(ca);
+            let ib = self.is_int(cb);
+            self.b.ins().band(ia, ib)
+        } else {
+            let na = self.is_num(ca);
+            let nb = self.is_num(cb);
+            self.b.ins().band(na, nb)
+        };
+        let fast = self.b.create_block();
+        let slow = self.b.create_block();
+        let merge = self.b.create_block();
+        self.b.ins().brif(ok, fast, &[], slow, &[]);
+        let dirty = self.line_dirty;
+        self.enter(fast);
+        if int_only {
+            let x = self.int_bits(ca);
+            let y = self.int_bits(cb);
+            let r = self.int_op(op, x, y);
+            let t = self.tag_const(TAG_INT);
+            self.b.def_var(tag_v, t);
+            self.b.def_var(bits_v, r);
+        } else if op == BinOp::Div {
+            let x = self.real_of(ca);
+            let y = self.real_of(cb);
+            let r = self.b.ins().fdiv(x, y);
+            let r = self.bits_of_f64(r);
+            let t = self.tag_const(TAG_REAL);
+            self.b.def_var(tag_v, t);
+            self.b.def_var(bits_v, r);
+        } else {
+            let ia = self.is_int(ca);
+            let ib = self.is_int(cb);
+            let both = self.b.ins().band(ia, ib);
+            let ints = self.b.create_block();
+            let reals = self.b.create_block();
+            self.b.ins().brif(both, ints, &[], reals, &[]);
+            self.enter(ints);
+            let x = self.int_bits(ca);
+            let y = self.int_bits(cb);
+            let r = self.int_op(op, x, y);
+            let t = self.tag_const(TAG_INT);
+            self.b.def_var(tag_v, t);
+            self.b.def_var(bits_v, r);
+            self.jump(merge);
+            self.enter(reals);
+            let x = self.real_of(ca);
+            let y = self.real_of(cb);
+            let r = self.real_op(op, x, y);
+            let r = self.bits_of_f64(r);
+            let t = self.tag_const(TAG_REAL);
+            self.b.def_var(tag_v, t);
+            self.b.def_var(bits_v, r);
+        }
+        self.jump(merge);
+        self.enter(slow);
+        self.line_dirty = dirty;
+        self.materialize(ca, ta);
+        self.materialize(cb, ta + 1);
+        let d = self.tagged(
+            H::Binary,
+            &[addr(e), i64::from(ta), i64::from(ta + 1), i64::from(dst)],
+            dst,
+        );
+        if let CV::D { tag, bits, .. } = d {
+            self.b.def_var(tag_v, tag);
+            self.b.def_var(bits_v, bits);
+        }
+        self.jump(merge);
+        self.b.seal_block(merge);
+        self.join(merge);
+        CV::D {
+            tag: self.b.use_var(tag_v),
+            bits: self.b.use_var(bits_v),
+            temp: dst,
+            full: false,
+        }
+    }
+
+    fn scalar_inner(&mut self, e: &Expr, k: Kind) -> Value {
+        match e {
+            Expr::Const(LsValue::Int(i)) => {
+                self.cov.native += 1;
+                self.iconst(*i)
+            }
+            Expr::Const(LsValue::Real(r)) => {
+                self.cov.native += 1;
+                self.b.ins().f64const(*r)
+            }
+            Expr::Const(LsValue::Bool(x)) => {
+                self.cov.native += 1;
+                self.b.ins().iconst(types::I8, i64::from(*x))
+            }
+            Expr::IsNullFalse => {
+                self.cov.native += 1;
+                self.b.ins().iconst(types::I8, 0)
+            }
+            Expr::Local(s) => {
+                self.cov.native += 1;
+                let (v, _) = self.native(*s).expect("native slot");
+                self.b.use_var(v)
+            }
+            Expr::Unary(UnOp::Not, x) => {
+                self.cov.native += 1;
+                let (c, held) = self.cond(x);
+                if let Some(h) = held {
+                    self.drop_held_one(h);
+                }
+                self.b.ins().bxor_imm_s(c, 1)
+            }
+            Expr::Unary(UnOp::Neg, x) => {
+                self.cov.native += 1;
+                let v = self.scalar(x);
+                if k == Kind::Real {
+                    self.b.ins().fneg(v)
+                } else {
+                    self.b.ins().ineg(v)
+                }
+            }
+            Expr::Unary(UnOp::BitNot, x) => {
+                self.cov.native += 1;
+                let v = self.scalar(x);
+                self.b.ins().bnot(v)
+            }
+            Expr::Binary(op, a, b) => {
+                if analysis::bool_op(*op) {
+                    return self.bool_binary(e, *op, a, b);
+                }
+                let (ka, kb) = (self.kind(a), self.kind(b));
+                let x = self.scalar(a);
+                let y = self.scalar(b);
+                self.arith(*op, x, ka, y, kb)
+            }
+            Expr::Ternary(c, a, b) => {
+                self.cov.native += 1;
+                let (cv, held) = self.cond(c);
+                if let Some(h) = held {
+                    self.held.push(h);
+                }
+                let r = self.b.declare_var(cl_type(k));
+                let then = self.b.create_block();
+                let els = self.b.create_block();
+                let merge = self.b.create_block();
+                self.b.ins().brif(cv, then, &[], els, &[]);
+                let dirty = self.line_dirty;
+                self.enter(then);
+                let x = self.scalar(a);
+                self.b.def_var(r, x);
+                self.jump(merge);
+                self.enter(els);
+                self.line_dirty = dirty;
+                let y = self.scalar(b);
+                self.b.def_var(r, y);
+                self.jump(merge);
+                self.b.seal_block(merge);
+                self.join(merge);
+                if let Some(h) = held {
+                    self.held.pop();
+                    self.drop_held_one(h);
+                }
+                self.b.use_var(r)
+            }
+            Expr::Elvis(a, b) => {
+                self.cov.native += 1;
+                let r = self.b.declare_var(cl_type(k));
+                let x = self.scalar(a);
+                self.b.def_var(r, x);
+                let c = self.truth(Self::static_cv(x, k));
+                let els = self.b.create_block();
+                let merge = self.b.create_block();
+                self.b.ins().brif(c, merge, &[], els, &[]);
+                self.enter(els);
+                let y = self.scalar(b);
+                self.b.def_var(r, y);
+                self.jump(merge);
+                self.b.seal_block(merge);
+                self.join(merge);
+                self.b.use_var(r)
+            }
+            Expr::Coalesce(a, _)
+            | Expr::Left(a)
+            | Expr::Required(a)
+            | Expr::NonNull(a, _)
+            | Expr::Low64(a) => self.scalar(a),
+            Expr::And(a, b) | Expr::Or(a, b) => {
+                self.cov.native += 1;
+                let is_and = matches!(e, Expr::And(..));
+                let r = self.b.declare_var(types::I8);
+                let (ca, held_a) = self.cond(a);
+                if let Some(h) = held_a {
+                    self.held.push(h);
+                }
+                self.b.def_var(r, ca);
+                let second = self.b.create_block();
+                let merge = self.b.create_block();
+                if is_and {
+                    self.b.ins().brif(ca, second, &[], merge, &[]);
+                } else {
+                    self.b.ins().brif(ca, merge, &[], second, &[]);
+                }
+                self.enter(second);
+                let (cb, held_b) = self.cond(b);
+                if let Some(h) = held_b {
+                    self.drop_held_one(h);
+                }
+                self.b.def_var(r, cb);
+                self.jump(merge);
+                self.b.seal_block(merge);
+                self.join(merge);
+                if let Some(h) = held_a {
+                    self.held.pop();
+                    self.drop_held_one(h);
+                }
+                self.b.use_var(r)
+            }
+            Expr::Charge(x, n) => {
+                let v = self.scalar(x);
+                self.charge(*n);
+                v
+            }
+            Expr::Cast(x, conv) => {
+                self.cov.native += 1;
+                self.converted(x, conv, k)
+            }
+            Expr::Assign(p, v) => {
+                self.cov.native += 1;
+                let Place::Local(s, conv) = &**p else {
+                    return self.via_dynamic(e, k);
+                };
+                let (var, sk) = self.native(*s).expect("native slot");
+                let x = self.converted(v, conv, sk);
+                self.b.def_var(var, x);
+                x
+            }
+            Expr::Compound(op, p, v) => {
+                self.cov.native += 1;
+                let Place::Local(s, _) = &**p else {
+                    return self.via_dynamic(e, k);
+                };
+                let (var, sk) = self.native(*s).expect("native slot");
+                let old = self.b.use_var(var);
+                let kv = self.kind(v);
+                let x = self.scalar(v);
+                let bop = analysis::assign_binop(*op).unwrap_or(BinOp::Add);
+                let kr = analysis::binary_kind(bop, sk, kv);
+                let r = self.arith(bop, old, sk, x, kv);
+                let stored = self.conv_scalar(r, kr, sk);
+                self.b.def_var(var, stored);
+                stored
+            }
+            Expr::IncDec { place, inc, prefix } => {
+                self.cov.native += 1;
+                let Place::Local(s, conv) = &**place else {
+                    return self.via_dynamic(e, k);
+                };
+                let (var, sk) = self.native(*s).expect("native slot");
+                let old = self.b.use_var(var);
+                let d: i64 = if *inc { 1 } else { -1 };
+                let new = if sk == Kind::Real {
+                    let one = self.b.ins().f64const(d as f64);
+                    self.b.ins().fadd(old, one)
+                } else {
+                    self.b.ins().iadd_imm_s(old, d)
+                };
+                self.b.def_var(var, new);
+                if *prefix {
+                    new
+                } else if matches!(conv, Conv::Int(_) | Conv::Real(_)) || sk == Kind::Int {
+                    old
+                } else {
+                    let one = self.b.ins().f64const(d as f64);
+                    self.b.ins().fsub(new, one)
+                }
+            }
+            _ => self.via_dynamic(e, k),
+        }
+    }
+
+    /// A scalar computed as a dynamic value of a known kind.
+    fn via_dynamic(&mut self, e: &Expr, k: Kind) -> Value {
+        let t = self.alloc(1);
+        let cv = self.dynamic(e, t);
+        self.unbox(cv, k)
+    }
+
+    fn fallback(&mut self, e: &Expr, dst: u32) -> CV {
+        self.cov.interpreted += count_expr(e);
+        self.tagged(H::Eval, &[addr(e), i64::from(dst)], dst)
+    }
+
+    fn null_cv(&mut self, dst: u32) -> CV {
+        CV::D {
+            tag: self.tag_const(TAG_NULL),
+            bits: self.iconst(0),
+            temp: dst,
+            full: false,
+        }
+    }
+
+    fn ref_cv(&mut self, dst: u32) -> CV {
+        CV::D {
+            tag: self.tag_const(TAG_REF),
+            bits: self.iconst(0),
+            temp: dst,
+            full: true,
+        }
+    }
+
+    /// Evaluates `e` as a dynamic value (whatever its kind).
+    fn dynamic(&mut self, e: &Expr, dst: u32) -> CV {
+        if analysis::expr_fallback(e) {
+            return self.fallback(e, dst);
+        }
+        let d = i64::from(dst);
+        match e {
+            Expr::Const(LsValue::Null) => self.null_cv(dst),
+            Expr::Local(s) | Expr::Boxed(s) => match self.rep(*s) {
+                Rep::Dyn(..) => self.read_dyn(*s, dst),
+                Rep::Native(v, k) => {
+                    let x = self.b.use_var(v);
+                    Self::static_cv(x, k)
+                }
+                Rep::Frame => {
+                    if dst == NO_TEMP {
+                        return self.null_cv(dst);
+                    }
+                    self.tagged(H::Local, &[*s as i64, d], dst)
+                }
+            },
+            Expr::Global(g) => {
+                if dst == NO_TEMP {
+                    return self.null_cv(dst);
+                }
+                self.tagged(H::Global, &[*g as i64, d], dst)
+            }
+            Expr::Unary(op @ (UnOp::Neg | UnOp::BitNot), x) => {
+                let t = self.alloc(1);
+                let cx = self.expr(x, t);
+                self.unary_dyn(e, *op, cx, t, dst)
+            }
+            Expr::Member(x, ..) => {
+                let (code, idx) = self.operand(x);
+                let cache = Box::new(MemberCache::new(None));
+                let c = addr(&*cache);
+                self.caches.push(cache);
+                self.cov.helper += 1;
+                let dv = self.iconst(d);
+                let cv = self.iconst(c);
+                let ev = self.iconst(addr(e));
+                let tag = self
+                    .call_vals(H::Member, &[ev, code, idx, dv, cv])
+                    .expect("tag");
+                self.tagged_result(tag, dst)
+            }
+            Expr::Unary(_, x)
+            | Expr::Required(x)
+            | Expr::Cast(x, _)
+            | Expr::Low64(x)
+            | Expr::Unbox(x, _)
+            | Expr::As(x, _)
+            | Expr::CheckElem(x, _)
+            | Expr::NonNull(x, _) => {
+                let t = self.alloc(1);
+                self.value(x, t);
+                self.tagged(H::Post1, &[addr(e), i64::from(t), d], dst)
+            }
+            Expr::Left(x) => self.expr(x, dst),
+            Expr::Charge(x, n) => {
+                let cv = self.expr(x, dst);
+                self.charge(*n);
+                cv
+            }
+            Expr::Binary(op, a, b) => {
+                if analysis::bool_op(*op) {
+                    let r = self.bool_binary(e, *op, a, b);
+                    return CV::B(r);
+                }
+                self.arith_dyn(e, *op, a, b, dst)
+            }
+            Expr::Index(o, k, ..) => {
+                let (code, idx) = if no_writes(k) {
+                    self.operand(o)
+                } else {
+                    let t = self.alloc(1);
+                    self.value(o, t);
+                    (self.iconst(0), self.iconst(i64::from(t)))
+                };
+                let (tk, has_int, key) = if self.kind(k) == Kind::Int {
+                    let v = self.scalar(k);
+                    (self.iconst(i64::from(NO_TEMP)), self.iconst(1), v)
+                } else {
+                    let t = self.alloc(1);
+                    self.value(k, t);
+                    (self.iconst(i64::from(t)), self.iconst(0), self.iconst(0))
+                };
+                self.cov.helper += 1;
+                let ev = self.iconst(addr(e));
+                let dv = self.iconst(d);
+                let tag = self
+                    .call_vals(H::IndexOf, &[ev, code, idx, tk, has_int, key, dv])
+                    .expect("tag");
+                self.tagged_result(tag, dst)
+            }
+            Expr::Array(xs) | Expr::LegacyArray(xs) => {
+                let n = xs.len() as u32;
+                let t0 = self.alloc(n);
+                for (i, x) in xs.iter().enumerate() {
+                    self.value(x, t0 + i as u32);
+                }
+                let legacy = i64::from(matches!(e, Expr::LegacyArray(_)));
+                self.checked(H::Array, &[i64::from(t0), i64::from(n), legacy, d]);
+                self.ref_cv(dst)
+            }
+            Expr::LegacyMap(es) => {
+                let n = es.len() as u32;
+                let t0 = self.alloc(2 * n);
+                for (i, (k, v)) in es.iter().enumerate() {
+                    self.value(k, t0 + 2 * i as u32);
+                    self.value(v, t0 + 2 * i as u32 + 1);
+                }
+                self.checked(H::LegacyMap, &[i64::from(t0), i64::from(n), d]);
+                self.ref_cv(dst)
+            }
+            Expr::Map(es) => {
+                let w = if dst == NO_TEMP { self.alloc(1) } else { dst };
+                self.checked(H::MapNew, &[i64::from(w)]);
+                for (k, v) in es {
+                    let mark = self.top;
+                    let t = self.alloc(2);
+                    self.value(k, t);
+                    self.value(v, t + 1);
+                    self.checked(
+                        H::MapInsert,
+                        &[i64::from(w), i64::from(t), i64::from(t + 1)],
+                    );
+                    self.top = mark;
+                }
+                if dst == NO_TEMP {
+                    self.call(H::Drop, &[i64::from(w)]);
+                }
+                self.ref_cv(dst)
+            }
+            Expr::Object(fs) => {
+                let w = if dst == NO_TEMP { self.alloc(1) } else { dst };
+                self.checked(H::ObjectNew, &[i64::from(w)]);
+                for (name, x) in fs {
+                    let mark = self.top;
+                    let t = self.alloc(1);
+                    self.value(x, t);
+                    self.charge(1);
+                    self.checked(H::ObjectSet, &[i64::from(w), addr(name), i64::from(t)]);
+                    self.top = mark;
+                }
+                if dst == NO_TEMP {
+                    self.call(H::Drop, &[i64::from(w)]);
+                }
+                self.ref_cv(dst)
+            }
+            Expr::Coalesce(a, b) | Expr::Elvis(a, b) => {
+                let coalesce = matches!(e, Expr::Coalesce(..));
+                let ta = self.alloc(1);
+                let ca = self.expr(a, ta);
+                let keep_a = if coalesce {
+                    let tag = self.tag_of(ca);
+                    self.b
+                        .ins()
+                        .icmp_imm_s(IntCC::NotEqual, tag, i64::from(TAG_NULL))
+                } else {
+                    self.truth(ca)
+                };
+                let tag_v = self.b.declare_var(types::I32);
+                let bits_v = self.b.declare_var(types::I64);
+                let keep = self.b.create_block();
+                let other = self.b.create_block();
+                let merge = self.b.create_block();
+                self.b.ins().brif(keep_a, keep, &[], other, &[]);
+                let dirty = self.line_dirty;
+                self.enter(keep);
+                let (tg, bt) = self.dyn_parts(ca, dst);
+                self.b.def_var(tag_v, tg);
+                self.b.def_var(bits_v, bt);
+                self.jump(merge);
+                self.enter(other);
+                self.line_dirty = dirty;
+                let tb = self.alloc(1);
+                let cb = self.expr(b, tb);
+                let (tg, bt) = self.dyn_parts(cb, dst);
+                self.b.def_var(tag_v, tg);
+                self.b.def_var(bits_v, bt);
+                if let Some(h) = Self::held_of(ca, ta) {
+                    self.drop_held_one(h);
+                }
+                self.jump(merge);
+                self.b.seal_block(merge);
+                self.join(merge);
+                CV::D {
+                    tag: self.b.use_var(tag_v),
+                    bits: self.b.use_var(bits_v),
+                    temp: dst,
+                    full: false,
+                }
+            }
+            Expr::Ternary(c, a, b) => {
+                let (cv, held) = self.cond(c);
+                if let Some(h) = held {
+                    self.held.push(h);
+                }
+                let tag_v = self.b.declare_var(types::I32);
+                let bits_v = self.b.declare_var(types::I64);
+                let then = self.b.create_block();
+                let els = self.b.create_block();
+                let merge = self.b.create_block();
+                self.b.ins().brif(cv, then, &[], els, &[]);
+                let dirty = self.line_dirty;
+                self.enter(then);
+                let t = self.alloc(1);
+                let ca = self.expr(a, t);
+                let (tg, bt) = self.dyn_parts(ca, dst);
+                self.b.def_var(tag_v, tg);
+                self.b.def_var(bits_v, bt);
+                self.jump(merge);
+                self.enter(els);
+                self.line_dirty = dirty;
+                let cb = self.expr(b, t);
+                let (tg, bt) = self.dyn_parts(cb, dst);
+                self.b.def_var(tag_v, tg);
+                self.b.def_var(bits_v, bt);
+                self.jump(merge);
+                self.b.seal_block(merge);
+                self.join(merge);
+                if let Some(h) = held {
+                    self.held.pop();
+                    self.drop_held_one(h);
+                }
+                CV::D {
+                    tag: self.b.use_var(tag_v),
+                    bits: self.b.use_var(bits_v),
+                    temp: dst,
+                    full: false,
+                }
+            }
+            Expr::Assign(p, v) => self.assign(p, v, dst),
+            Expr::Compound(op, p, v) => match &**p {
+                Place::Local(s, _) if matches!(self.rep(*s), Rep::Dyn(..)) => {
+                    self.compound_dyn(e, *op, *s, v, dst)
+                }
+                _ => self.compound(e, p, v, dst),
+            },
+            Expr::IncDec { place, inc, prefix } => match &**place {
+                Place::Index(o, k, ..) => {
+                    let t = self.alloc(2);
+                    self.value(o, t);
+                    self.value(k, t + 1);
+                    self.tagged(
+                        H::IncDecObj,
+                        &[addr(e), i64::from(t), i64::from(t + 1), d],
+                        dst,
+                    )
+                }
+                Place::Member(o, _) => {
+                    let t = self.alloc(1);
+                    self.value(o, t);
+                    self.tagged(
+                        H::IncDecObj,
+                        &[addr(e), i64::from(t), i64::from(NO_TEMP), d],
+                        dst,
+                    )
+                }
+                Place::Local(s, _) if matches!(self.rep(*s), Rep::Dyn(..)) => {
+                    self.incdec_dyn(e, *s, *inc, *prefix, dst)
+                }
+                _ => self.fallback(e, dst),
+            },
+            Expr::Call(callee, args) => self.call_expr(callee, args, dst),
+            _ => self.fallback(e, dst),
+        }
+    }
+
+    fn unary_dyn(&mut self, e: &Expr, op: UnOp, cx: CV, t: u32, dst: u32) -> CV {
+        self.cov.native += 1;
+        let tag_v = self.b.declare_var(types::I32);
+        let bits_v = self.b.declare_var(types::I64);
+        let tag = self.tag_of(cx);
+        let bits = self.bits_any(cx);
+        let is_int = self.is_tag(tag, TAG_INT);
+        let ok = if op == UnOp::Neg {
+            let is_real = self.is_tag(tag, TAG_REAL);
+            self.b.ins().bor(is_int, is_real)
+        } else {
+            is_int
+        };
+        let fast = self.b.create_block();
+        let slow = self.b.create_block();
+        let merge = self.b.create_block();
+        self.b.ins().brif(ok, fast, &[], slow, &[]);
+        let dirty = self.line_dirty;
+        self.enter(fast);
+        let r = if op == UnOp::Neg {
+            let ri = self.b.ins().ineg(bits);
+            let f = self.f64_of_bits(bits);
+            let nf = self.b.ins().fneg(f);
+            let rf = self.bits_of_f64(nf);
+            self.b.ins().select(is_int, ri, rf)
+        } else {
+            self.b.ins().bnot(bits)
+        };
+        self.b.def_var(tag_v, tag);
+        self.b.def_var(bits_v, r);
+        self.jump(merge);
+        self.enter(slow);
+        self.line_dirty = dirty;
+        self.materialize(cx, t);
+        let dv = self.tagged(H::Post1, &[addr(e), i64::from(t), i64::from(dst)], dst);
+        if let CV::D { tag, bits, .. } = dv {
+            self.b.def_var(tag_v, tag);
+            self.b.def_var(bits_v, bits);
+        }
+        self.jump(merge);
+        self.b.seal_block(merge);
+        self.join(merge);
+        CV::D {
+            tag: self.b.use_var(tag_v),
+            bits: self.b.use_var(bits_v),
+            temp: dst,
+            full: false,
+        }
+    }
+
+    fn assign(&mut self, p: &Place, v: &Expr, dst: u32) -> CV {
+        let d = i64::from(dst);
+        match p {
+            Place::Local(s, conv) if matches!(self.rep(*s), Rep::Dyn(..)) => {
+                let t = self.alloc(1);
+                let cv = self.expr(v, t);
+                let cv = self.convert_dyn(cv, conv, t);
+                self.store_dyn(*s, cv, t);
+                if dst == NO_TEMP {
+                    return self.null_cv(dst);
+                }
+                self.read_dyn(*s, dst)
+            }
+            Place::Index(o, k, ..) => {
+                let t = self.alloc(3);
+                self.value(o, t);
+                self.value(k, t + 1);
+                self.value(v, t + 2);
+                self.tagged(
+                    H::WriteObj,
+                    &[addr(p), i64::from(t), i64::from(t + 1), i64::from(t + 2), d],
+                    dst,
+                )
+            }
+            Place::Member(o, _) => {
+                let t = self.alloc(2);
+                self.value(o, t);
+                self.value(v, t + 1);
+                self.tagged(
+                    H::WriteObj,
+                    &[
+                        addr(p),
+                        i64::from(t),
+                        i64::from(NO_TEMP),
+                        i64::from(t + 1),
+                        d,
+                    ],
+                    dst,
+                )
+            }
+            _ => {
+                let t = self.alloc(1);
+                self.value(v, t);
+                self.tagged(H::Write, &[addr(p), i64::from(t), d], dst)
+            }
+        }
+    }
+
+    fn compound(&mut self, e: &Expr, p: &Place, v: &Expr, dst: u32) -> CV {
+        let d = i64::from(dst);
+        match p {
+            Place::Index(o, k, ..) => {
+                let t = self.alloc(3);
+                self.value(o, t);
+                self.value(k, t + 1);
+                self.value(v, t + 2);
+                self.tagged(
+                    H::CompoundObj,
+                    &[addr(e), i64::from(t), i64::from(t + 1), i64::from(t + 2), d],
+                    dst,
+                )
+            }
+            Place::Member(o, _) => {
+                let t = self.alloc(2);
+                self.value(o, t);
+                self.value(v, t + 1);
+                self.tagged(
+                    H::CompoundObj,
+                    &[
+                        addr(e),
+                        i64::from(t),
+                        i64::from(NO_TEMP),
+                        i64::from(t + 1),
+                        d,
+                    ],
+                    dst,
+                )
+            }
+            _ => {
+                let t = self.alloc(2);
+                self.tagged(H::CompoundOld, &[addr(e), i64::from(t)], t);
+                self.value(v, t + 1);
+                self.tagged(
+                    H::CompoundFinish,
+                    &[addr(e), i64::from(t), i64::from(t + 1), d],
+                    dst,
+                )
+            }
+        }
+    }
+
+    /// `x op= v` on a dynamic slot.
+    fn compound_dyn(
+        &mut self,
+        e: &Expr,
+        op: leekscript_vm::ir::AssignOp,
+        s: usize,
+        v: &Expr,
+        dst: u32,
+    ) -> CV {
+        let Rep::Dyn(tv, bv, st) = self.rep(s) else {
+            unreachable!("dynamic slot");
+        };
+        self.cov.native += 1;
+        let told = self.alloc(2);
+        let tval = told + 1;
+        // The old value is read before the right operand is evaluated.
+        let old_tag = self.b.use_var(tv);
+        let old_bits = self.b.use_var(bv);
+        let old_ref = self.is_tag(old_tag, TAG_REF);
+        self.when(old_ref, |g| {
+            g.call(H::Clone, &[i64::from(st), i64::from(told)]);
+        });
+        let old = CV::D {
+            tag: old_tag,
+            bits: old_bits,
+            temp: told,
+            full: false,
+        };
+        let cv = self.expr(v, tval);
+        let bop = analysis::assign_binop(op);
+        let int_only = matches!(
+            bop,
+            Some(
+                BinOp::IntDiv
+                    | BinOp::BitAnd
+                    | BinOp::BitOr
+                    | BinOp::BitXor
+                    | BinOp::Shl
+                    | BinOp::Shr
+                    | BinOp::UShr
+            )
+        );
+        let fast_ok = match bop {
+            None => self.b.ins().iconst(types::I8, 0),
+            Some(_) if int_only => {
+                let a = self.is_int(old);
+                let b = self.is_int(cv);
+                self.b.ins().band(a, b)
+            }
+            Some(_) => {
+                let a = self.is_num(old);
+                let b = self.is_num(cv);
+                self.b.ins().band(a, b)
+            }
+        };
+        let fast = self.b.create_block();
+        let slow = self.b.create_block();
+        let merge = self.b.create_block();
+        self.b.ins().brif(fast_ok, fast, &[], slow, &[]);
+        let dirty = self.line_dirty;
+        self.enter(fast);
+        if let Some(bop) = bop {
+            if int_only {
+                let x = self.int_bits(old);
+                let y = self.int_bits(cv);
+                let r = self.int_op(bop, x, y);
+                let t = self.tag_const(TAG_INT);
+                self.b.def_var(tv, t);
+                self.b.def_var(bv, r);
+            } else if bop == BinOp::Div {
+                let x = self.real_of(old);
+                let y = self.real_of(cv);
+                let r = self.b.ins().fdiv(x, y);
+                let r = self.bits_of_f64(r);
+                let t = self.tag_const(TAG_REAL);
+                self.b.def_var(tv, t);
+                self.b.def_var(bv, r);
+            } else {
+                let ia = self.is_int(old);
+                let ib = self.is_int(cv);
+                let both = self.b.ins().band(ia, ib);
+                let ints = self.b.create_block();
+                let reals = self.b.create_block();
+                self.b.ins().brif(both, ints, &[], reals, &[]);
+                self.enter(ints);
+                let x = self.int_bits(old);
+                let y = self.int_bits(cv);
+                let r = self.int_op(bop, x, y);
+                let t = self.tag_const(TAG_INT);
+                self.b.def_var(tv, t);
+                self.b.def_var(bv, r);
+                self.jump(merge);
+                self.enter(reals);
+                let x = self.real_of(old);
+                let y = self.real_of(cv);
+                let r = self.real_op(bop, x, y);
+                let r = self.bits_of_f64(r);
+                let t = self.tag_const(TAG_REAL);
+                self.b.def_var(tv, t);
+                self.b.def_var(bv, r);
+            }
+        }
+        self.jump(merge);
+        self.enter(slow);
+        self.line_dirty = dirty;
+        self.materialize(old, told);
+        self.materialize(cv, tval);
+        let d = self.tagged(
+            H::CompoundDyn,
+            &[addr(e), i64::from(told), i64::from(tval), i64::from(st)],
+            st,
+        );
+        if let CV::D { tag, bits, .. } = d {
+            self.b.def_var(tv, tag);
+            self.b.def_var(bv, bits);
+        }
+        self.jump(merge);
+        self.b.seal_block(merge);
+        self.join(merge);
+        if dst == NO_TEMP {
+            return self.null_cv(dst);
+        }
+        self.read_dyn(s, dst)
+    }
+
+    /// `x++` and the other forms on a dynamic slot.
+    fn incdec_dyn(&mut self, e: &Expr, s: usize, inc: bool, prefix: bool, dst: u32) -> CV {
+        let Rep::Dyn(tv, bv, st) = self.rep(s) else {
+            unreachable!("dynamic slot");
+        };
+        self.cov.native += 1;
+        let res_tag = self.b.declare_var(types::I32);
+        let res_bits = self.b.declare_var(types::I64);
+        let tag = self.b.use_var(tv);
+        let bits = self.b.use_var(bv);
+        let is_int = self.is_tag(tag, TAG_INT);
+        let is_real = self.is_tag(tag, TAG_REAL);
+        let ok = self.b.ins().bor(is_int, is_real);
+        let fast = self.b.create_block();
+        let slow = self.b.create_block();
+        let merge = self.b.create_block();
+        self.b.ins().brif(ok, fast, &[], slow, &[]);
+        let dirty = self.line_dirty;
+        self.enter(fast);
+        let d: i64 = if inc { 1 } else { -1 };
+        let ni = self.b.ins().iadd_imm_s(bits, d);
+        let f = self.f64_of_bits(bits);
+        let one = self.b.ins().f64const(d as f64);
+        let nf = self.b.ins().fadd(f, one);
+        let nfb = self.bits_of_f64(nf);
+        let new = self.b.ins().select(is_int, ni, nfb);
+        self.b.def_var(tv, tag);
+        self.b.def_var(bv, new);
+        let result = if prefix {
+            new
+        } else {
+            // Untyped: the value is `new ∓ 1` (the old integer; the real rounded back).
+            let back = self.b.ins().fsub(nf, one);
+            let backb = self.bits_of_f64(back);
+            self.b.ins().select(is_int, bits, backb)
+        };
+        self.b.def_var(res_tag, tag);
+        self.b.def_var(res_bits, result);
+        self.jump(merge);
+        self.enter(slow);
+        self.line_dirty = dirty;
+        // The helper works on the slot's value in its temporary.
+        let is_ref = self.is_tag(tag, TAG_REF);
+        let not_ref = self.b.ins().bxor_imm_s(is_ref, 1);
+        self.when(not_ref, |g| {
+            let t = g.iconst(i64::from(st));
+            g.call_vals(H::BoxDyn, &[t, tag, bits]);
+        });
+        self.cov.helper += 1;
+        let status = self
+            .call(H::IncDecDyn, &[addr(e), i64::from(st), i64::from(dst)])
+            .expect("status");
+        self.check(status);
+        let rt = self.call_out_tag(0);
+        let rb = self.out_load(1);
+        let nt = self.call_out_tag(2);
+        let nb = self.out_load(3);
+        self.b.def_var(tv, nt);
+        self.b.def_var(bv, nb);
+        self.b.def_var(res_tag, rt);
+        self.b.def_var(res_bits, rb);
+        self.jump(merge);
+        self.b.seal_block(merge);
+        self.join(merge);
+        CV::D {
+            tag: self.b.use_var(res_tag),
+            bits: self.b.use_var(res_bits),
+            temp: dst,
+            full: false,
+        }
+    }
+
+    fn call_expr(&mut self, callee: &Callee, args: &[Expr], dst: u32) -> CV {
+        let (mut pre, mut pre2) = (NO_TEMP, NO_TEMP);
+        let mut skip: Option<(Block, Variable, Variable)> = None;
+        match callee {
+            Callee::Value(x) => {
+                pre = self.alloc(1);
+                self.value(x, pre);
+            }
+            Callee::Method(o, _, _, optional, _) => {
+                pre = self.alloc(1);
+                let co = self.expr(o, pre);
+                self.materialize(co, pre);
+                if *optional {
+                    let tag_v = self.b.declare_var(types::I32);
+                    let bits_v = self.b.declare_var(types::I64);
+                    let z = self.tag_const(TAG_NULL);
+                    self.b.def_var(tag_v, z);
+                    let z = self.iconst(0);
+                    self.b.def_var(bits_v, z);
+                    let tag = self.tag_of(co);
+                    let n = self.is_tag(tag, TAG_NULL);
+                    let go = self.b.create_block();
+                    let merge = self.b.create_block();
+                    self.b.ins().brif(n, merge, &[], go, &[]);
+                    self.enter(go);
+                    skip = Some((merge, tag_v, bits_v));
+                }
+            }
+            Callee::Index(o, k) => {
+                pre = self.alloc(2);
+                pre2 = pre + 1;
+                self.value(o, pre);
+                self.value(k, pre2);
+            }
+            _ => {}
+        }
+        let n = args.len() as u32;
+        let t0 = self.alloc(n);
+        for (i, a) in args.iter().enumerate() {
+            self.value(a, t0 + i as u32);
+        }
+        let r = self.tagged(
+            H::Call,
+            &[
+                addr(callee),
+                i64::from(pre),
+                i64::from(pre2),
+                i64::from(t0),
+                i64::from(n),
+                i64::from(dst),
+            ],
+            dst,
+        );
+        let Some((merge, tag_v, bits_v)) = skip else {
+            return r;
+        };
+        if let CV::D { tag, bits, .. } = r {
+            self.b.def_var(tag_v, tag);
+            self.b.def_var(bits_v, bits);
+        }
+        let dirty = self.line_dirty;
+        self.jump(merge);
+        self.b.seal_block(merge);
+        self.join(merge);
+        self.line_dirty |= dirty;
+        CV::D {
+            tag: self.b.use_var(tag_v),
+            bits: self.b.use_var(bits_v),
+            temp: dst,
+            full: false,
+        }
+    }
+}
+
+/// Whether evaluating `e` cannot store into a local of the running body.
+fn no_writes(e: &Expr) -> bool {
+    if matches!(
+        e,
+        Expr::Assign(..) | Expr::Compound(..) | Expr::IncDec { .. } | Expr::CoalesceAssign(..)
+    ) {
+        return false;
+    }
+    let mut ok = true;
+    analysis::expr_children(e, &mut |c| ok &= no_writes(c));
+    ok
+}
+
+fn count_expr(e: &Expr) -> usize {
+    let mut n = 1;
+    analysis::expr_children(e, &mut |c| n += count_expr(c));
+    n
+}
+
+fn count_stmt(s: &Stmt) -> usize {
+    let mut n = 1;
+    let mut exprs: Vec<&Expr> = Vec::new();
+    let mut stmts: Vec<&Stmt> = Vec::new();
+    analysis::stmt_children(s, &mut |e| exprs.push(e), &mut |st| stmts.push(st));
+    for e in exprs {
+        n += count_expr(e);
+    }
+    for st in stmts {
+        n += count_stmt(st);
+    }
+    n
+}

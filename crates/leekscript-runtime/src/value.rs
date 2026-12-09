@@ -1424,13 +1424,30 @@ impl ClassDef {
 
     /// Number of instance fields of the whole hierarchy.
     pub fn field_count(&self) -> usize {
-        self.chain().iter().map(|c| c.fields.len()).sum()
+        let mut n = 0;
+        let mut c = Some(self);
+        while let Some(k) = c {
+            n += k.fields.len();
+            c = k.parent.as_deref();
+        }
+        n
     }
 
     /// Index of a field in the instance layout (the most derived declaration wins).
     pub fn field_index(&self, name: &str) -> Option<usize> {
-        let all = self.all_fields();
-        all.iter().rposition(|f| &*f.name == name)
+        // The layout is root first: walk up from `self`, the fields of each class ending
+        // where those of its descendants begin.
+        let mut end = self.field_count();
+        let mut c = Some(self);
+        while let Some(k) = c {
+            let start = end - k.fields.len();
+            if let Some(i) = k.fields.iter().rposition(|f| &*f.name == name) {
+                return Some(start + i);
+            }
+            end = start;
+            c = k.parent.as_deref();
+        }
+        None
     }
 
     /// Whether `self` is `other` or one of its descendants (identity on class values).

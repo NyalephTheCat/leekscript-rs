@@ -17,11 +17,11 @@ pub const DEFAULT_OPERATIONS_LIMIT: i64 = 20_000_000;
 ///
 /// The counter is shared with the AI's [`Ram`] handle once linked ([`Ram::link_ops`]), so that
 /// containers can bill unchecked work of their own (hash-key lookups, operations §3.5): a clone
-/// of an `Ops` shares its counter.
+/// of an `Ops` shares its counter and its limit.
 #[derive(Debug, Clone)]
 pub struct Ops {
     counter: Rc<Cell<i64>>,
-    limit: i64,
+    limit: Rc<Cell<i64>>,
 }
 
 impl Default for Ops {
@@ -35,7 +35,7 @@ impl Ops {
     pub fn new(limit: i64) -> Self {
         Ops {
             counter: Rc::new(Cell::new(0)),
-            limit,
+            limit: Rc::new(Cell::new(limit)),
         }
     }
 
@@ -46,7 +46,7 @@ impl Ops {
         let n = n.min(i32::MAX as i64);
         let c = self.counter.get().wrapping_add(n);
         self.counter.set(c);
-        if c >= self.limit {
+        if c >= self.limit.get() {
             return Err(RuntimeError::too_much_operations());
         }
         Ok(())
@@ -75,12 +75,20 @@ impl Ops {
 
     /// The limit (`getMaxOperations()`).
     pub fn limit(&self) -> i64 {
-        self.limit
+        self.limit.get()
     }
 
     /// Changes the limit.
     pub fn set_limit(&mut self, limit: i64) {
-        self.limit = limit;
+        self.limit.set(limit);
+    }
+
+    /// The memory locations of the counter and of the limit, for compiling backends that
+    /// charge inline: both stay valid (and are the ones [`Ops::charge`] uses) as long as this
+    /// `Ops` or a clone of it is alive. Reading or writing through them is only sound while no
+    /// other access to the counter is in progress (the AI is single-threaded).
+    pub fn raw_parts(&self) -> (*mut i64, *mut i64) {
+        (self.counter.as_ptr(), self.limit.as_ptr())
     }
 }
 

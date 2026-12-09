@@ -1,5 +1,7 @@
 //! The tree-walking interpreter over [`crate::ir`].
 
+pub mod backend;
+
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -163,6 +165,11 @@ pub(crate) struct VmState {
     lines: Vec<(u32, u32)>,
     /// The trace at the point a fatal error was raised (taken by the outcome).
     pub(crate) error_trace: Option<String>,
+    /// A compiling backend running function bodies in place of the interpreter.
+    pub(crate) backend: Option<Rc<dyn backend::Backend>>,
+    /// Value-temporary and walk buffers of compiled bodies, reused between calls.
+    #[allow(clippy::type_complexity)]
+    temp_pool: Vec<(Vec<Value>, Vec<(ForIter, Value)>)>,
 }
 
 impl VmState {
@@ -195,6 +202,8 @@ impl VmState {
             initialised: false,
             lines: Vec::new(),
             error_trace: None,
+            backend: None,
+            temp_pool: Vec::new(),
         }
     }
 
@@ -330,6 +339,32 @@ impl<'p, 'h> Vm<'p, 'h> {
             .map(|p| p.0)
     }
 
+    /// [`Vm::chain`] without allocation.
+    fn chain_iter(&self, c: ClassIdx) -> impl Iterator<Item = ClassIdx> + use<'p> {
+        let classes: &'p [Class] = &self.prog.classes;
+        let mut next = Some(c);
+        let mut yielded = 0usize;
+        std::iter::from_fn(move || {
+            let cur = next?;
+            yielded += 1;
+            next = classes[cur].parent.filter(|&p| {
+                // Stop before a class already walked (a cycle).
+                let mut k = c;
+                for _ in 0..yielded {
+                    if k == p {
+                        return false;
+                    }
+                    match classes[k].parent {
+                        Some(q) => k = q,
+                        None => break,
+                    }
+                }
+                true
+            });
+            Some(cur)
+        })
+    }
+
     /// The class chain from `c` up (most derived first).
     fn chain(&self, c: ClassIdx) -> Vec<ClassIdx> {
         let mut out = vec![c];
@@ -351,7 +386,7 @@ impl<'p, 'h> Vm<'p, 'h> {
         n: usize,
         is_static: bool,
     ) -> Option<(ClassIdx, MethodDef)> {
-        for c in self.chain(class) {
+        for c in self.chain_iter(class) {
             let list = if is_static {
                 &self.prog.classes[c].static_methods
             } else {
@@ -368,7 +403,7 @@ impl<'p, 'h> Vm<'p, 'h> {
     }
 
     fn has_method(&self, class: ClassIdx, name: &str, is_static: bool) -> bool {
-        self.chain(class).iter().any(|&c| {
+        self.chain_iter(class).any(|c| {
             let list = if is_static {
                 &self.prog.classes[c].static_methods
             } else {
@@ -403,7 +438,7 @@ impl<'p, 'h> Vm<'p, 'h> {
     }
 
     fn static_field(&self, class: ClassIdx, name: &str) -> Option<(ClassIdx, usize)> {
-        for c in self.chain(class) {
+        for c in self.chain_iter(class) {
             if let Some(j) = self.prog.classes[c]
                 .static_fields
                 .iter()
@@ -797,14 +832,31 @@ impl<'p, 'h> Vm<'p, 'h> {
     pub fn run_main(&mut self) -> R<Value> {
         let main = &self.prog.funcs[0];
         let mut frame = Frame::new(main.slots, Rc::new(Vec::new()), Value::Null, None);
-        let prog = self.prog;
         self.s.lines.push((0, 0));
-        let r = self.exec_block(&prog.funcs[0].body, &mut frame);
+        let r = self.run_body(0, &mut frame);
         self.leave_frame(r.is_err());
         match r? {
             Flow::Return(v) => Ok(v),
             _ => Ok(Value::Null),
         }
+    }
+
+    /// Runs the body of function `fi` in `frame`: through the backend when it compiled it,
+    /// else by interpretation.
+    fn run_body(&mut self, fi: FuncIdx, frame: &mut Frame) -> R<Flow> {
+        if let Some(b) = self.s.backend.clone()
+            && b.compiled(fi)
+        {
+            let mut body = backend::Body::new(self, frame);
+            let r = b.run(fi, &mut body);
+            let ret = body.finish();
+            return r.map(|exit| match exit {
+                backend::Exit::End => Flow::Normal,
+                backend::Exit::Return => Flow::Return(ret),
+            });
+        }
+        let prog = self.prog;
+        self.exec_block(&prog.funcs[fi].body, frame)
     }
 
     fn exec_block(&mut self, stmts: &[Stmt], f: &mut Frame) -> R<Flow> {
@@ -1334,11 +1386,34 @@ impl<'p, 'h> Vm<'p, 'h> {
     }
 
     fn compound(&mut self, op: AssignOp, p: &Place, value: &Expr, f: &mut Frame) -> R<Value> {
+        match p {
+            Place::Index(..) | Place::Member(..) => {
+                let (o, k) = self.place_parts(p, f)?.unwrap_or_default();
+                let v = self.eval(value, f)?;
+                self.compound_obj(op, p, o, k, v, f)
+            }
+            _ => {
+                let old = self.compound_old(op, p, f)?;
+                let v = self.eval(value, f)?;
+                self.compound_finish(op, p, old, v, f)
+            }
+        }
+    }
+
+    /// `o[k] op= v` / `o.name op= v` once the object, the key (the name for a member) and the
+    /// value are evaluated.
+    fn compound_obj(
+        &mut self,
+        op: AssignOp,
+        p: &Place,
+        o: Value,
+        k: Value,
+        v: Value,
+        f: &mut Frame,
+    ) -> R<Value> {
         let v5 = self.s.ctx.v(5);
         match p {
             Place::Index(_, _, _, vc) => {
-                let (o, k) = self.place_parts(p, f)?.unwrap_or_default();
-                let v = self.eval(value, f)?;
                 let bit = matches!(
                     op,
                     AssignOp::Shl
@@ -1408,23 +1483,69 @@ impl<'p, 'h> Vm<'p, 'h> {
                     }
                 }
             }
-            Place::Member(..) => {
-                let (o, k) = self.place_parts(p, f)?.unwrap_or_default();
+            _ => {
                 let name = match &k {
                     Value::Str(s) => s.to_string_lossy(),
                     _ => String::new(),
                 };
-                let v = self.eval(value, f)?;
                 self.compound_member(op, &o, &name, v, f.class)
             }
-            Place::Static(c, n) => {
-                let old = self.get_static(*c, n, f.class)?;
-                let v = self.eval(value, f)?;
-                let r = self.compute(op, &old, &v, v5)?;
-                self.set_static(*c, n, r)
-            }
-            _ => self.compound_simple(op, p, value, f),
         }
+    }
+
+    /// The current value of the target of a compound assignment on a variable, global,
+    /// `this` field or static field (read before the right operand is evaluated).
+    fn compound_old(&mut self, op: AssignOp, p: &Place, f: &mut Frame) -> R<Value> {
+        if let Place::Static(c, n) = p {
+            return self.get_static(*c, n, f.class);
+        }
+        let mut old = self.read_place(p, f, None)?;
+        // A null in a `big_integer?` slot is converted first for the operators that
+        // follow the static type (`\ & | ^ << >> >>>`, semantics §2.4.2).
+        let static_big_op = matches!(
+            op,
+            AssignOp::IntDiv
+                | AssignOp::BitAnd
+                | AssignOp::BitOr
+                | AssignOp::BitXor
+                | AssignOp::Shl
+                | AssignOp::Shr
+                | AssignOp::UShr
+        );
+        // Oracle: only for plain locals, globals and implicit `this` fields (a captured
+        // variable lives in an untyped wrapper; statics and `this.f` are dynamic).
+        let big_slot = match p {
+            Place::Local(_, Conv::Big(_)) | Place::Global(_, Conv::Big(_)) => true,
+            Place::ThisField(n) => match &f.this {
+                Value::Instance(i) => matches!(self.field_conv(i, n), Conv::Big(_)),
+                _ => false,
+            },
+            _ => false,
+        };
+        if static_big_op && old.is_null() && big_slot {
+            let b = to_big(&mut self.s.ctx, &old)?;
+            let ram = self.s.ctx.ram.clone();
+            old = Value::big(&ram, b)?;
+        }
+        Ok(old)
+    }
+
+    /// Completes a compound assignment begun by [`Vm::compound_old`] with the evaluated right
+    /// operand.
+    fn compound_finish(
+        &mut self,
+        op: AssignOp,
+        p: &Place,
+        old: Value,
+        v: Value,
+        f: &mut Frame,
+    ) -> R<Value> {
+        let v5 = self.s.ctx.v(5);
+        if let Place::Static(c, n) = p {
+            let r = self.compute(op, &old, &v, v5)?;
+            return self.set_static(*c, n, r);
+        }
+        self.compound_simple(op, p, old, v, f)
     }
 
     /// `o.name op= v` (also `o[name] op= v` on objects, instances and class values).
@@ -1485,46 +1606,19 @@ impl<'p, 'h> Vm<'p, 'h> {
         }
     }
 
-    /// Compound assignment on a variable, global, `this` field or static field.
+    /// Compound assignment on a variable, global or `this` field, the target's value and the
+    /// right operand evaluated.
     fn compound_simple(
         &mut self,
         op: AssignOp,
         p: &Place,
-        value: &Expr,
+        old: Value,
+        mut v: Value,
         f: &mut Frame,
     ) -> R<Value> {
         let v5 = self.s.ctx.v(5);
         {
             {
-                let mut old = self.read_place(p, f, None)?;
-                // A null in a `big_integer?` slot is converted first for the operators that
-                // follow the static type (`\ & | ^ << >> >>>`, semantics §2.4.2).
-                let static_big_op = matches!(
-                    op,
-                    AssignOp::IntDiv
-                        | AssignOp::BitAnd
-                        | AssignOp::BitOr
-                        | AssignOp::BitXor
-                        | AssignOp::Shl
-                        | AssignOp::Shr
-                        | AssignOp::UShr
-                );
-                // Oracle: only for plain locals, globals and implicit `this` fields (a captured
-                // variable lives in an untyped wrapper; statics and `this.f` are dynamic).
-                let big_slot = match p {
-                    Place::Local(_, Conv::Big(_)) | Place::Global(_, Conv::Big(_)) => true,
-                    Place::ThisField(n) => match &f.this {
-                        Value::Instance(i) => matches!(self.field_conv(i, n), Conv::Big(_)),
-                        _ => false,
-                    },
-                    _ => false,
-                };
-                if static_big_op && old.is_null() && big_slot {
-                    let b = to_big(&mut self.s.ctx, &old)?;
-                    let ram = self.s.ctx.ram.clone();
-                    old = Value::big(&ram, b)?;
-                }
-                let mut v = self.eval(value, f)?;
                 // v5: adding an element to a typed field checks the element.
                 if v5
                     && op == AssignOp::Add
@@ -1685,6 +1779,10 @@ impl<'p, 'h> Vm<'p, 'h> {
     }
 
     fn incdec(&mut self, p: &Place, inc: bool, prefix: bool, f: &mut Frame) -> R<Value> {
+        if let Place::Index(..) | Place::Member(..) = p {
+            let (o, k) = self.place_parts(p, f)?.unwrap_or_default();
+            return self.incdec_obj(p, o, k, inc, prefix, f);
+        }
         let one = Value::Int(1);
         let step = |vm: &mut Self, v: &Value| -> R<Value> {
             if inc {
@@ -1749,64 +1847,83 @@ impl<'p, 'h> Vm<'p, 'h> {
                 }
                 Ok(val)
             }
-            Place::Index(_, _, _, vc) => {
+            Place::Index(..) | Place::Member(..) => {
                 let (o, k) = self.place_parts(p, f)?.unwrap_or_default();
-                match &o {
-                    Value::Legacy(a) => {
-                        let key = self.legacy_slot(a, &k)?;
-                        let old = a.get(&key).unwrap_or_default();
-                        let (new, val) = self.box_step(&old, inc, prefix)?;
-                        if let Some(n) = new {
-                            a.set_existing(&key, n);
-                        }
-                        Ok(val)
-                    }
-                    Value::Array(a) => {
-                        let Some(i) = access::array_write_index(self, a, &k)? else {
-                            return Ok(Value::Null);
-                        };
-                        let old = a.get(i).unwrap_or_default();
-                        let new = step(self, &old)?;
-                        let new = self.convert_elem(new, vc)?;
-                        a.set(i, new.clone());
-                        Ok(if prefix { new } else { old })
-                    }
-                    Value::Map(m) => {
-                        self.s.ctx.charge_unchecked(5);
-                        if self.s.ctx.v(5) && self.s.ctx.strict && !m.contains_key(&k) {
-                            return Err(RuntimeError::new(ErrorCode::MapKeyNotFound));
-                        }
-                        let old = m.get(&k).unwrap_or_default();
-                        let new = step(self, &old)?;
-                        let new = self.convert_elem(new, vc)?;
-                        m.insert(k, new.clone())?;
-                        Ok(if prefix { new } else { old })
-                    }
-                    Value::Object(_) | Value::Instance(_) | Value::Class(_) => {
-                        let name = render::to_lstr(self, &k)?.to_string_lossy();
-                        self.incdec_member(&o, &name, inc, prefix, f.class)
-                    }
-                    _ => {
-                        if !self.s.legacy || self.s.ctx.v(3) {
-                            log_error(
-                                self,
-                                ErrorCode::ValueIsNotAnArray,
-                                std::slice::from_ref(&o),
-                            )?;
-                        }
-                        Ok(Value::Null)
-                    }
-                }
+                self.incdec_obj(p, o, k, inc, prefix, f)
             }
-            Place::Member(..) => {
-                let (o, k) = self.place_parts(p, f)?.unwrap_or_default();
+            Place::Invalid => Ok(Value::Null),
+        }
+    }
+
+    /// `o[k]++` / `o.name++` (and the other forms) once the object and the key (the name for a
+    /// member) are evaluated.
+    fn incdec_obj(
+        &mut self,
+        p: &Place,
+        o: Value,
+        k: Value,
+        inc: bool,
+        prefix: bool,
+        f: &mut Frame,
+    ) -> R<Value> {
+        let one = Value::Int(1);
+        let step = |vm: &mut Self, v: &Value| -> R<Value> {
+            if inc {
+                operators::add(vm, v, &one)
+            } else {
+                operators::sub(&mut vm.s.ctx, v, &one)
+            }
+        };
+        match p {
+            Place::Index(_, _, _, vc) => match &o {
+                Value::Legacy(a) => {
+                    let key = self.legacy_slot(a, &k)?;
+                    let old = a.get(&key).unwrap_or_default();
+                    let (new, val) = self.box_step(&old, inc, prefix)?;
+                    if let Some(n) = new {
+                        a.set_existing(&key, n);
+                    }
+                    Ok(val)
+                }
+                Value::Array(a) => {
+                    let Some(i) = access::array_write_index(self, a, &k)? else {
+                        return Ok(Value::Null);
+                    };
+                    let old = a.get(i).unwrap_or_default();
+                    let new = step(self, &old)?;
+                    let new = self.convert_elem(new, vc)?;
+                    a.set(i, new.clone());
+                    Ok(if prefix { new } else { old })
+                }
+                Value::Map(m) => {
+                    self.s.ctx.charge_unchecked(5);
+                    if self.s.ctx.v(5) && self.s.ctx.strict && !m.contains_key(&k) {
+                        return Err(RuntimeError::new(ErrorCode::MapKeyNotFound));
+                    }
+                    let old = m.get(&k).unwrap_or_default();
+                    let new = step(self, &old)?;
+                    let new = self.convert_elem(new, vc)?;
+                    m.insert(k, new.clone())?;
+                    Ok(if prefix { new } else { old })
+                }
+                Value::Object(_) | Value::Instance(_) | Value::Class(_) => {
+                    let name = render::to_lstr(self, &k)?.to_string_lossy();
+                    self.incdec_member(&o, &name, inc, prefix, f.class)
+                }
+                _ => {
+                    if !self.s.legacy || self.s.ctx.v(3) {
+                        log_error(self, ErrorCode::ValueIsNotAnArray, std::slice::from_ref(&o))?;
+                    }
+                    Ok(Value::Null)
+                }
+            },
+            _ => {
                 let name = match &k {
                     Value::Str(s) => s.to_string_lossy(),
                     _ => String::new(),
                 };
                 self.incdec_member(&o, &name, inc, prefix, f.class)
             }
-            Place::Invalid => Ok(Value::Null),
         }
     }
 
@@ -2476,7 +2593,7 @@ impl<'p, 'h> Vm<'p, 'h> {
         let Some(ci) = Self::class_idx(&inst.class) else {
             return Conv::None;
         };
-        for c in self.chain(ci) {
+        for c in self.chain_iter(ci) {
             if let Some(f) = self.prog.classes[c].fields.iter().find(|f| f.name == name) {
                 return f.conv.clone();
             }
@@ -2564,7 +2681,7 @@ impl<'p, 'h> Vm<'p, 'h> {
         is_static: bool,
     ) -> Vec<(ClassIdx, MethodDef)> {
         let mut out = Vec::new();
-        for c in self.chain(class) {
+        for c in self.chain_iter(class) {
             let list = if is_static {
                 &self.prog.classes[c].static_methods
             } else {
@@ -2665,6 +2782,30 @@ impl<'p, 'h> Vm<'p, 'h> {
         }
     }
 
+    /// The layout index of the field `name` that [`Vm::get_member`] reads on an instance of
+    /// user class `ci` from code of class `from`, when the read is allowed (else `None`: the
+    /// full read logs or finds no field).
+    fn visible_field(
+        &self,
+        ci: ClassIdx,
+        inst: &Instance,
+        name: &str,
+        from: Option<ClassIdx>,
+    ) -> Option<usize> {
+        if name == "class" {
+            return None;
+        }
+        for c in self.chain_iter(ci) {
+            if let Some(fd) = self.prog.classes[c].fields.iter().find(|x| x.name == name) {
+                if !self.visible(c, fd.visibility, from) {
+                    return None;
+                }
+                return Some(self.field_index(inst, name).unwrap_or(0));
+            }
+        }
+        None
+    }
+
     fn get_member(&mut self, o: &Value, name: &str, from: Option<ClassIdx>) -> R<Value> {
         if name == "class" {
             return Ok(Value::Class(self.s.ctx.classes.class_of(o)));
@@ -2675,7 +2816,7 @@ impl<'p, 'h> Vm<'p, 'h> {
                     return Ok(Value::Null);
                 };
                 // Field lookup (most derived declaration).
-                for c in self.chain(ci) {
+                for c in self.chain_iter(ci) {
                     if let Some(fd) = self.prog.classes[c].fields.iter().find(|x| x.name == name) {
                         if !self.visible(c, fd.visibility, from) {
                             let code = if fd.visibility == Visibility::Private {
@@ -2909,7 +3050,7 @@ impl<'p, 'h> Vm<'p, 'h> {
                 let Some(ci) = Self::class_idx(&inst.class) else {
                     return Ok(Value::Null);
                 };
-                for c in self.chain(ci) {
+                for c in self.chain_iter(ci) {
                     if let Some(fd) = self.prog.classes[c].fields.iter().find(|x| x.name == name) {
                         if fd.is_final && !(self.s.in_ctor && from == Some(c)) {
                             log_error(
@@ -3080,46 +3221,95 @@ impl<'p, 'h> Vm<'p, 'h> {
     }
 
     fn call(&mut self, callee: &Callee, args: &[Expr], f: &mut Frame) -> R<Value> {
+        if self.s.v1 {
+            return self.call_v1(callee, args, f);
+        }
+        let (pre, pre2) = match callee {
+            Callee::Value(x) => (self.eval(x, f)?, Value::Null),
+            Callee::Method(o, _, _, optional, _) => {
+                let o = self.eval(o, f)?;
+                if *optional && o.is_null() {
+                    return Ok(Value::Null);
+                }
+                (o, Value::Null)
+            }
+            Callee::Index(o, k) => {
+                let o = self.eval(o, f)?;
+                let k = self.eval(k, f)?;
+                (o, k)
+            }
+            _ => (Value::Null, Value::Null),
+        };
+        let args = self.eval_args(args, f)?;
+        self.call_dispatch(callee, pre, pre2, args, f)
+    }
+
+    /// v1 calls: the cells of variable and element arguments are kept for `@` parameters.
+    #[cold]
+    #[inline(never)]
+    fn call_v1(&mut self, callee: &Callee, args: &[Expr], f: &mut Frame) -> R<Value> {
         match callee {
             Callee::User(func) => {
-                if !self.s.v1 {
-                    let args = self.eval_args(args, f)?;
-                    return self.invoke(*func, args, Value::Null, None, Rc::new(Vec::new()), true);
-                }
                 let (args, refs) = self.eval_ref_args(args, f)?;
                 self.s.arg_refs = refs;
                 self.invoke(*func, args, Value::Null, None, Rc::new(Vec::new()), true)
             }
-            Callee::System(def) => {
-                let args = self.eval_args(args, f)?;
-                self.call_system(def, &args)
-            }
-            Callee::Namespace(def) => {
-                let args = self.eval_args(args, f)?;
-                self.call_system(def, &args)
-            }
-            Callee::Host(id) => {
-                let args = self.eval_args(args, f)?;
-                self.call_host(*id, &args)
-            }
             Callee::Value(x) => {
                 let v = self.eval(x, f)?;
-                if !self.s.v1 {
-                    let args = self.eval_args(args, f)?;
-                    return self.call_value(&v, args);
-                }
                 let (args, refs) = self.eval_ref_args(args, f)?;
                 self.s.arg_refs = refs;
                 let r = self.call_value(&v, args);
                 self.s.arg_refs.clear();
                 r
             }
-            Callee::Method(o, name, resolved, optional, dynamic) => {
+            Callee::Index(o, k) => {
+                let o = self.eval(o, f)?;
+                let k = self.eval(k, f)?;
+                let reflective = usize::from(matches!(o, Value::Instance(_)));
+                let (args, refs) = self.eval_ref_args(args, f)?;
+                self.s.arg_refs = refs;
+                self.s.reflective += reflective;
+                let r = self.call_index(&o, &k, args, f.class);
+                self.s.reflective -= reflective;
+                self.s.arg_refs.clear();
+                r
+            }
+            Callee::Method(o, _, _, optional, _) => {
                 let o = self.eval(o, f)?;
                 if *optional && o.is_null() {
                     return Ok(Value::Null);
                 }
                 let args = self.eval_args(args, f)?;
+                self.call_dispatch(callee, o, Value::Null, args, f)
+            }
+            _ => {
+                let args = self.eval_args(args, f)?;
+                self.call_dispatch(callee, Value::Null, Value::Null, args, f)
+            }
+        }
+    }
+
+    /// A call (versions 2+, and v1 callees without reference arguments) once the callee's
+    /// parts and the arguments are evaluated: `pre` is the called value (`Callee::Value`), the
+    /// receiver (`Callee::Method`, not null when `?.`) or the object (`Callee::Index`, `pre2`
+    /// being the key).
+    fn call_dispatch(
+        &mut self,
+        callee: &Callee,
+        pre: Value,
+        pre2: Value,
+        args: Vec<Value>,
+        f: &mut Frame,
+    ) -> R<Value> {
+        match callee {
+            Callee::User(func) => {
+                self.invoke(*func, args, Value::Null, None, Rc::new(Vec::new()), true)
+            }
+            Callee::System(def) | Callee::Namespace(def) => self.call_system(def, &args),
+            Callee::Host(id) => self.call_host(*id, &args),
+            Callee::Value(_) => self.call_value(&pre, args),
+            Callee::Method(_, name, resolved, _, dynamic) => {
+                let o = pre;
                 self.s.static_method = *resolved;
                 let reflective = *dynamic && matches!(o, Value::Instance(_));
                 self.s.reflective += usize::from(reflective);
@@ -3128,7 +3318,6 @@ impl<'p, 'h> Vm<'p, 'h> {
                 r
             }
             Callee::ThisMethod(c, name) => {
-                let args = self.eval_args(args, f)?;
                 let n = args.len();
                 // Instance method on `this` (virtual), else static.
                 if let Value::Instance(inst) = &f.this
@@ -3155,7 +3344,6 @@ impl<'p, 'h> Vm<'p, 'h> {
                 Ok(Value::Null)
             }
             Callee::SuperMethod(c, name) => {
-                let args = self.eval_args(args, f)?;
                 let Some(p) = self.prog.classes[*c].parent else {
                     return Ok(Value::Null);
                 };
@@ -3181,39 +3369,23 @@ impl<'p, 'h> Vm<'p, 'h> {
                     }
                 }
             }
-            Callee::Static(c, name) => {
-                let args = self.eval_args(args, f)?;
-                self.call_static(*c, name, args, f.class)
-            }
+            Callee::Static(c, name) => self.call_static(*c, name, args, f.class),
             Callee::ThisClassStatic(c, name) => {
-                let args = self.eval_args(args, f)?;
                 let ci = match &f.this {
                     Value::Instance(i) => Self::class_idx(&i.class).unwrap_or(*c),
                     _ => *c,
                 };
                 self.call_static(ci, name, args, f.class)
             }
-            Callee::Index(o, k) => {
-                let o = self.eval(o, f)?;
-                let k = self.eval(k, f)?;
+            Callee::Index(..) => {
+                let (o, k) = (pre, pre2);
                 let reflective = usize::from(matches!(o, Value::Instance(_)));
-                if !self.s.v1 {
-                    let args = self.eval_args(args, f)?;
-                    self.s.reflective += reflective;
-                    let r = self.call_index(&o, &k, args, f.class);
-                    self.s.reflective -= reflective;
-                    return r;
-                }
-                let (args, refs) = self.eval_ref_args(args, f)?;
-                self.s.arg_refs = refs;
                 self.s.reflective += reflective;
                 let r = self.call_index(&o, &k, args, f.class);
                 self.s.reflective -= reflective;
-                self.s.arg_refs.clear();
                 r
             }
             Callee::SuperCtor(c) => {
-                let args = self.eval_args(args, f)?;
                 let Some(p) = self.prog.classes[*c].parent else {
                     return Ok(Value::Null);
                 };
@@ -3221,12 +3393,8 @@ impl<'p, 'h> Vm<'p, 'h> {
                 self.run_constructor(p, &this, args)?;
                 Ok(Value::Null)
             }
-            Callee::New(c) => {
-                let args = self.eval_args(args, f)?;
-                self.construct(*c, args)
-            }
+            Callee::New(c) => self.construct(*c, args),
             Callee::NewBuiltin(b) => {
-                let args = self.eval_args(args, f)?;
                 let _ = args;
                 self.construct_builtin(*b)
             }
@@ -3802,7 +3970,7 @@ impl<'p, 'h> Vm<'p, 'h> {
         // `max_depth` limit, after which STACKOVERFLOW is raised).
         self.s.lines.push((0, 0));
         let r = stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
-            self.exec_block(&func.body, &mut frame)
+            self.run_body(fi, &mut frame)
         });
         self.leave_frame(r.is_err());
         self.s.in_ctor = saved_ctor;
@@ -3971,7 +4139,7 @@ impl<'p, 'h> Vm<'p, 'h> {
     fn run_constructor(&mut self, c: ClassIdx, this: &Value, args: Vec<Value>) -> R<()> {
         let n = args.len();
         for k in (0..=n).rev() {
-            for dc in self.chain(c) {
+            for dc in self.chain_iter(c) {
                 let found = self.prog.classes[dc]
                     .constructors
                     .iter()
@@ -4035,91 +4203,120 @@ fn foreach_steps(
     elem_cost: i64,
     f: &mut Frame,
 ) -> R<Flow> {
-    let step = |vm: &mut Vm<'_, '_>, k: Value, v: Value, f: &mut Frame| -> R<Option<Flow>> {
+    let mut it = ForIter::new(c);
+    while let Some((k, v)) = it.next()? {
         vm.s.ctx.charge(elem_cost)?;
         if let Some(kp) = key {
             vm.write_simple(kp, f, k)?;
         }
         vm.write_simple(value, f, v)?;
         match vm.exec_block(body, f)? {
-            Flow::Break => Ok(Some(Flow::Normal)),
-            Flow::Return(v) => Ok(Some(Flow::Return(v))),
-            _ => Ok(None),
+            Flow::Break => return Ok(Flow::Normal),
+            Flow::Return(v) => return Ok(Flow::Return(v)),
+            _ => {}
         }
-    };
-    match c {
-        // Legacy spec §3.7: live walk of the sequence (appended elements are visited).
-        Value::Legacy(a) => {
-            let mut i = 0usize;
-            while let Some((k, v)) = a.entry_at(i) {
-                if let Some(fl) = step(vm, k, v, f)? {
-                    return Ok(fl);
-                }
-                i += 1;
-            }
-        }
-        Value::Array(a) => {
-            let mut i = 0usize;
-            while i < a.len() {
-                let v = a.get(i).unwrap_or_default();
-                if let Some(fl) = step(vm, Value::Int(i as i64), v, f)? {
-                    return Ok(fl);
-                }
-                i += 1;
-            }
-        }
-        Value::Map(m) => {
-            let mut cur = MapCursor::new(m);
-            while let Some((k, v)) = cur.next_entry()? {
-                if let Some(fl) = step(vm, k, v, f)? {
-                    return Ok(fl);
-                }
-            }
-        }
-        Value::Set(s) => {
-            let mut cur = SetCursor::new(s);
-            let mut i = 0i64;
-            while let Some(v) = cur.next_value()? {
-                if let Some(fl) = step(vm, Value::Int(i), v, f)? {
-                    return Ok(fl);
-                }
-                i += 1;
-            }
-        }
-        Value::Interval(iv) => match iv.bounds {
-            Bounds::Int(..) => {
-                let (Some(mut x), Some(last)) = (iv.first_int(), iv.last_int()) else {
-                    return Ok(Flow::Normal);
-                };
-                let unbounded = !iv.is_right_bounded();
-                let mut k = 0i64;
-                while unbounded || x <= last {
-                    if let Some(fl) = step(vm, Value::Int(k), Value::Int(x), f)? {
-                        return Ok(fl);
-                    }
-                    x = x.wrapping_add(1);
-                    k += 1;
-                }
-            }
-            Bounds::Real(a, b) => {
-                let mut x = if iv.left_closed { a } else { a + 1.0 };
-                let mut k = 0i64;
-                loop {
-                    let ok = if iv.right_closed { x <= b } else { x < b };
-                    if !ok {
-                        break;
-                    }
-                    if let Some(fl) = step(vm, Value::Int(k), Value::Real(x), f)? {
-                        return Ok(fl);
-                    }
-                    x += 1.0;
-                    k += 1;
-                }
-            }
-        },
-        _ => {}
     }
     Ok(Flow::Normal)
+}
+
+/// The walk of a `for … in` loop over an iterable value (the value is kept alive until the
+/// walk is dropped).
+pub(crate) enum ForIter {
+    /// Legacy spec §3.7: live walk of the sequence (appended elements are visited).
+    Legacy(Rc<LegacyArray>, usize),
+    /// Live walk of the array (its length is read at each step).
+    Array(Rc<Array>, usize),
+    /// Fail-fast map cursor.
+    Map(MapCursor),
+    /// Fail-fast set cursor and the next key.
+    Set(SetCursor, i64),
+    /// Integer interval: the next value, the last one, whether it is unbounded, the next key.
+    Int(i64, i64, bool, i64),
+    /// Real interval: the interval, the next value, the next key.
+    Real(Rc<Interval>, f64, i64),
+    /// Nothing (left).
+    Done,
+}
+
+impl ForIter {
+    /// Starts walking an iterable value (anything else walks nothing).
+    pub(crate) fn new(c: Value) -> ForIter {
+        match c {
+            Value::Legacy(a) => ForIter::Legacy(a, 0),
+            Value::Array(a) => ForIter::Array(a, 0),
+            Value::Map(m) => ForIter::Map(MapCursor::new(m)),
+            Value::Set(s) => ForIter::Set(SetCursor::new(s), 0),
+            Value::Interval(iv) => match iv.bounds {
+                Bounds::Int(..) => match (iv.first_int(), iv.last_int()) {
+                    (Some(x), Some(last)) => {
+                        let unbounded = !iv.is_right_bounded();
+                        ForIter::Int(x, last, unbounded, 0)
+                    }
+                    _ => ForIter::Done,
+                },
+                Bounds::Real(a, _) => {
+                    let x = if iv.left_closed { a } else { a + 1.0 };
+                    ForIter::Real(iv, x, 0)
+                }
+            },
+            _ => ForIter::Done,
+        }
+    }
+
+    /// The next `(key, value)`, `None` at the end.
+    pub(crate) fn next(&mut self) -> R<Option<(Value, Value)>> {
+        Ok(match self {
+            ForIter::Legacy(a, i) => {
+                let e = a.entry_at(*i);
+                *i += 1;
+                e
+            }
+            ForIter::Array(a, i) => {
+                if *i < a.len() {
+                    let v = a.get(*i).unwrap_or_default();
+                    let k = Value::Int(*i as i64);
+                    *i += 1;
+                    Some((k, v))
+                } else {
+                    None
+                }
+            }
+            ForIter::Map(cur) => cur.next_entry()?,
+            ForIter::Set(cur, i) => match cur.next_value()? {
+                Some(v) => {
+                    let k = Value::Int(*i);
+                    *i += 1;
+                    Some((k, v))
+                }
+                None => None,
+            },
+            ForIter::Int(x, last, unbounded, k) => {
+                if *unbounded || *x <= *last {
+                    let r = (Value::Int(*k), Value::Int(*x));
+                    *x = x.wrapping_add(1);
+                    *k += 1;
+                    Some(r)
+                } else {
+                    None
+                }
+            }
+            ForIter::Real(iv, x, k) => {
+                let Bounds::Real(_, b) = iv.bounds else {
+                    return Ok(None);
+                };
+                let ok = if iv.right_closed { *x <= b } else { *x < b };
+                if ok {
+                    let r = (Value::Int(*k), Value::Real(*x));
+                    *x += 1.0;
+                    *k += 1;
+                    Some(r)
+                } else {
+                    None
+                }
+            }
+            ForIter::Done => None,
+        })
+    }
 }
 
 impl Host for Vm<'_, '_> {

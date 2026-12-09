@@ -74,6 +74,10 @@ pub mod ir;
 mod lower;
 
 pub use host::{HostFunctions, HostVm, NoHost, arg, array, array_v4, int_arg, map, string};
+pub use interp::backend::{
+    Backend, Body, Exit, MemberCache, NO_TEMP, Operand, Step, TAG_BOOL, TAG_INT, TAG_NULL,
+    TAG_REAL, TAG_REF,
+};
 
 use interp::{Vm, VmState};
 
@@ -389,6 +393,17 @@ impl Ai {
         self.manifest_hash
     }
 
+    /// The lowered program this AI runs.
+    pub fn program(&self) -> &Rc<ir::Program> {
+        &self.program
+    }
+
+    /// Runs the function bodies `backend` compiled with it instead of interpreting them
+    /// (`backend` must have been built from [`Ai::program`]); `None` interprets everything.
+    pub fn set_backend(&mut self, backend: Option<Rc<dyn Backend>>) {
+        self.state.backend = backend;
+    }
+
     /// The runtime context (operation counter and limit, RAM, random generator, log, clock).
     pub fn ctx(&self) -> &Ctx {
         &self.state.ctx
@@ -540,6 +555,18 @@ pub fn run_hosted(
     manifest: Option<&HostManifest>,
     host: &mut dyn HostFunctions,
 ) -> RunOutcome {
+    run_hosted_with(source, options, manifest, host, &|_| None)
+}
+
+/// [`run_hosted`] with the AI's function bodies run by the backend `backend` builds from
+/// the compiled program (`None`: interpreted).
+pub fn run_hosted_with(
+    source: &str,
+    options: &RunOptions,
+    manifest: Option<&HostManifest>,
+    host: &mut dyn HostFunctions,
+    backend: &dyn Fn(&Compiled) -> Option<Rc<dyn Backend>>,
+) -> RunOutcome {
     let compiled = compile(
         source,
         &CompileOptions {
@@ -559,10 +586,12 @@ pub fn run_hosted(
             clock: Clock::default(),
         },
     );
-    out.diagnostics = compiled.diagnostics;
     let Ok(mut ai) = ai else {
+        out.diagnostics = compiled.diagnostics;
         return out;
     };
+    ai.set_backend(backend(&compiled));
+    out.diagnostics = compiled.diagnostics;
     let mut logs = Vec::new();
     ai.ctx_mut().ops.set_limit(i64::MAX / 2);
     if let Err(e) = ai.init(host) {

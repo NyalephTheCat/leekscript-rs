@@ -13,7 +13,10 @@ parameter). Part of the project described in
 | `leekscript-host` | host manifests: functions (id, typed parameters, fixed cost, version range) and constants as data, with a stable content hash |
 | `leekscript-analysis` | name resolution, type inference, every analysis diagnostic with official codes and order |
 | `leekscript-vm` | lowering to an IR with static charges placed, reference interpreter with exact operation counts and RAM, host functions dispatched by manifest id, persistent AIs run turn by turn, multi-file programs (`include`) — conformance (official tests at `87f304f`, the commit the fight generator pins) v1 99.95%, v2–v5 100%, ops exact on every `ops` case |
-| Cranelift, LSP, formatter | next |
+| `leekscript-fmt` | formatter: comment-preserving, idempotent, token-exact (verified on every conformance snippet), WASM-clean |
+| `leekscript-ls` | language server: diagnostics across includes, hover, definition, references, completion, signature help, symbols, semantic tokens, rename, formatting |
+| `leekscript-cli` | `lsc`: `check`, `fmt`, `run`, `lsp`, `manifest validate` — editor setup in [`docs/editors.md`](docs/editors.md) (VS Code extension in `editors/vscode/`) |
+| `leekscript-jit` | Cranelift JIT of the IR as a backend of `leekscript-vm` AIs (`ExecMode::Jit`): bit-for-bit the interpreter's results, errors, operation counts, RAM and logs (differential conformance and random-program tests), native scalars and dynamic values, runtime helpers elsewhere; v1 runs interpreted; not WASM |
 
 ## Specification and conformance
 
