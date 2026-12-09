@@ -13,8 +13,21 @@ use crate::lstr::LStr;
 use crate::numfmt::{bigint_to_f64, parse_int, parse_java_double, parse_long, shortest_digits};
 use crate::value::{Bounds, Value};
 
-/// Truthiness `bool(v)` (semantics §3.1).
+/// Truthiness `bool(v)` (semantics §3.1). Scalars inline, the others out of line.
+#[inline]
 pub fn truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Int(i) => *i != 0,
+        Value::Real(r) => *r != 0.0,
+        _ => truthy_ref(v),
+    }
+}
+
+/// [`truthy`] of any value.
+#[inline(never)]
+fn truthy_ref(v: &Value) -> bool {
     match v {
         Value::Null => false,
         Value::Bool(b) => *b,

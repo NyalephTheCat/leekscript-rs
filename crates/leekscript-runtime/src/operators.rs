@@ -51,6 +51,12 @@ pub fn java_pow(x: f64, y: f64) -> f64 {
 
 /// `x + y` (semantics §4.1).
 pub fn add(h: &mut dyn Host, x: &Value, y: &Value) -> Result<Value, RuntimeError> {
+    // The common cases first (what `arith` computes for them).
+    match (x, y) {
+        (Value::Int(a), Value::Int(b)) => return Ok(Value::Int(a.wrapping_add(*b))),
+        (Value::Real(a), Value::Real(b)) => return Ok(Value::Real(a + b)),
+        _ => {}
+    }
     if matches!(x, Value::Str(_)) || matches!(y, Value::Str(_)) {
         let a = to_lstr(h, x)?;
         let b = to_lstr(h, y)?;
