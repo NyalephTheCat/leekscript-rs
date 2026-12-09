@@ -36,8 +36,18 @@ enum Slot {
 }
 
 impl Slot {
-    #[inline]
+    /// The slot's value (a plain one read inline, the others out of line).
+    #[inline(always)]
     fn get(&self) -> Value {
+        match self {
+            Slot::Val(v) => v.clone(),
+            _ => self.get_shared(),
+        }
+    }
+
+    /// [`Slot::get`] of a cell or an element.
+    #[inline(never)]
+    fn get_shared(&self) -> Value {
         match self {
             Slot::Val(v) => v.clone(),
             Slot::Cell(c) => c.borrow().clone(),
@@ -602,6 +612,7 @@ impl<'p, 'h> Vm<'p, 'h> {
     }
 
     /// Typed-slot conversion (semantics §3.7).
+    #[inline]
     pub(crate) fn convert(&mut self, v: Value, conv: &Conv) -> R<Value> {
         self.convert_at(v, conv, 0)
     }
@@ -609,7 +620,26 @@ impl<'p, 'h> Vm<'p, 'h> {
     /// [`Vm::convert`] at a conversion site: `site` is the parameter index of a call
     /// argument, [`CAST_SITE`] for `as`, 0 elsewhere. It is reported by the error logged
     /// before a container conversion fails (semantics §3.7).
+    ///
+    /// The values already of the type (and anything untyped) are kept inline; the others
+    /// are converted by [`Vm::convert_other`].
+    #[inline]
     pub(crate) fn convert_at(&mut self, v: Value, conv: &Conv, site: i64) -> R<Value> {
+        match (conv, &v) {
+            (Conv::None, _)
+            | (Conv::Int(_), Value::Int(_))
+            | (Conv::Real(_), Value::Real(_))
+            | (Conv::Bool(_), Value::Bool(_))
+            | (Conv::Str(_), Value::Str(_))
+            | (Conv::Object(_), Value::Object(_) | Value::Instance(_))
+            | (Conv::Function(_), Value::Function(_)) => Ok(v),
+            _ => self.convert_other(v, conv, site),
+        }
+    }
+
+    /// [`Vm::convert_at`] in general.
+    #[inline(never)]
+    fn convert_other(&mut self, v: Value, conv: &Conv, site: i64) -> R<Value> {
         let v5 = self.s.ctx.v(5);
         Ok(match conv {
             Conv::None => v,
@@ -2123,6 +2153,8 @@ impl<'p, 'h> Vm<'p, 'h> {
             Expr::Local(s) | Expr::Boxed(s) => Ok(f.slots[*s].get()),
             Expr::Global(g) => Ok(self.s.globals[*g].clone()),
             Expr::This => Ok(f.this.clone()),
+            Expr::ThisField(n) => self.this_field(e, &f.this, n),
+            Expr::Static(c, n) => self.static_read(e, *c, n, f.class),
             Expr::Binary(op, a, b) => {
                 let a = self.eval(a, f)?;
                 let b = self.eval(b, f)?;
