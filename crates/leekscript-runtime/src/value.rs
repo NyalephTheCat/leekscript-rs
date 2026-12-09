@@ -83,7 +83,7 @@ impl Hasher for FxHasher {
 pub type FxBuild = BuildHasherDefault<FxHasher>;
 
 /// A LeekScript value.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub enum Value {
     /// `null`.
     #[default]
@@ -116,6 +116,45 @@ pub enum Value {
     Class(Rc<ClassDef>),
     /// A function value (user function, lambda, system function, method).
     Function(Rc<Function>),
+}
+
+impl Clone for Value {
+    /// Scalars are copied inline; values holding a reference go through an out-of-line
+    /// function (most clones on the hot paths are of scalars).
+    #[inline]
+    fn clone(&self) -> Self {
+        match self {
+            Value::Null => Value::Null,
+            Value::Bool(b) => Value::Bool(*b),
+            Value::Int(i) => Value::Int(*i),
+            Value::Real(r) => Value::Real(*r),
+            _ => self.clone_ref(),
+        }
+    }
+}
+
+impl Value {
+    /// [`Clone::clone`] of any value (the reference counted ones).
+    #[inline(never)]
+    fn clone_ref(&self) -> Value {
+        match self {
+            Value::Null => Value::Null,
+            Value::Bool(b) => Value::Bool(*b),
+            Value::Int(i) => Value::Int(*i),
+            Value::Real(r) => Value::Real(*r),
+            Value::Big(b) => Value::Big(b.clone()),
+            Value::Str(s) => Value::Str(s.clone()),
+            Value::Array(a) => Value::Array(a.clone()),
+            Value::Map(m) => Value::Map(m.clone()),
+            Value::Legacy(a) => Value::Legacy(a.clone()),
+            Value::Set(s) => Value::Set(s.clone()),
+            Value::Interval(i) => Value::Interval(i.clone()),
+            Value::Object(o) => Value::Object(o.clone()),
+            Value::Instance(i) => Value::Instance(i.clone()),
+            Value::Class(c) => Value::Class(c.clone()),
+            Value::Function(f) => Value::Function(f.clone()),
+        }
+    }
 }
 
 impl fmt::Debug for Value {
