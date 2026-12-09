@@ -22,20 +22,24 @@
 //! interpreter's own operations on value temporaries). Handed whole to the interpreter: the
 //! nodes of [`crate::analysis::expr_fallback`] and [`crate::analysis::stmt_fallback`].
 
+use std::collections::HashMap;
+
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
-    AbiParam, Block, FuncRef, InstBuilder, MemFlagsData, Signature, StackSlotData, StackSlotKind,
-    UserFuncName, Value, types,
+    AbiParam, Block, FuncRef, InstBuilder, MemFlagsData, SigRef, Signature, StackSlotData,
+    StackSlotKind, UserFuncName, Value, types,
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module, ModuleError};
+use cranelift_object::{ObjectBuilder, ObjectModule};
 
 use leekscript_runtime::Value as LsValue;
 use leekscript_vm::ir::{BinOp, Callee, Conv, Expr, FuncIdx, Place, Program, Stmt, UnOp};
 use leekscript_vm::{MemberCache, NO_TEMP, TAG_BOOL, TAG_INT, TAG_NULL, TAG_REAL, TAG_REF};
 
 use crate::analysis::{self, Facts, Kind};
+use crate::aot::{NodeKind, Ref};
 use crate::helpers as h;
 
 /// Tag returned by a helper that failed.
@@ -260,6 +264,31 @@ impl H {
         self.def().2.ends_with('O')
     }
 
+    /// The kind of IR node the helper's first argument (after the body) is the address of,
+    /// when it takes one through [`Gen::call`].
+    fn node(self) -> Option<NodeKind> {
+        Some(match self {
+            H::Eval
+            | H::Post1
+            | H::Binary
+            | H::BinaryBool
+            | H::Member
+            | H::IndexOf
+            | H::IncDecObj
+            | H::IncDecDyn
+            | H::CompoundOld
+            | H::CompoundFinish
+            | H::CompoundObj
+            | H::CompoundDyn => NodeKind::Expr,
+            H::Exec | H::Decl | H::GlobalSet | H::IterStart => NodeKind::Stmt,
+            H::Default | H::Convert => NodeKind::Conv,
+            H::Write | H::WriteObj => NodeKind::Place,
+            H::Call => NodeKind::Callee,
+            H::ObjectSet => NodeKind::Name,
+            _ => return None,
+        })
+    }
+
     /// Whether the helper may raise an error, run LeekScript code or read the statement
     /// position (the position is flushed before it is called).
     fn needs_line(self) -> bool {
@@ -301,13 +330,66 @@ fn ty(c: char) -> types::Type {
     }
 }
 
-/// A module being filled with compiled bodies.
-pub(crate) struct Compiler {
-    pub(crate) module: JITModule,
+/// The names, addresses and signatures of the helpers, in table order (ahead-of-time code
+/// calls them through a table of their addresses, [`crate::aot`]).
+pub(crate) fn helper_defs()
+-> impl Iterator<Item = (&'static str, *const u8, &'static str, &'static str)> {
+    ALL.into_iter().map(H::def)
+}
+
+/// A module being filled with compiled bodies: JIT (`JITModule`, helpers and IR nodes reached
+/// by address) or ahead of time (`ObjectModule`, both reached through the table passed as
+/// the bodies' fourth argument).
+pub(crate) struct Compiler<M: Module> {
+    pub(crate) module: M,
     ctx: cranelift_codegen::Context,
     fctx: FunctionBuilderContext,
+    /// The imported helpers (JIT only).
     helpers: Vec<FuncId>,
     body_sig: Signature,
+}
+
+/// The references of ahead-of-time code to the program it was generated from: IR nodes and
+/// inline caches, numbered in the order of the bodies' table (after the helpers).
+pub(crate) struct AotRefs {
+    /// Ordinal of each node by kind and address ([`crate::aot::NodeTable`] order).
+    index: HashMap<(NodeKind, usize), u32>,
+    /// The table's references, in order.
+    pub(crate) refs: Vec<Ref>,
+    seen: HashMap<Ref, u32>,
+    /// A node the code refers to and the index does not know (a code generator bug).
+    missing: Option<NodeKind>,
+}
+
+impl AotRefs {
+    pub(crate) fn new(program: &Program) -> AotRefs {
+        let table = crate::aot::NodeTable::new(program);
+        let mut index = HashMap::new();
+        for kind in NodeKind::ALL {
+            for (i, &a) in table.addresses(kind).iter().enumerate() {
+                index.entry((kind, a)).or_insert(i as u32);
+            }
+        }
+        AotRefs {
+            index,
+            refs: Vec::new(),
+            seen: HashMap::new(),
+            missing: None,
+        }
+    }
+
+    /// The table slot (after the helpers) of a reference.
+    fn slot(&mut self, r: Ref) -> u32 {
+        if let Some(&i) = self.seen.get(&r) {
+            return i;
+        }
+        let i = self.refs.len() as u32;
+        self.refs.push(r);
+        if !matches!(r, Ref::Cache) {
+            self.seen.insert(r, i);
+        }
+        i
+    }
 }
 
 /// A compiled body's layout.
@@ -333,8 +415,8 @@ fn addr<T>(x: &T) -> i64 {
     std::ptr::from_ref(x) as usize as i64
 }
 
-impl Compiler {
-    pub(crate) fn new() -> Result<Compiler, String> {
+impl Compiler<JITModule> {
+    pub(crate) fn new() -> Result<Compiler<JITModule>, String> {
         let mut builder = JITBuilder::with_flags(
             &[("opt_level", "speed"), ("enable_verifier", "false")],
             cranelift_module::default_libcall_names(),
@@ -359,11 +441,7 @@ impl Compiler {
                     .map_err(err)?,
             );
         }
-        let mut body_sig = module.make_signature();
-        for _ in 0..3 {
-            body_sig.params.push(AbiParam::new(types::I64));
-        }
-        body_sig.returns.push(AbiParam::new(types::I32));
+        let body_sig = body_signature(&module, 3);
         Ok(Compiler {
             ctx: module.make_context(),
             fctx: FunctionBuilderContext::new(),
@@ -380,16 +458,100 @@ impl Compiler {
         fi: FuncIdx,
         facts: &Facts,
     ) -> Result<Layout, String> {
+        self.compile_as(prog, fi, facts, &format!("ls_body_{fi}"), None)
+    }
+}
+
+/// The signature of a compiled body: `params` pointer-sized parameters, an `i32` result.
+fn body_signature(module: &dyn Module, params: usize) -> Signature {
+    let mut sig = module.make_signature();
+    for _ in 0..params {
+        sig.params.push(AbiParam::new(types::I64));
+    }
+    sig.returns.push(AbiParam::new(types::I32));
+    sig
+}
+
+impl Compiler<ObjectModule> {
+    /// An object file for the host (native ISA and features), position-independent.
+    pub(crate) fn object(name: &str) -> Result<Compiler<ObjectModule>, String> {
+        let isa = native_isa(true)?;
+        let builder = ObjectBuilder::new(isa, name, cranelift_module::default_libcall_names())
+            .map_err(err)?;
+        let module = ObjectModule::new(builder);
+        let body_sig = body_signature(&module, 4);
+        Ok(Compiler {
+            ctx: module.make_context(),
+            fctx: FunctionBuilderContext::new(),
+            module,
+            helpers: Vec::new(),
+            body_sig,
+        })
+    }
+
+    /// Compiles the body of function `fi` as the exported function `symbol`, reaching the
+    /// helpers and the program through the table (`refs`).
+    pub(crate) fn compile_aot(
+        &mut self,
+        prog: &Program,
+        fi: FuncIdx,
+        facts: &Facts,
+        symbol: &str,
+        refs: &mut AotRefs,
+    ) -> Result<Layout, String> {
+        let layout = self.compile_as(prog, fi, facts, symbol, Some(refs))?;
+        match refs.missing.take() {
+            Some(kind) => Err(format!(
+                "function {fi}: a {kind:?} node the code refers to is not indexed"
+            )),
+            None => Ok(layout),
+        }
+    }
+}
+
+/// The host's ISA with the native features, the code generator's settings and
+/// position-independent code when `pic`.
+pub(crate) fn native_isa(
+    pic: bool,
+) -> Result<std::sync::Arc<dyn cranelift_codegen::isa::TargetIsa>, String> {
+    use cranelift_codegen::settings::{self, Configurable};
+    let mut flags = settings::builder();
+    for (k, v) in [
+        ("opt_level", "speed"),
+        ("enable_verifier", "false"),
+        ("is_pic", if pic { "true" } else { "false" }),
+    ] {
+        flags.set(k, v).map_err(|e| e.to_string())?;
+    }
+    let isa = cranelift_native::builder().map_err(str::to_owned)?;
+    isa.finish(settings::Flags::new(flags))
+        .map_err(|e| e.to_string())
+}
+
+impl<M: Module> Compiler<M> {
+    fn compile_as(
+        &mut self,
+        prog: &Program,
+        fi: FuncIdx,
+        facts: &Facts,
+        symbol: &str,
+        aot: Option<&mut AotRefs>,
+    ) -> Result<Layout, String> {
+        let linkage = if aot.is_some() {
+            Linkage::Export
+        } else {
+            Linkage::Local
+        };
         let id = self
             .module
-            .declare_function(&format!("ls_body_{fi}"), Linkage::Local, &self.body_sig)
+            .declare_function(symbol, linkage, &self.body_sig)
             .map_err(err)?;
         self.ctx.func.signature = self.body_sig.clone();
         self.ctx.func.name = UserFuncName::user(0, id.as_u32());
         let cfg = self.module.target_config();
         let layout = {
             let b = FunctionBuilder::new(&mut self.ctx.func, &mut self.fctx);
-            let mut g = Gen::new(b, &mut self.module, &self.helpers, prog, facts);
+            let mut g = Gen::new(b, &mut self.module, &self.helpers, prog, facts, aot);
             g.function(fi);
             let layout = Layout {
                 id,
@@ -455,9 +617,14 @@ struct Loop {
 /// The translation state of one body.
 struct Gen<'a, 'b> {
     b: FunctionBuilder<'b>,
-    module: &'a mut JITModule,
+    module: &'a mut dyn Module,
     helpers: &'a [FuncId],
     refs: [Option<FuncRef>; HELPER_COUNT],
+    /// Ahead of time: the program references, the table (fourth parameter) and the helper
+    /// signatures imported so far.
+    aot: Option<&'a mut AotRefs>,
+    table: Option<Value>,
+    sigs: [Option<SigRef>; HELPER_COUNT],
     prog: &'a Program,
     facts: &'a Facts,
     reps: Vec<Rep>,
@@ -491,10 +658,11 @@ fn cl_type(k: Kind) -> types::Type {
 impl<'a, 'b> Gen<'a, 'b> {
     fn new(
         mut b: FunctionBuilder<'b>,
-        module: &'a mut JITModule,
+        module: &'a mut dyn Module,
         helpers: &'a [FuncId],
         prog: &'a Program,
         facts: &'a Facts,
+        aot: Option<&'a mut AotRefs>,
     ) -> Self {
         let entry = b.create_block();
         b.append_block_params_for_function_params(entry);
@@ -510,11 +678,15 @@ impl<'a, 'b> Gen<'a, 'b> {
         let ret_block = b.create_block();
         let end_block = b.create_block();
         b.set_cold_block(err_block);
+        let table = aot.as_ref().map(|_| params[3]);
         Gen {
             b,
             module,
             helpers,
             refs: [None; HELPER_COUNT],
+            aot,
+            table,
+            sigs: [None; HELPER_COUNT],
             prog,
             facts,
             reps: Vec::new(),
@@ -587,9 +759,70 @@ impl<'a, 'b> Gen<'a, 'b> {
     }
 
     fn raw_call(&mut self, hlp: H, args: &[Value]) -> Option<Value> {
-        let r = self.func_ref(hlp);
-        let inst = self.b.ins().call(r, args);
+        let inst = match self.table {
+            None => {
+                let r = self.func_ref(hlp);
+                self.b.ins().call(r, args)
+            }
+            Some(table) => {
+                let sig = self.sig_ref(hlp);
+                let f = self.table_load(table, hlp as usize);
+                self.b.ins().call_indirect(sig, f, args)
+            }
+        };
         self.b.inst_results(inst).first().copied()
+    }
+
+    /// The imported signature of a helper (ahead-of-time code calls helpers indirectly).
+    fn sig_ref(&mut self, hlp: H) -> SigRef {
+        if let Some(r) = self.sigs[hlp as usize] {
+            return r;
+        }
+        let (_, _, params, results) = hlp.def();
+        let mut sig = self.module.make_signature();
+        sig.params
+            .extend(params.chars().map(|c| AbiParam::new(ty(c))));
+        sig.returns
+            .extend(results.chars().map(|c| AbiParam::new(ty(c))));
+        let r = self.b.import_signature(sig);
+        self.sigs[hlp as usize] = Some(r);
+        r
+    }
+
+    /// Entry `i` of the ahead-of-time table (helpers first, then the program references).
+    fn table_load(&mut self, table: Value, i: usize) -> Value {
+        let flags = MemFlagsData::trusted().with_readonly(true);
+        self.b.ins().load(types::I64, flags, table, (8 * i) as i32)
+    }
+
+    /// The address of an IR node of kind `kind` (`a`: its address in the program being
+    /// compiled) as compiled code sees it: a constant for the JIT, a table entry ahead of
+    /// time.
+    fn node_value(&mut self, kind: NodeKind, a: i64) -> Value {
+        let Some(table) = self.table else {
+            return self.iconst(a);
+        };
+        let aot = self.aot.as_deref_mut().expect("ahead-of-time references");
+        let Some(&ordinal) = aot.index.get(&(kind, a as usize)) else {
+            aot.missing = Some(kind);
+            return self.iconst(0);
+        };
+        let slot = aot.slot(Ref::Node(kind, ordinal));
+        self.table_load(table, HELPER_COUNT + slot as usize)
+    }
+
+    /// A new inline cache for a member read: its address (JIT, `cache` kept alive with the
+    /// code) or a table entry the loader allocates (ahead of time).
+    fn cache_value(&mut self) -> Value {
+        let Some(table) = self.table else {
+            let cache = Box::new(MemberCache::new(None));
+            let c = addr(&*cache);
+            self.caches.push(cache);
+            return self.iconst(c);
+        };
+        let aot = self.aot.as_deref_mut().expect("ahead-of-time references");
+        let slot = aot.slot(Ref::Cache);
+        self.table_load(table, HELPER_COUNT + slot as usize)
     }
 
     fn iconst(&mut self, v: i64) -> Value {
@@ -609,9 +842,18 @@ impl<'a, 'b> Gen<'a, 'b> {
         self.raw_call(hlp, &vals)
     }
 
-    /// [`Gen::call_vals`] with constant integer arguments.
+    /// [`Gen::call_vals`] with constant integer arguments (the first one is the address of
+    /// an IR node for the helpers that take one, [`H::node`]).
     fn call(&mut self, hlp: H, args: &[i64]) -> Option<Value> {
-        let vals: Vec<Value> = args.iter().map(|&a| self.iconst(a)).collect();
+        let node = hlp.node();
+        let vals: Vec<Value> = args
+            .iter()
+            .enumerate()
+            .map(|(i, &a)| match node {
+                Some(kind) if i == 0 => self.node_value(kind, a),
+                _ => self.iconst(a),
+            })
+            .collect();
         self.call_vals(hlp, &vals)
     }
 
@@ -1701,11 +1943,7 @@ impl<'a, 'b> Gen<'a, 'b> {
             BinOp::Shl => ins.ishl(a, b),
             BinOp::Shr => ins.sshr(a, b),
             BinOp::UShr => ins.ushr(a, b),
-            BinOp::Pow => {
-                let r = self.func_ref(H::LongPow);
-                let inst = self.b.ins().call(r, &[a, b]);
-                self.b.inst_results(inst)[0]
-            }
+            BinOp::Pow => self.raw_call(H::LongPow, &[a, b]).expect("result"),
             _ => {
                 let zero = self.b.ins().icmp_imm_s(IntCC::Equal, b, 0);
                 self.fail_if(zero, 1);
@@ -1737,9 +1975,7 @@ impl<'a, 'b> Gen<'a, 'b> {
                 } else {
                     H::Fmod
                 };
-                let r = self.func_ref(hlp);
-                let inst = self.b.ins().call(r, &[x, y]);
-                self.b.inst_results(inst)[0]
+                self.raw_call(hlp, &[x, y]).expect("result")
             }
             _ => self.b.ins().fdiv(x, y),
         }
@@ -2298,13 +2534,10 @@ impl<'a, 'b> Gen<'a, 'b> {
             }
             Expr::Member(x, ..) => {
                 let (code, idx) = self.operand(x);
-                let cache = Box::new(MemberCache::new(None));
-                let c = addr(&*cache);
-                self.caches.push(cache);
                 self.cov.helper += 1;
                 let dv = self.iconst(d);
-                let cv = self.iconst(c);
-                let ev = self.iconst(addr(e));
+                let cv = self.cache_value();
+                let ev = self.node_value(NodeKind::Expr, addr(e));
                 let tag = self
                     .call_vals(H::Member, &[ev, code, idx, dv, cv])
                     .expect("tag");
@@ -2352,7 +2585,7 @@ impl<'a, 'b> Gen<'a, 'b> {
                     (self.iconst(i64::from(t)), self.iconst(0), self.iconst(0))
                 };
                 self.cov.helper += 1;
-                let ev = self.iconst(addr(e));
+                let ev = self.node_value(NodeKind::Expr, addr(e));
                 let dv = self.iconst(d);
                 let tag = self
                     .call_vals(H::IndexOf, &[ev, code, idx, tk, has_int, key, dv])
@@ -2406,7 +2639,7 @@ impl<'a, 'b> Gen<'a, 'b> {
                     let t = self.alloc(1);
                     self.value(x, t);
                     self.charge(1);
-                    self.checked(H::ObjectSet, &[i64::from(w), addr(name), i64::from(t)]);
+                    self.checked(H::ObjectSet, &[addr(name), i64::from(w), i64::from(t)]);
                     self.top = mark;
                 }
                 if dst == NO_TEMP {

@@ -19,6 +19,12 @@ allow = [
 ]
 confidence-threshold = 0.9
 
+# cbindgen (MPL-2.0) only generates the C header of leekscript-capi in a test
+# (dev-dependency): nothing of it is distributed.
+[[licenses.exceptions]]
+crate = "cbindgen"
+allow = ["MPL-2.0"]
+
 [advisories]
 ignore = []
 

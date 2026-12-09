@@ -2,9 +2,10 @@
 //! [`Body`] (and three pure math functions).
 //!
 //! Conventions: the first argument of a shim is the `*mut Body` the compiled function was
-//! given; IR nodes are passed as addresses into the program the compiled code was generated
-//! from (kept alive by [`crate::JitProgram`]); temporaries are `i64` indices ([`NO_TEMP`] for
-//! none); booleans cross the boundary as `i32`. A fallible shim returns `0` on success and
+//! given; IR nodes are passed as addresses into the program the compiled code runs for (kept
+//! alive by [`crate::JitProgram`], or by the plugin backend of `leekscript-aot`, which reaches
+//! these same shims through the table of [`crate::aot`]); temporaries are `i64` indices
+//! ([`NO_TEMP`] for none); booleans cross the boundary as `i32`. A fallible shim returns `0` on success and
 //! `1` after recording the error in the body (shims answering a question return `0`/`1` and
 //! `2` for an error).
 
@@ -15,10 +16,11 @@ use leekscript_vm::{Body, MemberCache, NO_TEMP, Operand, Step, TAG_BOOL, TAG_INT
 /// Runs `f` on the body behind `p`.
 #[allow(unsafe_code)]
 fn with_body<R>(p: *mut u8, f: impl FnOnce(&mut Body<'_, '_, '_>) -> R) -> R {
-    // SAFETY: `p` is the `&mut Body` that `JitProgram::run` lent to the compiled function for
-    // the duration of the call; the compiled code passes it unchanged to the helpers and
-    // never touches it otherwise, and helpers do not nest (no helper calls another through
-    // this pointer), so this is the only live reference while `f` runs. The closure is
+    // SAFETY: `p` is the `&mut Body` that the backend's `run` (`JitProgram`, or the plugin
+    // backend of `leekscript-aot`, which follows the same contract) lent to the compiled
+    // function for the duration of the call; the compiled code passes it unchanged to the
+    // helpers and never touches it otherwise, and helpers do not nest (no helper calls another
+    // through this pointer), so this is the only live reference while `f` runs. The closure is
     // generic over the body's lifetimes, so the reference cannot escape.
     let body = unsafe { &mut *p.cast::<Body<'_, '_, '_>>() };
     f(body)
@@ -27,9 +29,12 @@ fn with_body<R>(p: *mut u8, f: impl FnOnce(&mut Body<'_, '_, '_>) -> R) -> R {
 /// The IR node at address `p`.
 #[allow(unsafe_code)]
 fn node<'a, T>(p: i64) -> &'a T {
-    // SAFETY: `p` is the address of a node of the program the code was generated from, baked
-    // in as a constant by the code generator; `JitProgram` owns an `Rc` of that (immutable)
-    // program for as long as its code can run, and the reference is only used during the
+    // SAFETY: `p` is the address of a node of the program the code runs for, of the type the
+    // helper expects (`H::node` gives the kind of each helper's node argument): baked in as a
+    // constant by the JIT, whose `JitProgram` owns an `Rc` of that (immutable) program for as
+    // long as its code can run; or read from the table the plugin loader of `leekscript-aot`
+    // built from the program it decoded (`aot::NodeTable`, same kind and ordinal as at
+    // compile time), which its backend owns an `Rc` of. The reference is only used during the
     // helper call.
     unsafe { &*(p as usize as *const T) }
 }
@@ -356,7 +361,7 @@ pub(crate) extern "C" fn h_object_new(b: *mut u8, dst: i64) -> i32 {
     })
 }
 
-pub(crate) extern "C" fn h_object_set(b: *mut u8, to: i64, name: i64, tv: i64) -> i32 {
+pub(crate) extern "C" fn h_object_set(b: *mut u8, name: i64, to: i64, tv: i64) -> i32 {
     with_body(b, |b| {
         let r = b.object_set(temp(to), node::<String>(name), temp(tv));
         status(b, r)

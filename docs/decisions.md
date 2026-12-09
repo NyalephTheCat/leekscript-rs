@@ -22,3 +22,33 @@ semantics (operations spec §0 *(87f)* marks, semantics, syntax and stdlib notes
 `87f304f`"). Re-pinning: `cargo xtask oracle build --commit <sha> --pin`, then re-extract the cases
 and the oracle's responses.
 
+
+## L-003 — Compiled AI plugins: the JIT's code generator, a body-level C ABI · 2026-12-09
+
+AIs compile ahead of time into shared libraries (`leekscript-aot`, `lsc compile`,
+[Compiled AI plugins](plugins.md)), with the interpreter's exact results, operation counts,
+RAM and logs. Choices:
+
+* **One code generator.** The JIT's generator gains an ahead-of-time mode emitting an object
+  file (`cranelift-object`); the only difference is that helper addresses and IR-node
+  addresses, baked into JIT code, are read from a table passed to every body. No second
+  backend to keep equivalent.
+* **Body-level ABI, nothing linked in.** A plugin exports C functions (one per compiled
+  body), a fixed header and a payload; it links no Rust runtime and no C library (no imports
+  at all). The host keeps the `Ai` instance and runs the plugin's bodies as a `Backend`, the
+  JIT's interface. This replaces the instance-level `lsai_new` / `lsai_turn` sketch of the
+  project design (D-012): exact accounting needs the interpreter's calls and state, which
+  would otherwise have to be linked into every plugin.
+* **The IR travels in the plugin**, encoded by hand (sharing of interned constants kept,
+  library functions by registry index), not the source: the interpreter fallback and the
+  helpers need it, and a plugin can be distributed without its source.
+* **Checked before loading.** Header, ABI and toolchain versions, helper fingerprint,
+  payload checksum, target and CPU features and the manifest hash are read from the file
+  (`object`) before `dlopen`; a refused file never runs. The ISA is the building host's
+  native one (plugins are build artefacts, built where they run).
+* **`unsafe`** (D-036): four blocks in `leekscript-aot` (open the library, look up and read
+  its header, resolve body symbols), each with a `// SAFETY:` comment.
+
+Verified like the JIT: differential conformance through plugins (v1 2,344/2,345, v2–v5 100%,
+identical to the interpreter on every case), the random-program differential, and oracle
+fights in the fight generator (`xtask oracle compare --plugin`).

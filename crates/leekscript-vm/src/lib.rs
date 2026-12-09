@@ -375,17 +375,36 @@ impl Ai {
     /// Instantiates a compiled program.
     pub fn new(compiled: &Compiled, options: &AiOptions) -> Result<Ai, NotCompiled> {
         let program = compiled.program.clone().ok_or(NotCompiled)?;
-        let mut ctx = Ctx::new(RtVersion(compiled.version.number() as u8));
-        ctx.strict = compiled.strict;
+        Ok(Ai::from_program(
+            program,
+            compiled.version,
+            compiled.strict,
+            compiled.manifest_hash,
+            options,
+        ))
+    }
+
+    /// Instantiates a lowered program directly (without its [`Compiled`] analysis and
+    /// sources: a program loaded from a compiled plugin), compiled for language `version` in
+    /// `strict` mode against the manifest of hash `manifest_hash`.
+    pub fn from_program(
+        program: Rc<ir::Program>,
+        version: Version,
+        strict: bool,
+        manifest_hash: Option<ManifestHash>,
+        options: &AiOptions,
+    ) -> Ai {
+        let mut ctx = Ctx::new(RtVersion(version.number() as u8));
+        ctx.strict = strict;
         ctx.ram.set_limit(options.max_ram);
         ctx.rng.set_seed(options.seed);
         ctx.clock = options.clock;
         let state = VmState::new(&program, ctx, options.max_depth);
-        Ok(Ai {
+        Ai {
             program,
             state,
-            manifest_hash: compiled.manifest_hash,
-        })
+            manifest_hash,
+        }
     }
 
     /// Hash of the manifest the program was compiled against.
@@ -576,22 +595,36 @@ pub fn run_hosted_with(
             name: SNIPPET_NAME,
         },
     );
-    let mut out = RunOutcome::default();
-    let ai = Ai::new(
-        &compiled,
-        &AiOptions {
-            seed: options.seed,
-            max_ram: options.max_ram,
-            max_depth: options.max_depth,
-            clock: Clock::default(),
-        },
-    );
+    let ai = Ai::new(&compiled, &options.ai_options());
     let Ok(mut ai) = ai else {
-        out.diagnostics = compiled.diagnostics;
-        return out;
+        return RunOutcome {
+            diagnostics: compiled.diagnostics,
+            ..RunOutcome::default()
+        };
     };
     ai.set_backend(backend(&compiled));
+    let mut out = run_ai(ai, options, host);
     out.diagnostics = compiled.diagnostics;
+    out
+}
+
+impl RunOptions {
+    /// The options of the [`Ai`] a [`run`] instantiates.
+    pub fn ai_options(&self) -> AiOptions {
+        AiOptions {
+            seed: self.seed,
+            max_ram: self.max_ram,
+            max_depth: self.max_depth,
+            clock: Clock::default(),
+        }
+    }
+}
+
+/// Runs an AI instance like [`run`] runs a compiled program (static initialisation, counter
+/// reset, run with `options.max_ops`, export of the result); `ai` must have been created with
+/// [`RunOptions::ai_options`]. The outcome has no diagnostics.
+pub fn run_ai(mut ai: Ai, options: &RunOptions, host: &mut dyn HostFunctions) -> RunOutcome {
+    let mut out = RunOutcome::default();
     let mut logs = Vec::new();
     ai.ctx_mut().ops.set_limit(i64::MAX / 2);
     if let Err(e) = ai.init(host) {

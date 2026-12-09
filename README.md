@@ -15,8 +15,13 @@ parameter). Part of the project described in
 | `leekscript-vm` | lowering to an IR with static charges placed, reference interpreter with exact operation counts and RAM, host functions dispatched by manifest id, persistent AIs run turn by turn, multi-file programs (`include`) — conformance (official tests at `87f304f`, the commit the fight generator pins) v1 99.95%, v2–v5 100%, ops exact on every `ops` case |
 | `leekscript-fmt` | formatter: comment-preserving, idempotent, token-exact (verified on every conformance snippet), WASM-clean |
 | `leekscript-ls` | language server: diagnostics across includes, hover, definition, references, completion, signature help, symbols, semantic tokens, rename, formatting |
-| `leekscript-cli` | `lsc`: `check`, `fmt`, `run`, `lsp`, `manifest validate` — editor setup in [`docs/editors.md`](docs/editors.md) (VS Code extension in `editors/vscode/`) |
+| `leekscript-cli` | `lsc`: `check`, `fmt`, `run`, `compile`, `lsp`, `manifest validate` — editor setup in [`docs/editors.md`](docs/editors.md) (VS Code extension in `editors/vscode/`) |
 | `leekscript-jit` | Cranelift JIT of the IR as a backend of `leekscript-vm` AIs (`ExecMode::Jit`): bit-for-bit the interpreter's results, errors, operation counts, RAM and logs (differential conformance and random-program tests), native scalars and dynamic values, runtime helpers elsewhere; v1 runs interpreted; not WASM |
+| `leekscript-aot` | ahead-of-time compilation of AIs into native plugins (shared libraries, `lsc compile`) with the JIT's code generator, and their checked loader as a `leekscript-vm` backend: bit-for-bit the interpreter ([plugins](docs/plugins.md)); not WASM |
+| `leekscript-json` | JSON requests and responses over the toolchain (parse, check, format, run, persistent AIs), shared by the bindings — WASM-clean |
+| `leekscript-capi` | C ABI: JSON in and out, opaque AI handles, cbindgen header ([bindings](docs/bindings.md)) |
+| `leekscript-py` | Python module `leekscript` (PyO3, maturin), GIL released, type stubs |
+| `leekscript-wasm` | wasm-bindgen package for browsers and Node |
 
 ## Specification and conformance
 

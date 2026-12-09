@@ -1,6 +1,6 @@
 [package]
 name = "leekscript-cli"
-description = "`lsc`: check, format and run LeekScript files, and start the language server (unofficial)"
+description = "`lsc`: check, format, run and compile LeekScript files, and start the language server (unofficial)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -21,6 +21,7 @@ leekscript-host = { version = "0.1.0", path = "../leekscript-host" }
 leekscript-vm = { version = "0.1.0", path = "../leekscript-vm" }
 leekscript-fmt = { version = "0.1.0", path = "../leekscript-fmt" }
 leekscript-ls = { version = "0.1.0", path = "../leekscript-ls" }
+leekscript-aot = { version = "0.1.0", path = "../leekscript-aot" }
 clap.workspace = true
 
 [lints]

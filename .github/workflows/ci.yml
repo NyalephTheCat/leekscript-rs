@@ -9,4 +9,4 @@ jobs:
   rust:
     uses: NyalephTheCat/leekwars-dev/.github/workflows/rust.yml@main
     with:
-      wasm-packages: "leekscript-syntax leekscript-runtime leekscript-host leekscript-analysis leekscript-vm leekscript-fmt"
+      wasm-packages: "leekscript-syntax leekscript-runtime leekscript-host leekscript-analysis leekscript-vm leekscript-fmt leekscript-json leekscript-wasm"

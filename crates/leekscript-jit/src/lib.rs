@@ -23,6 +23,9 @@
 //!
 //! Versions 2 to 5 are compiled; version 1 programs (cell model) run interpreted.
 //!
+//! The same code generator also compiles ahead of time into object files ([`aot`]), for the
+//! compiled AI plugins of `leekscript-aot`.
+//!
 //! ```
 //! use leekscript_vm::RunOptions;
 //!
@@ -45,6 +48,7 @@ use leekscript_vm::{
 };
 
 mod analysis;
+pub mod aot;
 mod codegen;
 mod helpers;
 

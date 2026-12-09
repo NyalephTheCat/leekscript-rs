@@ -13,6 +13,8 @@
 # Tools
 
 - [Editors](editors.md)
+- [Compiled AI plugins](plugins.md)
+- [Language bindings](bindings.md)
 
 # Project
 

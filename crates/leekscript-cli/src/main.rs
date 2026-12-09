@@ -3,7 +3,10 @@
 //! * `lsc check <files|dirs>`: parse and analyse (includes resolved), print the diagnostics in
 //!   a compiler-like format; exit code 1 when there is an error.
 //! * `lsc fmt [--check] <files|dirs|->`: format in place (or report what would change).
-//! * `lsc run <file>`: compile and run the main block, print the result, operations and log.
+//! * `lsc run <file>`: compile and run the main block, print the result, operations and log
+//!   (`lsc run --plugin <ai.so>`: run a compiled plugin's program instead).
+//! * `lsc compile <file> -o <ai.so>`: compile a program (includes resolved) into a native
+//!   plugin (`leekscript-aot`).
 //! * `lsc lsp`: the language server on stdin/stdout.
 //! * `lsc manifest validate <file>`: check a host manifest.
 //!
@@ -18,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
+use leekscript_aot::{BuildOptions, Plugin, PluginProgram};
 use leekscript_host::HostManifest;
 use leekscript_ls::project::{self, ProjectConfig};
 use leekscript_runtime::LogEntry;
@@ -29,7 +33,7 @@ use files::{Project, source_files};
 #[derive(Parser)]
 #[command(
     name = "lsc",
-    about = "LeekScript toolchain (unofficial): check, format, run, language server"
+    about = "LeekScript toolchain (unofficial): check, format, run, compile, language server"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -78,7 +82,11 @@ enum Command {
     /// Compile and run a program's main block.
     Run {
         /// The program's main file.
-        file: PathBuf,
+        #[arg(required_unless_present = "plugin", conflicts_with = "plugin")]
+        file: Option<PathBuf>,
+        /// Run the program of this compiled plugin (`lsc compile`) instead.
+        #[arg(long, value_name = "PLUGIN")]
+        plugin: Option<PathBuf>,
         #[command(flatten)]
         lang: LangArgs,
         /// Operation budget.
@@ -87,6 +95,16 @@ enum Command {
         /// Seed of the random generator.
         #[arg(long, default_value_t = 0)]
         seed: i64,
+    },
+    /// Compile a program (includes resolved) into a native plugin (shared library).
+    Compile {
+        /// The program's main file.
+        file: PathBuf,
+        #[command(flatten)]
+        lang: LangArgs,
+        /// The plugin to write.
+        #[arg(short, long, value_name = "FILE")]
+        output: PathBuf,
     },
     /// Start the language server on standard input / output.
     Lsp,
@@ -120,10 +138,16 @@ fn main() -> ExitCode {
         } => fmt(&paths, check, lang_version),
         Command::Run {
             file,
+            plugin,
             lang,
             max_ops,
             seed,
-        } => run(&file, &lang, max_ops, seed),
+        } => match (file, plugin) {
+            (_, Some(plugin)) => run_plugin(&plugin, &lang, max_ops, seed),
+            (Some(file), None) => run(&file, &lang, max_ops, seed),
+            (None, None) => Err("a file or --plugin is required".into()),
+        },
+        Command::Compile { file, lang, output } => compile_plugin(&file, &lang, &output),
         Command::Lsp => leekscript_ls::run_stdio()
             .map(|()| ExitCode::SUCCESS)
             .map_err(|e| e.to_string()),
@@ -428,7 +452,7 @@ fn run(file: &Path, lang: &LangArgs, max_ops: i64, seed: i64) -> Result<ExitCode
     for d in compiled.diagnostics.iter().filter(|d| d.is_error()) {
         print_diagnostic(&compiled, &project, d, &style);
     }
-    let Ok(mut ai) = Ai::new(
+    let Ok(ai) = Ai::new(
         &compiled,
         &AiOptions {
             seed,
@@ -438,6 +462,61 @@ fn run(file: &Path, lang: &LangArgs, max_ops: i64, seed: i64) -> Result<ExitCode
         eprintln!("the program did not compile");
         return Ok(ExitCode::FAILURE);
     };
+    run_turn(ai, max_ops)
+}
+
+/// Runs the program of a compiled plugin. `lsc` serves no host functions: the plugin is
+/// checked against `--manifest` when given, else against the manifest it was compiled for.
+fn run_plugin(path: &Path, lang: &LangArgs, max_ops: i64, seed: i64) -> Result<ExitCode, String> {
+    let expected = match &lang.manifest {
+        Some(m) => Some(project::load_manifest(m)?.hash()),
+        None => Plugin::inspect(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .first()
+            .and_then(|p| p.manifest_hash),
+    };
+    let plugin = Plugin::open(path, expected).map_err(|e| format!("{}: {e}", path.display()))?;
+    let Some(program) = plugin.program() else {
+        return Err(format!("{}: the plugin holds no program", path.display()));
+    };
+    let ai = program.ai(&AiOptions {
+        seed,
+        ..AiOptions::default()
+    });
+    run_turn(ai, max_ops)
+}
+
+/// Compiles a program into a plugin.
+fn compile_plugin(file: &Path, lang: &LangArgs, output: &Path) -> Result<ExitCode, String> {
+    let project = Project::open(file, lang.manifest.as_deref())?;
+    let compiled = compile_file(&project, file, lang, &mut Vec::new())?;
+    let style = Style {
+        color: std::io::stdout().is_terminal(),
+    };
+    for d in compiled.diagnostics.iter().filter(|d| d.is_error()) {
+        print_diagnostic(&compiled, &project, d, &style);
+    }
+    let name = project.name_of(file)?;
+    let Some(program) = PluginProgram::from_compiled(&name, &compiled) else {
+        eprintln!("the program did not compile");
+        return Ok(ExitCode::FAILURE);
+    };
+    let report = leekscript_aot::build(&[program], output, &BuildOptions::default())
+        .map_err(|e| e.to_string())?;
+    eprintln!(
+        "{} -> {}: {}/{} functions compiled, version {}{}",
+        file.display(),
+        output.display(),
+        report.compiled_functions,
+        report.functions,
+        compiled.version.number(),
+        if compiled.strict { " strict" } else { "" }
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Runs one turn of an AI and prints its log, result and operations.
+fn run_turn(mut ai: Ai, max_ops: i64) -> Result<ExitCode, String> {
     let mut host = NoHost;
     let turn = ai.run_turn(&mut host, max_ops);
     for l in &turn.logs {
