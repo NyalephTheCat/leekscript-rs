@@ -623,7 +623,11 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
     ) -> Result<(), RuntimeError> {
         let a = self.take(pre);
         let b = self.take(pre2);
-        let args: Vec<Value> = (t0..t0 + n).map(|t| self.take(t)).collect();
+        let mut args = self.vm.arg_buffer(n as usize);
+        for t in t0..t0 + n {
+            let v = self.take(t);
+            args.push(v);
+        }
         let v = self.vm.call_dispatch(callee, a, b, args, self.frame)?;
         self.put(dst, v);
         Ok(())

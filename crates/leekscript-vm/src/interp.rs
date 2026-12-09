@@ -170,6 +170,12 @@ pub(crate) struct VmState {
     /// Value-temporary and walk buffers of compiled bodies, reused between calls.
     #[allow(clippy::type_complexity)]
     temp_pool: Vec<(Vec<Value>, Vec<(ForIter, Value)>)>,
+    /// The environment of functions that capture nothing, shared (no allocation per call).
+    no_env: Rc<Vec<Cell>>,
+    /// Slot buffers of finished frames, reused by the next calls.
+    slot_pool: Vec<Vec<Slot>>,
+    /// Argument buffers of finished calls, reused by the next calls.
+    arg_pool: Vec<Vec<Value>>,
 }
 
 impl VmState {
@@ -204,6 +210,9 @@ impl VmState {
             error_trace: None,
             backend: None,
             temp_pool: Vec::new(),
+            no_env: Rc::new(Vec::new()),
+            slot_pool: Vec::new(),
+            arg_pool: Vec::new(),
         }
     }
 
@@ -233,6 +242,9 @@ pub(crate) struct Vm<'p, 'h> {
     host: Option<&'h mut (dyn HostFunctions + 'h)>,
 }
 
+/// Most buffers kept in each pool of [`VmState`].
+const POOL_MAX: usize = 256;
+
 /// Conversion site of `as` ([`Vm::convert_at`]).
 const CAST_SITE: i64 = -1;
 
@@ -261,6 +273,56 @@ impl<'p, 'h> Vm<'p, 'h> {
         host: Option<&'h mut (dyn HostFunctions + 'h)>,
     ) -> Self {
         Vm { prog, s, host }
+    }
+
+    /// A frame of `slots` null slots, its buffer taken from the pool.
+    #[inline]
+    fn new_frame(
+        &mut self,
+        slots: usize,
+        env: Rc<Vec<Cell>>,
+        this: Value,
+        class: Option<ClassIdx>,
+    ) -> Frame {
+        let mut buf = self.s.slot_pool.pop().unwrap_or_default();
+        buf.resize(slots.max(1), Slot::Val(Value::Null));
+        Frame {
+            slots: buf,
+            env,
+            this,
+            class,
+        }
+    }
+
+    /// Drops a frame as dropping it would (its slots in order, then its environment and
+    /// `this`), keeping its slot buffer for the next frames.
+    #[inline]
+    fn free_frame(&mut self, mut frame: Frame) {
+        frame.slots.clear();
+        if self.s.slot_pool.len() < POOL_MAX {
+            self.s.slot_pool.push(std::mem::take(&mut frame.slots));
+        }
+    }
+
+    /// An empty argument buffer for `n` arguments, taken from the pool.
+    #[inline]
+    pub(crate) fn arg_buffer(&mut self, n: usize) -> Vec<Value> {
+        match self.s.arg_pool.pop() {
+            Some(mut v) => {
+                v.reserve(n);
+                v
+            }
+            None => Vec::with_capacity(n),
+        }
+    }
+
+    /// Drops the arguments left in `args` (in order) and keeps the buffer for the next calls.
+    #[inline]
+    fn recycle_args(&mut self, mut args: Vec<Value>) {
+        args.clear();
+        if args.capacity() != 0 && args.capacity() <= 64 && self.s.arg_pool.len() < POOL_MAX {
+            self.s.arg_pool.push(args);
+        }
     }
 
     // -----------------------------------------------------------------------------------------
@@ -314,7 +376,7 @@ impl<'p, 'h> Vm<'p, 'h> {
                 }
                 let v = match &f.init {
                     Some(e) => {
-                        let mut frame = Frame::new(0, Rc::new(Vec::new()), Value::Null, Some(i));
+                        let mut frame = Frame::new(0, self.s.no_env.clone(), Value::Null, Some(i));
                         let v = self.eval(e, &mut frame)?;
                         self.convert(v, &f.init_conv)?
                     }
@@ -385,7 +447,7 @@ impl<'p, 'h> Vm<'p, 'h> {
         name: &str,
         n: usize,
         is_static: bool,
-    ) -> Option<(ClassIdx, MethodDef)> {
+    ) -> Option<(ClassIdx, &'p MethodDef)> {
         for c in self.chain_iter(class) {
             let list = if is_static {
                 &self.prog.classes[c].static_methods
@@ -396,7 +458,7 @@ impl<'p, 'h> Vm<'p, 'h> {
                 .iter()
                 .find(|m| m.name == name && m.min <= n && n <= m.max)
             {
-                return Some((c, m.clone()));
+                return Some((c, m));
             }
         }
         None
@@ -420,7 +482,7 @@ impl<'p, 'h> Vm<'p, 'h> {
         name: &str,
         n: usize,
         is_static: bool,
-    ) -> Option<(ClassIdx, MethodDef)> {
+    ) -> Option<(ClassIdx, &'p MethodDef)> {
         if let Some(m) = self.find_method(class, name, n, is_static) {
             return Some(m);
         }
@@ -748,7 +810,7 @@ impl<'p, 'h> Vm<'p, 'h> {
             None,
             FnPayload::Closure {
                 func: f,
-                env: Rc::new(Vec::new()),
+                env: self.s.no_env.clone(),
                 this: Value::Null,
                 class: None,
             },
@@ -831,7 +893,7 @@ impl<'p, 'h> Vm<'p, 'h> {
     /// Runs the main block; returns its result.
     pub fn run_main(&mut self) -> R<Value> {
         let main = &self.prog.funcs[0];
-        let mut frame = Frame::new(main.slots, Rc::new(Vec::new()), Value::Null, None);
+        let mut frame = Frame::new(main.slots, self.s.no_env.clone(), Value::Null, None);
         self.s.lines.push((0, 0));
         let r = self.run_body(0, &mut frame);
         self.leave_frame(r.is_err());
@@ -3213,7 +3275,7 @@ impl<'p, 'h> Vm<'p, 'h> {
     // Calls
 
     fn eval_args(&mut self, args: &[Expr], f: &mut Frame) -> R<Vec<Value>> {
-        let mut out = Vec::with_capacity(args.len());
+        let mut out = self.arg_buffer(args.len());
         for a in args {
             out.push(self.eval(a, f)?);
         }
@@ -3252,7 +3314,7 @@ impl<'p, 'h> Vm<'p, 'h> {
             Callee::User(func) => {
                 let (args, refs) = self.eval_ref_args(args, f)?;
                 self.s.arg_refs = refs;
-                self.invoke(*func, args, Value::Null, None, Rc::new(Vec::new()), true)
+                self.invoke(*func, args, Value::Null, None, self.s.no_env.clone(), true)
             }
             Callee::Value(x) => {
                 let v = self.eval(x, f)?;
@@ -3303,10 +3365,18 @@ impl<'p, 'h> Vm<'p, 'h> {
     ) -> R<Value> {
         match callee {
             Callee::User(func) => {
-                self.invoke(*func, args, Value::Null, None, Rc::new(Vec::new()), true)
+                self.invoke(*func, args, Value::Null, None, self.s.no_env.clone(), true)
             }
-            Callee::System(def) | Callee::Namespace(def) => self.call_system(def, &args),
-            Callee::Host(id) => self.call_host(*id, &args),
+            Callee::System(def) | Callee::Namespace(def) => {
+                let r = self.call_system(def, &args);
+                self.recycle_args(args);
+                r
+            }
+            Callee::Host(id) => {
+                let r = self.call_host(*id, &args);
+                self.recycle_args(args);
+                r
+            }
             Callee::Value(_) => self.call_value(&pre, args),
             Callee::Method(_, name, resolved, _, dynamic) => {
                 let o = pre;
@@ -3325,7 +3395,7 @@ impl<'p, 'h> Vm<'p, 'h> {
                     && let Some((dc, m)) = self.find_method(ci, name, n, false)
                 {
                     let this = f.this.clone();
-                    return self.invoke(m.func, args, this, Some(dc), Rc::new(Vec::new()), true);
+                    return self.invoke(m.func, args, this, Some(dc), self.s.no_env.clone(), true);
                 }
                 if let Some((dc, m)) = self.find_method(*c, name, n, true) {
                     return self.invoke(
@@ -3333,13 +3403,13 @@ impl<'p, 'h> Vm<'p, 'h> {
                         args,
                         Value::Null,
                         Some(dc),
-                        Rc::new(Vec::new()),
+                        self.s.no_env.clone(),
                         true,
                     );
                 }
                 if let Some((dc, m)) = self.find_method(*c, name, n, false) {
                     let this = f.this.clone();
-                    return self.invoke(m.func, args, this, Some(dc), Rc::new(Vec::new()), true);
+                    return self.invoke(m.func, args, this, Some(dc), self.s.no_env.clone(), true);
                 }
                 Ok(Value::Null)
             }
@@ -3351,7 +3421,7 @@ impl<'p, 'h> Vm<'p, 'h> {
                 match self.find_method(p, name, args.len(), is_static) {
                     Some((dc, m)) => {
                         let this = f.this.clone();
-                        self.invoke(m.func, args, this, Some(dc), Rc::new(Vec::new()), true)
+                        self.invoke(m.func, args, this, Some(dc), self.s.no_env.clone(), true)
                     }
                     None if (name == "keys" || name == "values") && args.is_empty() => {
                         let this = f.this.clone();
@@ -3433,7 +3503,7 @@ impl<'p, 'h> Vm<'p, 'h> {
                         args,
                         o.clone(),
                         Some(dc),
-                        Rc::new(Vec::new()),
+                        self.s.no_env.clone(),
                         true,
                     );
                 }
@@ -3515,7 +3585,7 @@ impl<'p, 'h> Vm<'p, 'h> {
                 args,
                 Value::Null,
                 Some(dc),
-                Rc::new(Vec::new()),
+                self.s.no_env.clone(),
                 true,
             );
         }
@@ -3564,8 +3634,14 @@ impl<'p, 'h> Vm<'p, 'h> {
                         log_error(self, code, &[cname, Value::from(name)])?;
                         return Ok(Value::Null);
                     }
-                    let r =
-                        self.invoke(m.func, args, o.clone(), Some(dc), Rc::new(Vec::new()), true);
+                    let r = self.invoke(
+                        m.func,
+                        args,
+                        o.clone(),
+                        Some(dc),
+                        self.s.no_env.clone(),
+                        true,
+                    );
                     return match r {
                         Err(e) if dynamic && e.host_exception => {
                             let params: Vec<Value> =
@@ -3746,7 +3822,7 @@ impl<'p, 'h> Vm<'p, 'h> {
                                 let mut args = args;
                                 args.truncate(m.max);
                                 if let Some(from) = checked
-                                    && !self.call_allowed(dc, &m, args.len(), false, from)?
+                                    && !self.call_allowed(dc, m, args.len(), false, from)?
                                 {
                                     return Ok(Value::Null);
                                 }
@@ -3755,7 +3831,7 @@ impl<'p, 'h> Vm<'p, 'h> {
                                     args,
                                     receiver,
                                     Some(dc),
-                                    Rc::new(Vec::new()),
+                                    self.s.no_env.clone(),
                                     false,
                                 )
                             }
@@ -3783,7 +3859,7 @@ impl<'p, 'h> Vm<'p, 'h> {
                                     .is_some_and(|from| !self.visible(dc, m.visibility, from)) =>
                             {
                                 let from = checked.flatten();
-                                self.call_allowed(dc, &m, args.len(), false, from)?;
+                                self.call_allowed(dc, m, args.len(), false, from)?;
                                 Ok(Value::Null)
                             }
                             Some((dc, m)) => self.invoke(
@@ -3791,7 +3867,7 @@ impl<'p, 'h> Vm<'p, 'h> {
                                 args,
                                 receiver,
                                 Some(dc),
-                                Rc::new(Vec::new()),
+                                self.s.no_env.clone(),
                                 false,
                             ),
                             None => {
@@ -3827,7 +3903,7 @@ impl<'p, 'h> Vm<'p, 'h> {
                                 let mut args = args;
                                 args.truncate(m.max);
                                 if let Some(from) = checked
-                                    && !self.call_allowed(dc, &m, args.len(), true, from)?
+                                    && !self.call_allowed(dc, m, args.len(), true, from)?
                                 {
                                     return Ok(Value::Null);
                                 }
@@ -3836,7 +3912,7 @@ impl<'p, 'h> Vm<'p, 'h> {
                                     args,
                                     Value::Null,
                                     Some(dc),
-                                    Rc::new(Vec::new()),
+                                    self.s.no_env.clone(),
                                     false,
                                 )
                             }
@@ -3886,7 +3962,7 @@ impl<'p, 'h> Vm<'p, 'h> {
             }
             return Err(RuntimeError::new(ErrorCode::Stackoverflow));
         }
-        let mut frame = Frame::new(func.slots, env, this, class);
+        let mut frame = self.new_frame(func.slots, env, this, class);
         let refs = if self.s.v1 {
             std::mem::take(&mut self.s.arg_refs)
         } else {
@@ -3896,19 +3972,25 @@ impl<'p, 'h> Vm<'p, 'h> {
         if self.s.legacy {
             self.legacy_array_params(func, &mut args)?;
         }
-        let mut args = args.into_iter();
+        // The arguments are moved out one by one (the extra ones are dropped at the end).
+        let mut taken = 0;
+        let mut next_arg = |args: &mut Vec<Value>| {
+            let v = args.get_mut(taken).map(std::mem::take);
+            taken += 1;
+            v
+        };
         for (pi, p) in func.params.iter().enumerate() {
             // Legacy spec §4.2 / §7.1: every v1 parameter is a cell (`C(1)`); a plain one
             // receives a copy, an `@` one aliases the caller's cell (free) when there is one.
             if self.s.v1
-                && let Some(v) = args.next()
+                && let Some(v) = next_arg(&mut args)
             {
                 let r = refs.get(pi).cloned().flatten();
                 let named = func.kind == FuncKind::Named;
                 self.bind_v1_param(&mut frame, p, v, r, named, direct)?;
                 continue;
             }
-            let v = match args.next() {
+            let v = match next_arg(&mut args) {
                 Some(v) => {
                     let v = if direct {
                         self.convert_at(v, &p.conv, pi as i64)?
@@ -3978,9 +4060,10 @@ impl<'p, 'h> Vm<'p, 'h> {
         if self.s.v1 {
             self.s.ret_cell = std::mem::take(&mut self.s.ret_cell_pending);
         }
-        match r? {
-            Flow::Return(v) => self.convert(v, &func.ret),
-            _ => {
+        let out = match r {
+            Err(e) => Err(e),
+            Ok(Flow::Return(v)) => self.convert(v, &func.ret),
+            Ok(_) => {
                 let d = func.ret_default.clone();
                 match &func.ret {
                     Conv::Array(false, _) | Conv::Map(false, ..) | Conv::Set(false, _) => {
@@ -3990,7 +4073,12 @@ impl<'p, 'h> Vm<'p, 'h> {
                     _ => Ok(d),
                 }
             }
-        }
+        };
+        // Dropped as at the end of the call: the extra arguments, then the frame.
+        self.recycle_args(args);
+        drop(refs);
+        self.free_frame(frame);
+        out
     }
 
     /// Legacy spec §5.10: a wrong argument for an `Array` parameter logs and an empty legacy
@@ -4113,9 +4201,12 @@ impl<'p, 'h> Vm<'p, 'h> {
             for fd in &prog.classes[k].fields {
                 let v = match &fd.init {
                     Some(e) => {
-                        let mut frame = Frame::new(0, Rc::new(Vec::new()), this.clone(), Some(k));
-                        let v = self.eval(e, &mut frame)?;
-                        self.convert(v, &fd.init_conv)?
+                        let env = self.s.no_env.clone();
+                        let mut frame = self.new_frame(0, env, this.clone(), Some(k));
+                        let v = self.eval(e, &mut frame);
+                        let v = v.and_then(|v| self.convert(v, &fd.init_conv));
+                        self.free_frame(frame);
+                        v?
                     }
                     None => {
                         // Oracle: a v5 `big_integer` field's 0 is created (charged) per instance.
@@ -4181,7 +4272,7 @@ impl<'p, 'h> Vm<'p, 'h> {
             args,
             this.clone(),
             Some(dc),
-            Rc::new(Vec::new()),
+            self.s.no_env.clone(),
             true,
         )?;
         Ok(())
@@ -4411,7 +4502,7 @@ impl Host for Vm<'_, '_> {
                     Vec::new(),
                     instance.clone(),
                     Some(dc),
-                    Rc::new(Vec::new()),
+                    self.s.no_env.clone(),
                     true,
                 );
                 self.s.reflective -= 1;
