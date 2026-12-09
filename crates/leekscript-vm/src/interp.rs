@@ -283,6 +283,15 @@ pub(crate) fn discard(v: Value) {
     }
 }
 
+/// Stores `new` into `slot`, dropping its previous content (without a call for a scalar).
+#[inline(always)]
+fn set_slot(slot: &mut Slot, new: Slot) {
+    match std::mem::replace(slot, new) {
+        Slot::Val(v) => discard(v),
+        other => drop(other),
+    }
+}
+
 /// Drops the values of `slots` in order (as dropping the vector would) and empties it.
 #[inline]
 fn clear_slots(slots: &mut Vec<Slot>) {
@@ -337,7 +346,9 @@ impl<'p, 'h> Vm<'p, 'h> {
         class: Option<ClassIdx>,
     ) -> Frame {
         let mut buf = self.s.slot_pool.pop().unwrap_or_default();
-        buf.resize(slots.max(1), Slot::Val(Value::Null));
+        // Built in place (`resize` would clone a null slot through the slot's clone).
+        let n = slots.max(1);
+        buf.extend(std::iter::repeat_with(|| Slot::Val(Value::Null)).take(n));
         Frame {
             slots: buf,
             env,
@@ -1071,7 +1082,7 @@ impl<'p, 'h> Vm<'p, 'h> {
                         }
                         None => self.type_default(conv, true)?,
                     };
-                    f.slots[*slot] = Slot::Val(v);
+                    set_slot(&mut f.slots[*slot], Slot::Val(v));
                     self.charge(*cost)?;
                 }
                 Ok(Flow::Normal)
@@ -1379,7 +1390,7 @@ impl<'p, 'h> Vm<'p, 'h> {
                 let v = self.convert(v, conv)?;
                 match &f.slots[*s] {
                     Slot::Cell(c) => *c.borrow_mut() = v.clone(),
-                    Slot::Val(_) => f.slots[*s] = Slot::Val(v.clone()),
+                    Slot::Val(_) => set_slot(&mut f.slots[*s], Slot::Val(v.clone())),
                     Slot::Elem(e) => {
                         e.0.put(e.1.clone(), v.clone())?;
                     }
@@ -4243,7 +4254,7 @@ impl<'p, 'h> Vm<'p, 'h> {
                 if self.s.v1 {
                     self.charge(1)?;
                 }
-                frame.slots[p.slot] = Slot::Val(v);
+                set_slot(&mut frame.slots[p.slot], Slot::Val(v));
             }
         }
         if matches!(func.kind, FuncKind::Named | FuncKind::Lambda) {
