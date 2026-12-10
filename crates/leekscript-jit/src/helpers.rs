@@ -476,13 +476,10 @@ pub(crate) extern "C" fn h_call_host(b: *mut u8, callee: i64, t0: i64, n: i64, d
     })
 }
 
-/// `f(…)` of a user function by name (`callee` a `Callee::User`).
-pub(crate) extern "C" fn h_call_user(b: *mut u8, callee: i64, t0: i64, n: i64, dst: i64) -> i32 {
+/// `f(…)` of user function `func` by name.
+pub(crate) extern "C" fn h_call_user(b: *mut u8, func: i64, t0: i64, n: i64, dst: i64) -> i32 {
     with_body(b, |b| {
-        let r = match node::<Callee>(callee) {
-            Callee::User(func) => b.call_user(*func, temp(t0), n as u32, temp(dst)),
-            _ => Ok(()),
-        };
+        let r = b.call_user(func as usize, temp(t0), n as u32, temp(dst));
         tagged(b, r)
     })
 }

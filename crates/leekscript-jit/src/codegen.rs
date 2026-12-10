@@ -332,9 +332,7 @@ impl H {
             H::Exec | H::Decl | H::GlobalSet | H::IterStart => NodeKind::Stmt,
             H::Default | H::Convert => NodeKind::Conv,
             H::Write | H::WriteObj | H::WriteField => NodeKind::Place,
-            H::Call | H::CallSystem | H::CallHost | H::CallUser | H::CallThis | H::CallMethod => {
-                NodeKind::Callee
-            }
+            H::Call | H::CallSystem | H::CallHost | H::CallThis | H::CallMethod => NodeKind::Callee,
             H::ObjectSet => NodeKind::Name,
             _ => return None,
         })
@@ -4390,9 +4388,14 @@ impl<'a, 'b> Gen<'a, 'b> {
             _ => None,
         };
         if let Some(hlp) = by_name {
+            // A user function by its index, other callees by their node.
+            let what = match callee {
+                Callee::User(func) => *func as i64,
+                _ => addr(callee),
+            };
             return self.tagged(
                 hlp,
-                &[addr(callee), i64::from(t0), i64::from(n), i64::from(dst)],
+                &[what, i64::from(t0), i64::from(n), i64::from(dst)],
                 dst,
             );
         }
