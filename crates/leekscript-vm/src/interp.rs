@@ -149,6 +149,10 @@ pub(crate) struct VmState {
     static_method: bool,
     /// Code currently running is a constructor body.
     in_ctor: bool,
+    /// The lowest stack address a call may start at without asking [`stacker`] for more
+    /// native stack (the current stack segment's limit plus [`STACK_RED_ZONE`]; `usize::MAX`
+    /// when unknown).
+    stack_fast: usize,
     /// The next invoked body is a constructor.
     pending_ctor: bool,
     /// Suppresses v5 content checks for the current store.
@@ -232,6 +236,7 @@ impl VmState {
             next_fn_id: 1,
             static_method: false,
             in_ctor: false,
+            stack_fast: usize::MAX,
             pending_ctor: false,
             skip_content: false,
             system_values: std::collections::HashMap::new(),
@@ -268,6 +273,7 @@ impl VmState {
         self.ret_cell = false;
         self.ret_cell_pending = false;
         self.lines.clear();
+        self.stack_fast = stack_fast_floor();
     }
 
     /// The value of a named user function (identity kept across turns).
@@ -329,6 +335,29 @@ fn clear_slots(slots: &mut Vec<Slot>) {
     }
 }
 
+/// Native stack a call needs before it runs a body (else [`stacker`] grows the stack).
+const STACK_RED_ZONE: usize = 256 * 1024;
+
+/// Size of the native stack segments [`stacker`] adds.
+const STACK_GROWTH: usize = 4 * 1024 * 1024;
+
+/// An address on the native stack of the running function (approximately its stack pointer).
+#[inline(always)]
+fn stack_address() -> usize {
+    let probe = 0u8;
+    std::ptr::addr_of!(probe) as usize
+}
+
+/// [`VmState::stack_fast`] for the current stack segment.
+fn stack_fast_floor() -> usize {
+    match stacker::remaining_stack() {
+        Some(left) => stack_address()
+            .saturating_sub(left)
+            .saturating_add(STACK_RED_ZONE),
+        None => usize::MAX,
+    }
+}
+
 /// Most buffers kept in each pool of [`VmState`].
 const POOL_MAX: usize = 256;
 
@@ -360,6 +389,31 @@ impl<'p, 'h> Vm<'p, 'h> {
         host: Option<&'h mut (dyn HostFunctions + 'h)>,
     ) -> Self {
         Vm { prog, s, host }
+    }
+
+    /// Runs `f` (a call's body) with at least [`STACK_RED_ZONE`] of native stack: deep
+    /// LeekScript recursion grows the native stack on demand (bounded by the `max_depth`
+    /// limit, after which `STACKOVERFLOW` is raised). Only an address comparison while the
+    /// current segment has room.
+    #[inline(always)]
+    fn with_stack<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        if stack_address() >= self.s.stack_fast {
+            f(self)
+        } else {
+            self.grow_stack(f)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_stack<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        stacker::maybe_grow(STACK_RED_ZONE, STACK_GROWTH, || {
+            // Possibly on a new segment: its own limit while `f` runs.
+            let saved = std::mem::replace(&mut self.s.stack_fast, stack_fast_floor());
+            let r = f(self);
+            self.s.stack_fast = saved;
+            r
+        })
     }
 
     /// A frame of `slots` null slots, its buffer taken from the pool.
@@ -4617,8 +4671,7 @@ impl<'p, 'h> Vm<'p, 'h> {
         // Deep LeekScript recursion: grow the native stack on demand (bounded by the
         // `max_depth` limit, after which STACKOVERFLOW is raised).
         self.s.lines.push((0, 0));
-        let (r, kept) =
-            stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || self.run_any(fi, &mut frame));
+        let (r, kept) = self.with_stack(|vm| vm.run_any(fi, &mut frame));
         self.leave_frame(r.is_err());
         self.s.in_ctor = saved_ctor;
         self.s.depth -= 1;
@@ -4722,9 +4775,8 @@ impl<'p, 'h> Vm<'p, 'h> {
         let ctor = std::mem::take(&mut self.s.pending_ctor);
         let saved_ctor = std::mem::replace(&mut self.s.in_ctor, ctor);
         self.s.lines.push((0, 0));
-        let r = stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
-            self.run_compiled(fi, b, lay, &mut frame, &mut temps, &mut iters)
-        });
+        let r =
+            self.with_stack(|vm| vm.run_compiled(fi, b, lay, &mut frame, &mut temps, &mut iters));
         self.leave_frame(r.is_err());
         self.s.in_ctor = saved_ctor;
         self.s.depth -= 1;
