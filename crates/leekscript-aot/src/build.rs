@@ -144,6 +144,11 @@ fn program_entry(
                     w.us(s);
                     w.u32(t);
                 }
+                w.us(b.params.len());
+                for &(s, t) in &b.params {
+                    w.us(s);
+                    w.u32(t);
+                }
             }
         }
     }

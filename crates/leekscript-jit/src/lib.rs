@@ -91,6 +91,8 @@ struct CompiledFn {
     iters: u32,
     /// Dynamic slots and their temporaries (moved back to the frame at the end).
     dyn_slots: Vec<(usize, u32)>,
+    /// Parameters moved from the frame into temporaries before the body runs.
+    params: Vec<(usize, u32)>,
     /// Inline caches the code refers to (kept alive with it; boxed: their addresses are
     /// baked into the code).
     #[allow(clippy::vec_box)]
@@ -167,6 +169,7 @@ impl JitProgram {
                     temps: l.temps,
                     iters: l.iters,
                     dyn_slots: l.dyn_slots,
+                    params: l.params,
                     _caches: l.caches,
                 })
             })
@@ -220,6 +223,9 @@ impl Backend for JitProgram {
             return Err(body.take_error());
         };
         body.reserve(f.temps as usize, f.iters as usize);
+        for &(slot, t) in &f.params {
+            body.load_slot(slot, t);
+        }
         let (counter, limit) = body.ops().raw_parts();
         let ctx = NativeCtx::of(body);
         let p = std::ptr::from_mut(body).cast::<u8>();

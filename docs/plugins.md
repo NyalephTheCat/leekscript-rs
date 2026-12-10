@@ -74,7 +74,8 @@ LEB128 integers (zigzag for signed ones), strings as length + UTF-8.
 ```text
 payload  := target-triple:str  isa-features:[str]  programs:[program]
 program  := name:str  version:u32  strict:bool  manifest-hash:(0 | 1 u128-le)
-            ir:bytes  bodies:[0 | 1 temps:u32 iters:u32 dyn-slots:[slot:usize temp:u32]]
+            ir:bytes  bodies:[0 | 1 temps:u32 iters:u32 dyn-slots:[slot:usize temp:u32]
+                                     params:[slot:usize temp:u32]]
             references:[kind:u8 ordinal:u32 | 255]
 ```
 
@@ -87,7 +88,8 @@ program  := name:str  version:u32  strict:bool  manifest-hash:(0 | 1 u128-le)
   host-function values) are one object again after decoding. Library functions are stored as
   their index in the library registry of the toolchain build.
 * **bodies**: per function, whether it is compiled and the layout its backend needs (value
-  temporaries, `for … in` walks, dynamic slots handed back to the frame at the end). Version 1
+  temporaries, `for … in` walks, dynamic slots handed back to the frame at the end,
+  parameters moved from the frame into temporaries before the body runs). Version 1
   programs have no compiled body (cell model: interpreted, like the JIT).
 * **references**: the table entries after the helpers — an IR node (kind: 0 expression,
   1 statement, 2 place, 3 conversion, 4 callee, 5 member name; ordinal in the depth-first

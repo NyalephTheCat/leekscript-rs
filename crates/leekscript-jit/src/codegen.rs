@@ -404,6 +404,8 @@ pub(crate) struct Layout {
     pub(crate) iters: u32,
     /// Dynamic slots and the temporary holding each one's non-scalar value.
     pub(crate) dyn_slots: Vec<(usize, u32)>,
+    /// Parameters moved from the frame into temporaries before the body runs.
+    pub(crate) params: Vec<(usize, u32)>,
     pub(crate) coverage: Coverage,
     /// Inline caches the code refers to (boxed: their addresses are baked into the code).
     #[allow(clippy::vec_box)]
@@ -563,6 +565,7 @@ impl<M: Module> Compiler<M> {
                 temps: g.max_top,
                 iters: g.iters,
                 dyn_slots: g.dyn_slots(),
+                params: std::mem::take(&mut g.params),
                 coverage: g.cov,
                 caches: std::mem::take(&mut g.caches),
             };
@@ -662,6 +665,8 @@ struct Gen<'a, 'b> {
     nctx: Value,
     /// The runtime's layout, when code may work on values in place.
     lay: Option<RtLayout>,
+    /// Parameters the backend moves into temporaries before the body runs.
+    params: Vec<(usize, u32)>,
 }
 
 fn cl_type(k: Kind) -> types::Type {
@@ -725,6 +730,7 @@ impl<'a, 'b> Gen<'a, 'b> {
             caches: Vec::new(),
             nctx: params[3],
             lay: native::layout().copied(),
+            params: Vec::new(),
         }
     }
 
@@ -946,8 +952,7 @@ impl<'a, 'b> Gen<'a, 'b> {
                 let is_ref = self.is_tag(tag, TAG_REF);
                 let not_ref = self.b.ins().bxor_imm_s(is_ref, 1);
                 self.when(not_ref, |g| {
-                    let tt = g.iconst(i64::from(t));
-                    g.call_vals(H::BoxDyn, &[tt, tag, bits]);
+                    g.n_box(t, tag, bits);
                     if let Some(req) = required {
                         g.tagged(H::Post1, &[addr(req), i64::from(t), i64::from(t)], t);
                     }
@@ -1094,7 +1099,7 @@ impl<'a, 'b> Gen<'a, 'b> {
                 if temp != dst {
                     let r = self.is_tag(tag, TAG_REF);
                     self.when(r, |g| {
-                        g.call(H::Mov, &[i64::from(temp), i64::from(dst)]);
+                        g.n_mov(temp, dst);
                     });
                 }
                 (tag, bits)
@@ -1107,17 +1112,20 @@ impl<'a, 'b> Gen<'a, 'b> {
         if dst == NO_TEMP {
             return;
         }
-        let d = self.iconst(i64::from(dst));
         match cv {
             CV::I(v) => {
-                self.call_vals(H::BoxInt, &[d, v]);
+                let t = self.tag_const(TAG_INT);
+                self.n_box(dst, t, v);
             }
             CV::F(v) => {
-                self.call_vals(H::BoxReal, &[d, v]);
+                let t = self.tag_const(TAG_REAL);
+                let bits = self.bits_of_f64(v);
+                self.n_box(dst, t, bits);
             }
             CV::B(v) => {
-                let w = self.b.ins().uextend(types::I32, v);
-                self.call_vals(H::BoxBool, &[d, w]);
+                let t = self.tag_const(TAG_BOOL);
+                let bits = self.b.ins().uextend(types::I64, v);
+                self.n_box(dst, t, bits);
             }
             CV::D {
                 tag,
@@ -1126,9 +1134,7 @@ impl<'a, 'b> Gen<'a, 'b> {
                 full,
             } => {
                 if full {
-                    if temp != dst {
-                        self.call(H::Mov, &[i64::from(temp), i64::from(dst)]);
-                    }
+                    self.n_mov(temp, dst);
                     return;
                 }
                 let r = self.is_tag(tag, TAG_REF);
@@ -1137,13 +1143,10 @@ impl<'a, 'b> Gen<'a, 'b> {
                 let merge = self.b.create_block();
                 self.b.ins().brif(r, yes, &[], no, &[]);
                 self.enter(yes);
-                if temp != dst {
-                    self.call(H::Mov, &[i64::from(temp), i64::from(dst)]);
-                }
+                self.n_mov(temp, dst);
                 self.jump(merge);
                 self.enter(no);
-                let d = self.iconst(i64::from(dst));
-                self.call_vals(H::BoxDyn, &[d, tag, bits]);
+                self.n_box(dst, tag, bits);
                 self.jump(merge);
                 self.enter(merge);
             }
@@ -1370,18 +1373,123 @@ impl<'a, 'b> Gen<'a, 'b> {
         let d = self.b.ins().band_imm_s(w0, 0xff);
         self.rc_inc(lay, d, w1, w2);
         let da = self.temp_addr_of(dst);
-        let old = self.tag_at(da);
-        let old_ref = self
-            .b
-            .ins()
-            .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, old, 4);
-        self.when(old_ref, |g| {
-            g.call(H::Drop, &[i64::from(dst)]);
-        });
+        let dv = self.iconst(i64::from(dst));
+        self.release(lay, da, dv);
         self.b.ins().store(flags, w0, da, 0);
         self.b.ins().store(flags, w1, da, native::PAYLOAD);
         self.b.ins().store(flags, w2, da, native::PAYLOAD + 8);
         self.tag_bits(d, w1)
+    }
+
+    /// The `Rc` allocation of a value holding a reference (tag `d`, payload words `w1`,
+    /// `w2`).
+    fn rc_of(&mut self, lay: RtLayout, d: Value, w1: Value, w2: Value) -> Value {
+        if lay.str_rc == 0 {
+            return w1;
+        }
+        let is_str = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, d, i64::from(LsValue::TAG_STR));
+        self.b.ins().select(is_str, w2, w1)
+    }
+
+    /// Drops the value of temporary `t` (a run-time index; address `ta`) when it holds a
+    /// reference: one strong count less in place, or the helper for the last one (freed, its
+    /// RAM given back; the temporary is then null). The caller overwrites the temporary.
+    fn release(&mut self, lay: RtLayout, ta: Value, t: Value) {
+        let d = self.tag_at(ta);
+        let is_ref = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, d, 4);
+        self.when(is_ref, |g| {
+            let flags = MemFlagsData::trusted();
+            let w1 = g.b.ins().load(types::I64, flags, ta, native::PAYLOAD);
+            let w2 = g.b.ins().load(types::I64, flags, ta, native::PAYLOAD + 8);
+            let p = g.rc_of(lay, d, w1, w2);
+            let c = g.b.ins().load(types::I64, flags, p, lay.rc_strong);
+            let last = g.b.ins().icmp_imm_s(IntCC::Equal, c, 1);
+            let yes = g.b.create_block();
+            let no = g.b.create_block();
+            let merge = g.b.create_block();
+            g.b.ins().brif(last, yes, &[], no, &[]);
+            g.enter(yes);
+            g.call_vals(H::Drop, &[t]);
+            g.jump(merge);
+            g.enter(no);
+            let c1 = g.b.ins().iadd_imm_s(c, -1);
+            g.b.ins().store(flags, c1, p, lay.rc_strong);
+            g.jump(merge);
+            g.enter(merge);
+        });
+    }
+
+    /// Drops temporary `t` (left null).
+    fn n_drop(&mut self, t: u32) {
+        let Some(lay) = self.lay else {
+            self.call(H::Drop, &[i64::from(t)]);
+            return;
+        };
+        let ta = self.temp_addr_of(t);
+        let tv = self.iconst(i64::from(t));
+        self.release(lay, ta, tv);
+        let z = self.b.ins().iconst(types::I8, 0);
+        self.b.ins().store(MemFlagsData::trusted(), z, ta, 0);
+    }
+
+    /// Stores a scalar or null (`tag` an `i32` `TAG_NULL` … `TAG_REAL`, its bits) into
+    /// temporary `dst`, dropping what it held.
+    fn n_box(&mut self, dst: u32, tag: Value, bits: Value) {
+        let Some(lay) = self.lay else {
+            let d = self.iconst(i64::from(dst));
+            self.call_vals(H::BoxDyn, &[d, tag, bits]);
+            return;
+        };
+        let da = self.temp_addr_of(dst);
+        let dv = self.iconst(i64::from(dst));
+        self.release(lay, da, dv);
+        let flags = MemFlagsData::trusted();
+        let t8 = self.b.ins().ireduce(types::I8, tag);
+        self.b.ins().store(flags, t8, da, 0);
+        self.b.ins().store(flags, bits, da, native::PAYLOAD);
+    }
+
+    /// Moves temporary `src` into `dst` (`src` left null, what `dst` held dropped).
+    fn n_mov(&mut self, src: u32, dst: u32) {
+        if src == dst {
+            return;
+        }
+        let Some(lay) = self.lay else {
+            self.call(H::Mov, &[i64::from(src), i64::from(dst)]);
+            return;
+        };
+        let flags = MemFlagsData::trusted();
+        let sa = self.temp_addr_of(src);
+        let w0 = self.b.ins().load(types::I64, flags, sa, 0);
+        let w1 = self.b.ins().load(types::I64, flags, sa, native::PAYLOAD);
+        let w2 = self
+            .b
+            .ins()
+            .load(types::I64, flags, sa, native::PAYLOAD + 8);
+        let z = self.b.ins().iconst(types::I8, 0);
+        self.b.ins().store(flags, z, sa, 0);
+        let da = self.temp_addr_of(dst);
+        let dv = self.iconst(i64::from(dst));
+        self.release(lay, da, dv);
+        self.b.ins().store(flags, w0, da, 0);
+        self.b.ins().store(flags, w1, da, native::PAYLOAD);
+        self.b.ins().store(flags, w2, da, native::PAYLOAD + 8);
+    }
+
+    /// Copies temporary `src` into `dst` (what `dst` held dropped).
+    fn n_clone(&mut self, src: u32, dst: u32) {
+        let Some(lay) = self.lay else {
+            self.call(H::Clone, &[i64::from(src), i64::from(dst)]);
+            return;
+        };
+        let sa = self.temp_addr_of(src);
+        self.copy_into(lay, sa, dst);
     }
 
     /// Drops the value of temporary `idx` (address `ta`), known to hold a thin `Rc` (an
@@ -1651,14 +1759,10 @@ impl<'a, 'b> Gen<'a, 'b> {
     /// Drops a held temporary (only a non-scalar when its tag is known).
     fn drop_held_one(&mut self, held: Held) {
         match held.1 {
-            None => {
-                self.call(H::Drop, &[i64::from(held.0)]);
-            }
+            None => self.n_drop(held.0),
             Some(tag) => {
                 let r = self.is_tag(tag, TAG_REF);
-                self.when(r, |g| {
-                    g.call(H::Drop, &[i64::from(held.0)]);
-                });
+                self.when(r, |g| g.n_drop(held.0));
             }
         }
     }
@@ -1696,7 +1800,29 @@ impl<'a, 'b> Gen<'a, 'b> {
                 self.reps[s] = Rep::Dyn(tag, bits, t);
             }
         }
-        for p in &func.params {
+        if self.lay.is_some() {
+            self.params_in_place(fi);
+        } else {
+            self.params_by_helpers(fi);
+        }
+        self.stmts(&func.body);
+        self.jump(self.end_block);
+        for (blk, code) in [
+            (self.err_block, 4),
+            (self.ret_block, 3),
+            (self.end_block, 0),
+        ] {
+            self.b.switch_to_block(blk);
+            let c = self.b.ins().iconst(types::I32, code);
+            self.b.ins().return_(&[c]);
+        }
+    }
+
+    /// Reads the parameters kept in registers or dynamic slots through the helpers (no
+    /// runtime layout).
+    fn params_by_helpers(&mut self, fi: FuncIdx) {
+        let prog = self.prog;
+        for p in &prog.funcs[fi].params {
             let slot = p.slot as i64;
             match self.rep(p.slot) {
                 Rep::Native(v, k) => {
@@ -1720,17 +1846,70 @@ impl<'a, 'b> Gen<'a, 'b> {
                 Rep::Frame => {}
             }
         }
-        self.stmts(&func.body);
-        self.jump(self.end_block);
-        for (blk, code) in [
-            (self.err_block, 4),
-            (self.ret_block, 3),
-            (self.end_block, 0),
-        ] {
-            self.b.switch_to_block(blk);
-            let c = self.b.ins().iconst(types::I32, code);
-            self.b.ins().return_(&[c]);
+    }
+
+    /// Reads the parameters kept in registers or dynamic slots from the temporaries the
+    /// backend moved them into before the body runs ([`Layout::params`]): a dynamic slot's
+    /// own temporary, a scratch one for a native slot (read as the interpreter's typed slot
+    /// reads do: 0, 0.0 or `false` for a value of another kind).
+    fn params_in_place(&mut self, fi: FuncIdx) {
+        let prog = self.prog;
+        let mark = self.top;
+        let flags = MemFlagsData::trusted();
+        for p in &prog.funcs[fi].params {
+            match self.rep(p.slot) {
+                Rep::Native(v, k) => {
+                    let t = self.alloc(1);
+                    self.params.push((p.slot, t));
+                    let ta = self.temp_addr_of(t);
+                    let d = self.tag_at(ta);
+                    let x = match k {
+                        Kind::Int => {
+                            let w = self.b.ins().load(types::I64, flags, ta, native::PAYLOAD);
+                            let ok = self.b.ins().icmp_imm_s(
+                                IntCC::Equal,
+                                d,
+                                i64::from(LsValue::TAG_INT),
+                            );
+                            let z = self.iconst(0);
+                            self.b.ins().select(ok, w, z)
+                        }
+                        Kind::Real => {
+                            let w = self.b.ins().load(types::F64, flags, ta, native::PAYLOAD);
+                            let ok = self.b.ins().icmp_imm_s(
+                                IntCC::Equal,
+                                d,
+                                i64::from(LsValue::TAG_REAL),
+                            );
+                            let z = self.b.ins().f64const(0.0);
+                            self.b.ins().select(ok, w, z)
+                        }
+                        _ => {
+                            let w = self.b.ins().uload8(types::I64, flags, ta, native::PAYLOAD);
+                            let ok = self.b.ins().icmp_imm_s(
+                                IntCC::Equal,
+                                d,
+                                i64::from(LsValue::TAG_BOOL),
+                            );
+                            let set = self.b.ins().icmp_imm_s(IntCC::NotEqual, w, 0);
+                            self.b.ins().band(ok, set)
+                        }
+                    };
+                    self.b.def_var(v, x);
+                }
+                Rep::Dyn(tag, bits, t) => {
+                    self.params.push((p.slot, t));
+                    let ta = self.temp_addr_of(t);
+                    let d = self.tag_at(ta);
+                    let w = self.b.ins().load(types::I64, flags, ta, native::PAYLOAD);
+                    let (tg, bt) = self.tag_bits(d, w);
+                    self.b.def_var(tag, tg);
+                    self.b.def_var(bits, bt);
+                }
+                Rep::Frame => {}
+            }
         }
+        self.top = mark;
     }
 
     fn zero(&mut self, k: Kind) -> Value {
@@ -1890,7 +2069,7 @@ impl<'a, 'b> Gen<'a, 'b> {
                         self.call(H::Ret, &[i64::from(t)]);
                         self.jump(self.ret_block);
                         self.enter(no);
-                        self.call(H::Drop, &[i64::from(t)]);
+                        self.n_drop(t);
                     }
                 }
             }
@@ -2208,7 +2387,7 @@ impl<'a, 'b> Gen<'a, 'b> {
         if dst != NO_TEMP {
             let r = self.is_tag(tag, TAG_REF);
             self.when(r, |g| {
-                g.call(H::Clone, &[i64::from(st), i64::from(dst)]);
+                g.n_clone(st, dst);
             });
         }
         CV::D {
@@ -2230,10 +2409,24 @@ impl<'a, 'b> Gen<'a, 'b> {
         let old_ref = self.is_tag(old, TAG_REF);
         let any = self.b.ins().bor(new_ref, old_ref);
         self.when(any, |g| {
-            let a = g.iconst(i64::from(st));
-            let b = g.iconst(i64::from(t));
-            let w = g.b.ins().uextend(types::I32, new_ref);
-            g.call_vals(H::StoreSlot, &[a, b, w]);
+            if g.lay.is_none() {
+                let a = g.iconst(i64::from(st));
+                let b = g.iconst(i64::from(t));
+                let w = g.b.ins().uextend(types::I32, new_ref);
+                g.call_vals(H::StoreSlot, &[a, b, w]);
+                return;
+            }
+            let yes = g.b.create_block();
+            let no = g.b.create_block();
+            let merge = g.b.create_block();
+            g.b.ins().brif(new_ref, yes, &[], no, &[]);
+            g.enter(yes);
+            g.n_mov(t, st);
+            g.jump(merge);
+            g.enter(no);
+            g.n_drop(st);
+            g.jump(merge);
+            g.enter(merge);
         });
         self.b.def_var(tv, tag);
         self.b.def_var(bv, bits);
@@ -3028,7 +3221,7 @@ impl<'a, 'b> Gen<'a, 'b> {
                     self.top = mark;
                 }
                 if dst == NO_TEMP {
-                    self.call(H::Drop, &[i64::from(w)]);
+                    self.n_drop(w);
                 }
                 self.ref_cv(dst)
             }
@@ -3044,7 +3237,7 @@ impl<'a, 'b> Gen<'a, 'b> {
                     self.top = mark;
                 }
                 if dst == NO_TEMP {
-                    self.call(H::Drop, &[i64::from(w)]);
+                    self.n_drop(w);
                 }
                 self.ref_cv(dst)
             }
@@ -3329,7 +3522,7 @@ impl<'a, 'b> Gen<'a, 'b> {
         let old_bits = self.b.use_var(bv);
         let old_ref = self.is_tag(old_tag, TAG_REF);
         self.when(old_ref, |g| {
-            g.call(H::Clone, &[i64::from(st), i64::from(told)]);
+            g.n_clone(st, told);
         });
         let old = CV::D {
             tag: old_tag,
@@ -3478,10 +3671,7 @@ impl<'a, 'b> Gen<'a, 'b> {
         // The helper works on the slot's value in its temporary.
         let is_ref = self.is_tag(tag, TAG_REF);
         let not_ref = self.b.ins().bxor_imm_s(is_ref, 1);
-        self.when(not_ref, |g| {
-            let t = g.iconst(i64::from(st));
-            g.call_vals(H::BoxDyn, &[t, tag, bits]);
-        });
+        self.when(not_ref, |g| g.n_box(st, tag, bits));
         self.cov.helper += 1;
         let status = self
             .call(H::IncDecDyn, &[addr(e), i64::from(st), i64::from(dst)])

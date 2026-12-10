@@ -127,6 +127,7 @@ struct LoadedBody {
     temps: u32,
     iters: u32,
     dyn_slots: Vec<(usize, u32)>,
+    params: Vec<(usize, u32)>,
 }
 
 impl Backend for PluginBackend {
@@ -139,6 +140,9 @@ impl Backend for PluginBackend {
             return Err(body.take_error());
         };
         body.reserve(f.temps as usize, f.iters as usize);
+        for &(slot, t) in &f.params {
+            body.load_slot(slot, t);
+        }
         let (counter, limit) = body.ops().raw_parts();
         let ctx = NativeCtx::of(body);
         let p = std::ptr::from_mut(body).cast::<u8>();
@@ -175,6 +179,7 @@ struct BodyEntry {
     temps: u32,
     iters: u32,
     dyn_slots: Vec<(usize, u32)>,
+    params: Vec<(usize, u32)>,
 }
 
 /// What the file says, checked.
@@ -330,10 +335,16 @@ fn program_entry(r: &mut Reader<'_>) -> Result<ProgramEntry, crate::codec::Codec
             for _ in 0..k {
                 dyn_slots.push((r.us()?, r.u32()?));
             }
+            let k = r.len()?;
+            let mut params = Vec::with_capacity(k);
+            for _ in 0..k {
+                params.push((r.us()?, r.u32()?));
+            }
             Some(BodyEntry {
                 temps,
                 iters,
                 dyn_slots,
+                params,
             })
         } else {
             None
@@ -530,11 +541,13 @@ fn load_program(
                 temps,
                 iters,
                 dyn_slots,
+                params,
             }) => Some(LoadedBody {
                 entry: resolve(library, &abi::body_symbol(pi, fi))?,
                 temps,
                 iters,
                 dyn_slots,
+                params,
             }),
         });
     }
