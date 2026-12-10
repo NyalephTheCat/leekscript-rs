@@ -37,6 +37,7 @@ use cranelift_module::{FuncId, Linkage, Module, ModuleError};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 
 use leekscript_runtime::Value as LsValue;
+use leekscript_runtime::stdlib::FnDef;
 use leekscript_vm::ir::{BinOp, Callee, Conv, Expr, FuncIdx, Place, Program, Stmt, UnOp};
 use leekscript_vm::{NO_TEMP, TAG_BOOL, TAG_INT, TAG_NULL, TAG_REAL, TAG_REF};
 
@@ -379,6 +380,8 @@ pub(crate) struct Compiler<M: Module> {
     /// The imported helpers (JIT only).
     helpers: Vec<FuncId>,
     body_sig: Signature,
+    /// The program is of version 2 or 3 (legacy arrays and library).
+    pub(crate) legacy: bool,
 }
 
 /// The references of ahead-of-time code to the program it was generated from: IR nodes and
@@ -484,6 +487,7 @@ impl Compiler<JITModule> {
             module,
             helpers,
             body_sig,
+            legacy: false,
         })
     }
 
@@ -522,6 +526,7 @@ impl Compiler<ObjectModule> {
             module,
             helpers: Vec::new(),
             body_sig,
+            legacy: false,
         })
     }
 
@@ -588,6 +593,7 @@ impl<M: Module> Compiler<M> {
         let layout = {
             let b = FunctionBuilder::new(&mut self.ctx.func, &mut self.fctx);
             let mut g = Gen::new(b, &mut self.module, &self.helpers, prog, facts, aot);
+            g.legacy = self.legacy;
             g.function(fi);
             let layout = Layout {
                 id,
@@ -697,6 +703,8 @@ struct Gen<'a, 'b> {
     lay: Option<RtLayout>,
     /// Parameters the backend moves into temporaries before the body runs.
     params: Vec<(usize, u32)>,
+    /// A program of version 2 or 3.
+    legacy: bool,
 }
 
 fn cl_type(k: Kind) -> types::Type {
@@ -761,6 +769,7 @@ impl<'a, 'b> Gen<'a, 'b> {
             nctx: params[3],
             lay: native::layout().copied(),
             params: Vec::new(),
+            legacy: false,
         }
     }
 
@@ -3973,7 +3982,185 @@ impl<'a, 'b> Gen<'a, 'b> {
         }
     }
 
+    /// `abs`, `min` and `max` on numbers and `count` on an array, natively: on these the
+    /// library functions only compute (no charge of their own, no log, no error); any other
+    /// argument goes through the library. `None`: not one of them.
+    fn builtin(&mut self, callee: &Callee, def: &FnDef, args: &[Expr], dst: u32) -> Option<CV> {
+        if self.legacy && def.legacy.is_some() {
+            return None;
+        }
+        match (def.name, args.len()) {
+            ("abs", 1) | ("min", 2) | ("max", 2) => {
+                Some(self.math_builtin(callee, def.name, args, dst))
+            }
+            ("count", 1) if self.lay.is_some() => Some(self.count_builtin(callee, &args[0], dst)),
+            _ => None,
+        }
+    }
+
+    /// `abs(x)`, `min(a, b)`, `max(a, b)`: integers stay integers, a real operand makes the
+    /// result a real (Java's `Math.min` / `Math.max` on reals: NaN wins, `-0.0 < 0.0`).
+    fn math_builtin(&mut self, callee: &Callee, name: &str, args: &[Expr], dst: u32) -> CV {
+        let n = args.len() as u32;
+        let t0 = self.alloc(n);
+        let cvs: Vec<CV> = args
+            .iter()
+            .enumerate()
+            .map(|(i, a)| self.expr(a, t0 + i as u32))
+            .collect();
+        self.cov.native += 1;
+        let compute = |g: &mut Self| -> (Value, Value) {
+            let (int, ri, rf) = if name == "abs" {
+                let c = cvs[0];
+                let int = g.is_int(c);
+                let x = g.int_bits(c);
+                let ri = g.b.ins().iabs(x);
+                let f = g.real_of(c);
+                let rf = g.b.ins().fabs(f);
+                (int, ri, rf)
+            } else {
+                let (a, b) = (cvs[0], cvs[1]);
+                let ia = g.is_int(a);
+                let ib = g.is_int(b);
+                let int = g.b.ins().band(ia, ib);
+                let x = g.int_bits(a);
+                let y = g.int_bits(b);
+                let ri = if name == "min" {
+                    g.b.ins().smin(x, y)
+                } else {
+                    g.b.ins().smax(x, y)
+                };
+                let fx = g.real_of(a);
+                let fy = g.real_of(b);
+                let m = if name == "min" {
+                    g.b.ins().fmin(fx, fy)
+                } else {
+                    g.b.ins().fmax(fx, fy)
+                };
+                let nan = g.b.ins().fcmp(FloatCC::Unordered, fx, fy);
+                let q = g.b.ins().f64const(f64::NAN);
+                (int, ri, g.b.ins().select(nan, q, m))
+            };
+            let fb = g.bits_of_f64(rf);
+            let bits = g.b.ins().select(int, ri, fb);
+            let ti = g.tag_const(TAG_INT);
+            let tr = g.tag_const(TAG_REAL);
+            (g.b.ins().select(int, ti, tr), bits)
+        };
+        // Static numbers: no other case.
+        if cvs.iter().all(|c| matches!(c, CV::I(_) | CV::F(_))) {
+            let (tag, bits) = compute(self);
+            return CV::D {
+                tag,
+                bits,
+                temp: dst,
+                full: false,
+            };
+        }
+        let tag_v = self.b.declare_var(types::I32);
+        let bits_v = self.b.declare_var(types::I64);
+        let mut ok = self.b.ins().iconst(types::I8, 1);
+        for &c in &cvs {
+            let num = self.is_num(c);
+            ok = self.b.ins().band(ok, num);
+        }
+        let fast = self.b.create_block();
+        let slow = self.b.create_block();
+        let merge = self.b.create_block();
+        self.b.ins().brif(ok, fast, &[], slow, &[]);
+        let dirty = self.line_dirty;
+        self.enter(fast);
+        let (tag, bits) = compute(self);
+        self.b.def_var(tag_v, tag);
+        self.b.def_var(bits_v, bits);
+        self.jump(merge);
+        self.enter(slow);
+        self.line_dirty = dirty;
+        for (i, &c) in cvs.iter().enumerate() {
+            self.materialize(c, t0 + i as u32);
+        }
+        let d = self.tagged(
+            H::CallSystem,
+            &[addr(callee), i64::from(t0), i64::from(n), i64::from(dst)],
+            dst,
+        );
+        if let CV::D { tag, bits, .. } = d {
+            self.b.def_var(tag_v, tag);
+            self.b.def_var(bits_v, bits);
+        }
+        self.jump(merge);
+        self.b.seal_block(merge);
+        self.join(merge);
+        CV::D {
+            tag: self.b.use_var(tag_v),
+            bits: self.b.use_var(bits_v),
+            temp: dst,
+            full: false,
+        }
+    }
+
+    /// `count(a)`: the length of an array read in place (the argument dropped after, as the
+    /// call drops it).
+    fn count_builtin(&mut self, callee: &Callee, arg: &Expr, dst: u32) -> CV {
+        let lay = self.lay.expect("runtime layout");
+        let t0 = self.alloc(1);
+        let c = self.expr(arg, t0);
+        self.cov.native += 1;
+        let tag = self.tag_of(c);
+        let is_ref = self.is_tag(tag, TAG_REF);
+        let ta = self.temp_addr_of(t0);
+        let t = self.tag_at(ta);
+        let is_array = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, t, i64::from(LsValue::TAG_ARRAY));
+        let ok = self.b.ins().band(is_ref, is_array);
+        let tag_v = self.b.declare_var(types::I32);
+        let bits_v = self.b.declare_var(types::I64);
+        let fast = self.b.create_block();
+        let slow = self.b.create_block();
+        let merge = self.b.create_block();
+        self.b.ins().brif(ok, fast, &[], slow, &[]);
+        let dirty = self.line_dirty;
+        self.enter(fast);
+        let flags = MemFlagsData::trusted();
+        let p = self.b.ins().load(types::I64, flags, ta, native::PAYLOAD);
+        let vec = lay.rc_value + lay.array_items;
+        let len = self.b.ins().load(types::I64, flags, p, vec + lay.vec_len);
+        self.n_drop(t0);
+        let ti = self.tag_const(TAG_INT);
+        self.b.def_var(tag_v, ti);
+        self.b.def_var(bits_v, len);
+        self.jump(merge);
+        self.enter(slow);
+        self.line_dirty = dirty;
+        self.materialize(c, t0);
+        let d = self.tagged(
+            H::CallSystem,
+            &[addr(callee), i64::from(t0), 1, i64::from(dst)],
+            dst,
+        );
+        if let CV::D { tag, bits, .. } = d {
+            self.b.def_var(tag_v, tag);
+            self.b.def_var(bits_v, bits);
+        }
+        self.jump(merge);
+        self.b.seal_block(merge);
+        self.join(merge);
+        CV::D {
+            tag: self.b.use_var(tag_v),
+            bits: self.b.use_var(bits_v),
+            temp: dst,
+            full: false,
+        }
+    }
+
     fn call_expr(&mut self, callee: &Callee, args: &[Expr], dst: u32) -> CV {
+        if let Callee::System(def) | Callee::Namespace(def) = callee
+            && let Some(cv) = self.builtin(callee, def, args, dst)
+        {
+            return cv;
+        }
         let (mut pre, mut pre2) = (NO_TEMP, NO_TEMP);
         let mut skip: Option<(Block, Variable, Variable)> = None;
         match callee {

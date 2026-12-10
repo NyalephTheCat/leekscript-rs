@@ -152,6 +152,7 @@ impl JitProgram {
             return Err(JitError::Version1);
         }
         let mut c = codegen::Compiler::new()?;
+        c.legacy = version < 4;
         let mut layouts = Vec::with_capacity(program.funcs.len());
         let mut coverage = Coverage::default();
         for fi in 0..program.funcs.len() {

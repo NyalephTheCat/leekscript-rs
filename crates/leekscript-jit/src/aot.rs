@@ -570,6 +570,7 @@ impl ObjectCompiler {
         if version < 2 {
             return Ok(code);
         }
+        self.c.legacy = version < 4;
         let mut refs = AotRefs::new(program);
         for fi in 0..program.funcs.len() {
             let facts = analysis::analyze(program, fi);
