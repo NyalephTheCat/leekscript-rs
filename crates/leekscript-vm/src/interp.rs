@@ -576,6 +576,25 @@ impl<'p, 'h> Vm<'p, 'h> {
         is_static: bool,
         stable: bool,
     ) -> Option<(ClassIdx, &'p MethodDef)> {
+        let (c, i) = self.find_method_at(class, name, n, is_static, stable)?;
+        let prog: &'p Program = self.prog;
+        let list = if is_static {
+            &prog.classes[c].static_methods
+        } else {
+            &prog.classes[c].methods
+        };
+        Some((c, &list[i]))
+    }
+
+    /// [`Vm::find_method_in`]: the declaring class and the method's index in its list.
+    fn find_method_at(
+        &mut self,
+        class: ClassIdx,
+        name: &str,
+        n: usize,
+        is_static: bool,
+        stable: bool,
+    ) -> Option<(ClassIdx, usize)> {
         let prog: &'p Program = self.prog;
         let list = |c: ClassIdx| -> &'p [MethodDef] {
             if is_static {
@@ -604,7 +623,7 @@ impl<'p, 'h> Vm<'p, 'h> {
                 list(c)[i].name == name
             }
         {
-            return Some((c, &list(c)[i]));
+            return Some((c, i));
         }
         for c in self.chain_iter(class) {
             if let Some(i) = list(c)
@@ -620,7 +639,7 @@ impl<'p, 'h> Vm<'p, 'h> {
                     if stable { name.as_ptr() as usize } else { 0 },
                     name.len(),
                 ));
-                return Some((c, &list(c)[i]));
+                return Some((c, i));
             }
         }
         None
@@ -3876,6 +3895,7 @@ impl<'p, 'h> Vm<'p, 'h> {
     /// instance of a user class with a method `name` for that many arguments, the arguments
     /// in a slice (as [`Vm::invoke_from`]): what dispatching the call and
     /// [`Vm::call_method`] do; `None` (nothing done) for any other call.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn instance_method_from(
         &mut self,
         o: &Value,
@@ -3884,12 +3904,26 @@ impl<'p, 'h> Vm<'p, 'h> {
         dynamic: bool,
         args: &mut [Value],
         from: Option<ClassIdx>,
+        site: Option<&backend::MemberCache>,
     ) -> Option<R<Value>> {
         let Value::Instance(inst) = o else {
             return None;
         };
         let ci = Self::class_idx(&inst.class)?;
-        let (dc, m) = self.find_method_in(ci, name, args.len(), false, true)?;
+        // The call site's cache: the receiver's class, the declaring class and the method's
+        // index there (what the search finds for this class).
+        let (dc, i) = match site.and_then(std::cell::Cell::get) {
+            Some((k, Some(dc), i)) if k == ci => (dc, i),
+            _ => {
+                let (dc, i) = self.find_method_at(ci, name, args.len(), false, true)?;
+                if let Some(site) = site {
+                    site.set(Some((ci, Some(dc), i)));
+                }
+                (dc, i)
+            }
+        };
+        let prog: &'p Program = self.prog;
+        let m = &prog.classes[dc].methods[i];
         self.s.static_method = resolved;
         self.s.reflective += usize::from(dynamic);
         let r = if self.visible(dc, m.visibility, from) {
@@ -3939,6 +3973,44 @@ impl<'p, 'h> Vm<'p, 'h> {
             return Some((m.func, this.clone(), dc));
         }
         None
+    }
+
+    /// [`Vm::this_method`] through the call site's cache `site`: the class of `this`
+    /// (`usize::MAX`: not an instance of a user class), the declaring class and the method's
+    /// function and kind (`func << 2 | kind`: 0 an instance method of `this`, 1 a static
+    /// method of the class, 2 one of its instance methods).
+    pub(crate) fn this_method_at(
+        &mut self,
+        site: &backend::MemberCache,
+        this: &Value,
+        c: ClassIdx,
+        name: &str,
+        n: usize,
+    ) -> Option<(FuncIdx, Value, ClassIdx)> {
+        let key = match this {
+            Value::Instance(inst) => Self::class_idx(&inst.class).unwrap_or(usize::MAX),
+            _ => usize::MAX,
+        };
+        let (func, kind, dc) = match site.get() {
+            Some((k, Some(dc), w)) if k == key => (w >> 2, w & 3, dc),
+            _ => {
+                let found = if key != usize::MAX
+                    && let Some((dc, m)) = self.find_method_in(key, name, n, false, true)
+                {
+                    (m.func, 0, dc)
+                } else if let Some((dc, m)) = self.find_method_in(c, name, n, true, true) {
+                    (m.func, 1, dc)
+                } else if let Some((dc, m)) = self.find_method_in(c, name, n, false, true) {
+                    (m.func, 2, dc)
+                } else {
+                    return None;
+                };
+                site.set(Some((key, Some(found.2), found.0 << 2 | found.1)));
+                found
+            }
+        };
+        let this = if kind == 1 { Value::Null } else { this.clone() };
+        Some((func, this, dc))
     }
 
     /// `o[name](args)`: method lookup by name and argument count on objects and instances

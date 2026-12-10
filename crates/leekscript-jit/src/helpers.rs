@@ -487,15 +487,48 @@ pub(crate) extern "C" fn h_call_user(b: *mut u8, callee: i64, t0: i64, n: i64, d
     })
 }
 
-/// `m(…)` inside a class (`callee` a `Callee::ThisMethod`).
-pub(crate) extern "C" fn h_call_this(b: *mut u8, callee: i64, t0: i64, n: i64, dst: i64) -> i32 {
+/// `m(…)` inside a class (`callee` a `Callee::ThisMethod`), with the call site's cache.
+pub(crate) extern "C" fn h_call_this(
+    b: *mut u8,
+    callee: i64,
+    t0: i64,
+    n: i64,
+    dst: i64,
+    cache: i64,
+) -> i32 {
     with_body(b, |b| {
+        let site = &node::<FieldCache>(cache).vm;
         let r = match node::<Callee>(callee) {
             Callee::ThisMethod(c, name) => {
-                b.call_this_method(*c, name, temp(t0), n as u32, temp(dst))
+                b.call_this_method(*c, name, temp(t0), n as u32, temp(dst), site)
             }
             _ => Ok(()),
         };
+        tagged(b, r)
+    })
+}
+
+/// `o.m(…)` (`callee` a `Callee::Method`), the receiver in temporary `pre`, with the call
+/// site's cache.
+pub(crate) extern "C" fn h_call_method(
+    b: *mut u8,
+    callee: i64,
+    pre: i64,
+    t0: i64,
+    n: i64,
+    dst: i64,
+    cache: i64,
+) -> i32 {
+    with_body(b, |b| {
+        let site = &node::<FieldCache>(cache).vm;
+        let r = b.call_method(
+            node::<Callee>(callee),
+            temp(pre),
+            temp(t0),
+            n as u32,
+            temp(dst),
+            site,
+        );
         tagged(b, r)
     })
 }

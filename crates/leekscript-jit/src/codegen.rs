@@ -114,6 +114,7 @@ enum H {
     CallHost,
     CallUser,
     CallThis,
+    CallMethod,
     Write,
     WriteObj,
     CompoundOld,
@@ -178,6 +179,7 @@ const ALL: [H; HELPER_COUNT] = [
     H::CallHost,
     H::CallUser,
     H::CallThis,
+    H::CallMethod,
     H::Write,
     H::WriteObj,
     H::CompoundOld,
@@ -248,7 +250,13 @@ impl H {
             ),
             H::CallHost => ("ls_call_host", h::h_call_host as *const u8, "PIIII", "W"),
             H::CallUser => ("ls_call_user", h::h_call_user as *const u8, "PIIII", "W"),
-            H::CallThis => ("ls_call_this", h::h_call_this as *const u8, "PIIII", "W"),
+            H::CallThis => ("ls_call_this", h::h_call_this as *const u8, "PIIIII", "W"),
+            H::CallMethod => (
+                "ls_call_method",
+                h::h_call_method as *const u8,
+                "PIIIIII",
+                "W",
+            ),
             H::Write => ("ls_write", h::h_write as *const u8, "PIII", "W"),
             H::WriteObj => ("ls_write_obj", h::h_write_obj as *const u8, "PIIIII", "W"),
             H::CompoundOld => (
@@ -315,7 +323,9 @@ impl H {
             H::Exec | H::Decl | H::GlobalSet | H::IterStart => NodeKind::Stmt,
             H::Default | H::Convert => NodeKind::Conv,
             H::Write | H::WriteObj => NodeKind::Place,
-            H::Call | H::CallSystem | H::CallHost | H::CallUser | H::CallThis => NodeKind::Callee,
+            H::Call | H::CallSystem | H::CallHost | H::CallUser | H::CallThis | H::CallMethod => {
+                NodeKind::Callee
+            }
             H::ObjectSet => NodeKind::Name,
             _ => return None,
         })
@@ -4242,12 +4252,11 @@ impl<'a, 'b> Gen<'a, 'b> {
         for (i, a) in args.iter().enumerate() {
             self.value(a, t0 + i as u32);
         }
-        // Calls by name: one helper per kind of callee.
+        // Calls by name: one helper per kind of callee; methods with the call site's cache.
         let by_name = match callee {
             Callee::System(_) | Callee::Namespace(_) => Some(H::CallSystem),
             Callee::Host(_) => Some(H::CallHost),
             Callee::User(_) => Some(H::CallUser),
-            Callee::ThisMethod(..) => Some(H::CallThis),
             _ => None,
         };
         if let Some(hlp) = by_name {
@@ -4256,6 +4265,24 @@ impl<'a, 'b> Gen<'a, 'b> {
                 &[addr(callee), i64::from(t0), i64::from(n), i64::from(dst)],
                 dst,
             );
+        }
+        if matches!(callee, Callee::ThisMethod(..) | Callee::Method(..)) {
+            self.cov.helper += 1;
+            let method = matches!(callee, Callee::Method(..));
+            let cv = self.node_value(NodeKind::Callee, addr(callee));
+            let cache = self.cache_value();
+            let mut vals = vec![cv];
+            if method {
+                vals.push(self.iconst(i64::from(pre)));
+            }
+            for x in [i64::from(t0), i64::from(n), i64::from(dst)] {
+                vals.push(self.iconst(x));
+            }
+            vals.push(cache);
+            let hlp = if method { H::CallMethod } else { H::CallThis };
+            let status = self.call_vals(hlp, &vals).expect("status");
+            let r = self.tagged_result(status, dst);
+            return self.after_call(r, skip, dst);
         }
         let r = self.tagged(
             H::Call,
@@ -4269,6 +4296,11 @@ impl<'a, 'b> Gen<'a, 'b> {
             ],
             dst,
         );
+        self.after_call(r, skip, dst)
+    }
+
+    /// The value of a call, joined with `null` when a `?.` call was skipped.
+    fn after_call(&mut self, r: CV, skip: Option<(Block, Variable, Variable)>, dst: u32) -> CV {
         let Some((merge, tag_v, bits_v)) = skip else {
             return r;
         };

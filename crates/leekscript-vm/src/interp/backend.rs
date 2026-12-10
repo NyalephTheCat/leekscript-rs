@@ -850,40 +850,12 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
             Callee::Host(id) if range.end <= self.temps.len() => {
                 return self.call_host(*id, t0, n, dst);
             }
-            Callee::Method(_, name, resolved, _, dynamic)
-                if range.end <= self.temps.len()
-                    && matches!(self.temps.get(pre as usize), Some(Value::Instance(_))) =>
-            {
-                let o = self.take(pre);
-                let from = self.frame.class;
-                let found = self.vm.instance_method_from(
-                    &o,
-                    name,
-                    *resolved,
-                    *dynamic,
-                    &mut self.temps[range.clone()],
-                    from,
-                );
-                match found {
-                    Some(r) => {
-                        self.drop_args(range);
-                        discard(o);
-                        discard(self.take(pre2));
-                        r
-                    }
-                    None => {
-                        let b = self.take(pre2);
-                        let mut args = self.vm.arg_buffer(n as usize);
-                        for t in t0..t0 + n {
-                            let v = self.take(t);
-                            args.push(v);
-                        }
-                        self.vm.call_dispatch(callee, o, b, args, self.frame)
-                    }
-                }
+            Callee::Method(..) => {
+                return self.call_method_at(callee, pre, pre2, t0, n, dst, None);
             }
             Callee::ThisMethod(c, name) if range.end <= self.temps.len() => {
-                return self.call_this_method(*c, name, t0, n, dst);
+                let site = MemberCache::new(None);
+                return self.call_this_method(*c, name, t0, n, dst, &site);
             }
             Callee::User(func) if range.end <= self.temps.len() => {
                 return self.call_user(*func, t0, n, dst);
@@ -958,6 +930,7 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
     }
 
     /// `m(…)` inside class `c` (method of `this` or static method), as [`Body::call_user`].
+    /// `site` is the call site's cache ([`Vm::this_method_at`]).
     pub fn call_this_method(
         &mut self,
         c: ClassIdx,
@@ -965,9 +938,12 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
         t0: u32,
         n: u32,
         dst: u32,
+        site: &MemberCache,
     ) -> Result<(), RuntimeError> {
         let range = t0 as usize..(t0 + n) as usize;
-        let target = self.vm.this_method(&self.frame.this, c, name, n as usize);
+        let target = self
+            .vm
+            .this_method_at(site, &self.frame.this, c, name, n as usize);
         let r = match (target, range.end <= self.temps.len()) {
             (Some((func, this, dc)), true) => {
                 let env = self.vm.s.no_env.clone();
@@ -984,6 +960,84 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
         };
         self.drop_args(range);
         self.put(dst, r?);
+        Ok(())
+    }
+
+    /// `o.m(…)` (`callee` a [`Callee::Method`]), the receiver in temporary `pre`, the `n`
+    /// arguments in the temporaries from `t0`, with the call site's cache `site` (the
+    /// receiver's class and the method found).
+    pub fn call_method(
+        &mut self,
+        callee: &Callee,
+        pre: u32,
+        t0: u32,
+        n: u32,
+        dst: u32,
+        site: &MemberCache,
+    ) -> Result<(), RuntimeError> {
+        self.call_method_at(callee, pre, NO_TEMP, t0, n, dst, Some(site))
+    }
+
+    /// [`Body::call`] of a [`Callee::Method`].
+    #[allow(clippy::too_many_arguments)]
+    fn call_method_at(
+        &mut self,
+        callee: &Callee,
+        pre: u32,
+        pre2: u32,
+        t0: u32,
+        n: u32,
+        dst: u32,
+        site: Option<&MemberCache>,
+    ) -> Result<(), RuntimeError> {
+        let range = t0 as usize..(t0 + n) as usize;
+        let r = match callee {
+            Callee::Method(_, name, resolved, _, dynamic)
+                if range.end <= self.temps.len()
+                    && matches!(self.temps.get(pre as usize), Some(Value::Instance(_))) =>
+            {
+                let o = self.take(pre);
+                let from = self.frame.class;
+                let found = self.vm.instance_method_from(
+                    &o,
+                    name,
+                    *resolved,
+                    *dynamic,
+                    &mut self.temps[range.clone()],
+                    from,
+                    site,
+                );
+                match found {
+                    Some(r) => {
+                        self.drop_args(range);
+                        discard(o);
+                        discard(self.take(pre2));
+                        r
+                    }
+                    None => {
+                        let b = self.take(pre2);
+                        let mut args = self.vm.arg_buffer(n as usize);
+                        for t in t0..t0 + n {
+                            let v = self.take(t);
+                            args.push(v);
+                        }
+                        self.vm.call_dispatch(callee, o, b, args, self.frame)
+                    }
+                }
+            }
+            _ => {
+                let a = self.take(pre);
+                let b = self.take(pre2);
+                let mut args = self.vm.arg_buffer(n as usize);
+                for t in t0..t0 + n {
+                    let v = self.take(t);
+                    args.push(v);
+                }
+                self.vm.call_dispatch(callee, a, b, args, self.frame)
+            }
+        };
+        let v = r?;
+        self.put(dst, v);
         Ok(())
     }
 
