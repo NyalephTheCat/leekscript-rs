@@ -154,6 +154,50 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
         })
     }
 
+    /// The address of the first value temporary (after [`Body::reserve`], valid until the
+    /// body ends: the temporaries are not reallocated meanwhile). Compiled code reads and
+    /// writes temporaries in place through it ([`Value`]'s layout is fixed).
+    pub fn temps_ptr(&mut self) -> *mut Value {
+        self.temps.as_mut_ptr()
+    }
+
+    /// The address of `this` in the activation record (valid until the body ends).
+    pub fn this_ptr(&self) -> *const Value {
+        std::ptr::from_ref(&self.frame.this)
+    }
+
+    /// The class the running code belongs to (the reading class of member accesses).
+    pub fn class(&self) -> Option<ClassIdx> {
+        self.frame.class
+    }
+
+    /// The class and layout index of field `name` of the instance in operand `src` as a
+    /// member read `o.name` finds it from the running code (visible from its class, when
+    /// `visible`), or as an implicit `this.name` does (any field, when not `visible`). The
+    /// operand is left in place; nothing is charged or logged.
+    pub fn field_slot(
+        &mut self,
+        src: Operand,
+        name: &str,
+        visible: bool,
+    ) -> Option<(Rc<ClassDef>, usize)> {
+        let o: &Value = match src {
+            Operand::Temp(t) | Operand::Borrow(t) => self.temps.get(t as usize)?,
+            Operand::This => &self.frame.this,
+        };
+        let Value::Instance(inst) = o else {
+            return None;
+        };
+        let inst = inst.clone();
+        let k = if visible {
+            let ci = Vm::class_idx(&inst.class)?;
+            self.vm.visible_field(ci, &inst, name, self.frame.class)?
+        } else {
+            inst.class.field_index(name)?
+        };
+        Some((inst.class.clone(), k))
+    }
+
     /// The operation counter (for its [`leekscript_runtime::Ops::raw_parts`]).
     pub fn ops(&self) -> &leekscript_runtime::Ops {
         &self.vm.s.ctx.ops

@@ -83,7 +83,13 @@ impl Hasher for FxHasher {
 pub type FxBuild = BuildHasherDefault<FxHasher>;
 
 /// A LeekScript value.
+///
+/// The layout is fixed (`repr(C, u8)`): a one-byte tag — the variant's index in declaration
+/// order, [`Value::TAG_NULL`] to [`Value::TAG_FUNCTION`] — then the variant's payload at offset
+/// 8 (an `i64`, an `f64`, a `bool` or a reference-counted pointer). Compiled code
+/// (`leekscript-jit`) reads and writes values in place through it.
 #[derive(Default)]
+#[repr(C, u8)]
 pub enum Value {
     /// `null`.
     #[default]
@@ -134,6 +140,58 @@ impl Clone for Value {
 }
 
 impl Value {
+    /// Tag of [`Value::Null`] ([`Value`]'s layout).
+    pub const TAG_NULL: u8 = 0;
+    /// Tag of [`Value::Bool`].
+    pub const TAG_BOOL: u8 = 1;
+    /// Tag of [`Value::Int`].
+    pub const TAG_INT: u8 = 2;
+    /// Tag of [`Value::Real`].
+    pub const TAG_REAL: u8 = 3;
+    /// Tag of [`Value::Big`].
+    pub const TAG_BIG: u8 = 4;
+    /// Tag of [`Value::Str`].
+    pub const TAG_STR: u8 = 5;
+    /// Tag of [`Value::Array`].
+    pub const TAG_ARRAY: u8 = 6;
+    /// Tag of [`Value::Map`].
+    pub const TAG_MAP: u8 = 7;
+    /// Tag of [`Value::Legacy`].
+    pub const TAG_LEGACY: u8 = 8;
+    /// Tag of [`Value::Set`].
+    pub const TAG_SET: u8 = 9;
+    /// Tag of [`Value::Interval`].
+    pub const TAG_INTERVAL: u8 = 10;
+    /// Tag of [`Value::Object`].
+    pub const TAG_OBJECT: u8 = 11;
+    /// Tag of [`Value::Instance`].
+    pub const TAG_INSTANCE: u8 = 12;
+    /// Tag of [`Value::Class`].
+    pub const TAG_CLASS: u8 = 13;
+    /// Tag of [`Value::Function`].
+    pub const TAG_FUNCTION: u8 = 14;
+
+    /// The tag of this value in its layout.
+    pub fn tag(&self) -> u8 {
+        match self {
+            Value::Null => Value::TAG_NULL,
+            Value::Bool(_) => Value::TAG_BOOL,
+            Value::Int(_) => Value::TAG_INT,
+            Value::Real(_) => Value::TAG_REAL,
+            Value::Big(_) => Value::TAG_BIG,
+            Value::Str(_) => Value::TAG_STR,
+            Value::Array(_) => Value::TAG_ARRAY,
+            Value::Map(_) => Value::TAG_MAP,
+            Value::Legacy(_) => Value::TAG_LEGACY,
+            Value::Set(_) => Value::TAG_SET,
+            Value::Interval(_) => Value::TAG_INTERVAL,
+            Value::Object(_) => Value::TAG_OBJECT,
+            Value::Instance(_) => Value::TAG_INSTANCE,
+            Value::Class(_) => Value::TAG_CLASS,
+            Value::Function(_) => Value::TAG_FUNCTION,
+        }
+    }
+
     /// [`Clone::clone`] of any value (the reference counted ones).
     #[inline(never)]
     fn clone_ref(&self) -> Value {
@@ -492,6 +550,11 @@ impl Array {
     /// Element at `i` (cloned), `None` when out of range.
     pub fn get(&self, i: usize) -> Option<Value> {
         self.items.borrow().get(i).cloned()
+    }
+
+    /// The address of the element vector (compiled code reads elements in place).
+    pub fn items_ptr(&self) -> *mut Vec<Value> {
+        self.items.as_ptr()
     }
 
     /// Replaces the element at `i`; returns `false` when out of range.
@@ -1541,6 +1604,12 @@ impl Instance {
     /// Field value by layout index.
     pub fn get(&self, i: usize) -> Option<Value> {
         self.fields.borrow().get(i).cloned()
+    }
+
+    /// The address of the field vector (compiled code reads fields in place; the vector is
+    /// never resized after construction).
+    pub fn fields_ptr(&self) -> *mut Vec<Value> {
+        self.fields.as_ptr()
     }
 
     /// Sets a field by layout index.
