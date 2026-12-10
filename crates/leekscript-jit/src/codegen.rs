@@ -109,6 +109,10 @@ enum H {
     ObjectNew,
     ObjectSet,
     Call,
+    CallSystem,
+    CallHost,
+    CallUser,
+    CallThis,
     Write,
     WriteObj,
     CompoundOld,
@@ -169,6 +173,10 @@ const ALL: [H; HELPER_COUNT] = [
     H::ObjectNew,
     H::ObjectSet,
     H::Call,
+    H::CallSystem,
+    H::CallHost,
+    H::CallUser,
+    H::CallThis,
     H::Write,
     H::WriteObj,
     H::CompoundOld,
@@ -231,6 +239,15 @@ impl H {
             H::ObjectNew => ("ls_object_new", h::h_object_new as *const u8, "PI", "W"),
             H::ObjectSet => ("ls_object_set", h::h_object_set as *const u8, "PIII", "W"),
             H::Call => ("ls_call", h::h_call as *const u8, "PIIIIII", "W"),
+            H::CallSystem => (
+                "ls_call_system",
+                h::h_call_system as *const u8,
+                "PIIII",
+                "W",
+            ),
+            H::CallHost => ("ls_call_host", h::h_call_host as *const u8, "PIIII", "W"),
+            H::CallUser => ("ls_call_user", h::h_call_user as *const u8, "PIIII", "W"),
+            H::CallThis => ("ls_call_this", h::h_call_this as *const u8, "PIIII", "W"),
             H::Write => ("ls_write", h::h_write as *const u8, "PIII", "W"),
             H::WriteObj => ("ls_write_obj", h::h_write_obj as *const u8, "PIIIII", "W"),
             H::CompoundOld => (
@@ -297,7 +314,7 @@ impl H {
             H::Exec | H::Decl | H::GlobalSet | H::IterStart => NodeKind::Stmt,
             H::Default | H::Convert => NodeKind::Conv,
             H::Write | H::WriteObj => NodeKind::Place,
-            H::Call => NodeKind::Callee,
+            H::Call | H::CallSystem | H::CallHost | H::CallUser | H::CallThis => NodeKind::Callee,
             H::ObjectSet => NodeKind::Name,
             _ => return None,
         })
@@ -3996,6 +4013,21 @@ impl<'a, 'b> Gen<'a, 'b> {
         let t0 = self.alloc(n);
         for (i, a) in args.iter().enumerate() {
             self.value(a, t0 + i as u32);
+        }
+        // Calls by name: one helper per kind of callee.
+        let by_name = match callee {
+            Callee::System(_) | Callee::Namespace(_) => Some(H::CallSystem),
+            Callee::Host(_) => Some(H::CallHost),
+            Callee::User(_) => Some(H::CallUser),
+            Callee::ThisMethod(..) => Some(H::CallThis),
+            _ => None,
+        };
+        if let Some(hlp) = by_name {
+            return self.tagged(
+                hlp,
+                &[addr(callee), i64::from(t0), i64::from(n), i64::from(dst)],
+                dst,
+            );
         }
         let r = self.tagged(
             H::Call,

@@ -451,6 +451,55 @@ pub(crate) extern "C" fn h_call(
     })
 }
 
+/// `f(…)` of a library function by name or namespace (`callee` a `Callee::System` or
+/// `Callee::Namespace`).
+pub(crate) extern "C" fn h_call_system(b: *mut u8, callee: i64, t0: i64, n: i64, dst: i64) -> i32 {
+    with_body(b, |b| {
+        let r = match node::<Callee>(callee) {
+            Callee::System(def) | Callee::Namespace(def) => {
+                b.call_system(def, temp(t0), n as u32, temp(dst))
+            }
+            _ => Ok(()),
+        };
+        tagged(b, r)
+    })
+}
+
+/// `f(…)` of a host function by name (`callee` a `Callee::Host`).
+pub(crate) extern "C" fn h_call_host(b: *mut u8, callee: i64, t0: i64, n: i64, dst: i64) -> i32 {
+    with_body(b, |b| {
+        let r = match node::<Callee>(callee) {
+            Callee::Host(id) => b.call_host(*id, temp(t0), n as u32, temp(dst)),
+            _ => Ok(()),
+        };
+        tagged(b, r)
+    })
+}
+
+/// `f(…)` of a user function by name (`callee` a `Callee::User`).
+pub(crate) extern "C" fn h_call_user(b: *mut u8, callee: i64, t0: i64, n: i64, dst: i64) -> i32 {
+    with_body(b, |b| {
+        let r = match node::<Callee>(callee) {
+            Callee::User(func) => b.call_user(*func, temp(t0), n as u32, temp(dst)),
+            _ => Ok(()),
+        };
+        tagged(b, r)
+    })
+}
+
+/// `m(…)` inside a class (`callee` a `Callee::ThisMethod`).
+pub(crate) extern "C" fn h_call_this(b: *mut u8, callee: i64, t0: i64, n: i64, dst: i64) -> i32 {
+    with_body(b, |b| {
+        let r = match node::<Callee>(callee) {
+            Callee::ThisMethod(c, name) => {
+                b.call_this_method(*c, name, temp(t0), n as u32, temp(dst))
+            }
+            _ => Ok(()),
+        };
+        tagged(b, r)
+    })
+}
+
 pub(crate) extern "C" fn h_write(b: *mut u8, p: i64, t: i64, dst: i64) -> i32 {
     with_body(b, |b| {
         let r = b.write(node::<Place>(p), temp(t), temp(dst));

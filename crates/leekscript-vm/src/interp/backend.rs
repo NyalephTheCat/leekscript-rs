@@ -808,14 +808,10 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
         let range = t0 as usize..(t0 + n) as usize;
         let r = match callee {
             Callee::System(def) | Callee::Namespace(def) if range.end <= self.temps.len() => {
-                let r = self.vm.call_system(def, &self.temps[range.clone()]);
-                self.drop_args(range);
-                r
+                return self.call_system(def, t0, n, dst);
             }
             Callee::Host(id) if range.end <= self.temps.len() => {
-                let r = self.vm.call_host(*id, &self.temps[range.clone()]);
-                self.drop_args(range);
-                r
+                return self.call_host(*id, t0, n, dst);
             }
             Callee::Method(_, name, resolved, _, dynamic)
                 if range.end <= self.temps.len()
@@ -850,36 +846,10 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
                 }
             }
             Callee::ThisMethod(c, name) if range.end <= self.temps.len() => {
-                let target = self.vm.this_method(&self.frame.this, *c, name, n as usize);
-                let r = match target {
-                    Some((func, this, dc)) => {
-                        let env = self.vm.s.no_env.clone();
-                        self.vm.invoke_from(
-                            func,
-                            &mut self.temps[range.clone()],
-                            this,
-                            Some(dc),
-                            env,
-                            true,
-                        )
-                    }
-                    None => Ok(Value::Null),
-                };
-                self.drop_args(range);
-                r
+                return self.call_this_method(*c, name, t0, n, dst);
             }
             Callee::User(func) if range.end <= self.temps.len() => {
-                let env = self.vm.s.no_env.clone();
-                let r = self.vm.invoke_from(
-                    *func,
-                    &mut self.temps[range.clone()],
-                    Value::Null,
-                    None,
-                    env,
-                    true,
-                );
-                self.drop_args(range);
-                r
+                return self.call_user(*func, t0, n, dst);
             }
             _ => {
                 let a = self.take(pre);
@@ -897,10 +867,96 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
         Ok(())
     }
 
+    /// `f(…)` of library function `def` (by name or namespace), the `n` arguments in the
+    /// temporaries from `t0` (read in place, dropped after the call, last first).
+    pub fn call_system(
+        &mut self,
+        def: &FnDef,
+        t0: u32,
+        n: u32,
+        dst: u32,
+    ) -> Result<(), RuntimeError> {
+        let range = t0 as usize..(t0 + n) as usize;
+        let r = match self.temps.get(range.clone()) {
+            Some(args) => self.vm.call_system(def, args),
+            None => Ok(Value::Null),
+        };
+        self.drop_args(range);
+        self.put(dst, r?);
+        Ok(())
+    }
+
+    /// `f(…)` of host function `id`, as [`Body::call_system`].
+    pub fn call_host(&mut self, id: FnId, t0: u32, n: u32, dst: u32) -> Result<(), RuntimeError> {
+        let range = t0 as usize..(t0 + n) as usize;
+        let r = match self.temps.get(range.clone()) {
+            Some(args) => self.vm.call_host(id, args),
+            None => Ok(Value::Null),
+        };
+        self.drop_args(range);
+        self.put(dst, r?);
+        Ok(())
+    }
+
+    /// `f(…)` of user function `func` by name: the arguments are moved from the temporaries
+    /// from `t0` into the callee, what is left is dropped after the call, last first.
+    pub fn call_user(
+        &mut self,
+        func: FuncIdx,
+        t0: u32,
+        n: u32,
+        dst: u32,
+    ) -> Result<(), RuntimeError> {
+        let range = t0 as usize..(t0 + n) as usize;
+        let env = self.vm.s.no_env.clone();
+        let r = match self.temps.get_mut(range.clone()) {
+            Some(args) => self
+                .vm
+                .invoke_from(func, args, Value::Null, None, env, true),
+            None => Ok(Value::Null),
+        };
+        self.drop_args(range);
+        self.put(dst, r?);
+        Ok(())
+    }
+
+    /// `m(…)` inside class `c` (method of `this` or static method), as [`Body::call_user`].
+    pub fn call_this_method(
+        &mut self,
+        c: ClassIdx,
+        name: &str,
+        t0: u32,
+        n: u32,
+        dst: u32,
+    ) -> Result<(), RuntimeError> {
+        let range = t0 as usize..(t0 + n) as usize;
+        let target = self.vm.this_method(&self.frame.this, c, name, n as usize);
+        let r = match (target, range.end <= self.temps.len()) {
+            (Some((func, this, dc)), true) => {
+                let env = self.vm.s.no_env.clone();
+                self.vm.invoke_from(
+                    func,
+                    &mut self.temps[range.clone()],
+                    this,
+                    Some(dc),
+                    env,
+                    true,
+                )
+            }
+            _ => Ok(Value::Null),
+        };
+        self.drop_args(range);
+        self.put(dst, r?);
+        Ok(())
+    }
+
     /// Drops the arguments left in the temporaries `range` after a call, last first.
     #[inline]
     fn drop_args(&mut self, range: std::ops::Range<usize>) {
-        for v in self.temps[range].iter_mut().rev() {
+        let Some(args) = self.temps.get_mut(range) else {
+            return;
+        };
+        for v in args.iter_mut().rev() {
             if !v.is_null() {
                 discard(std::mem::take(v));
             }
