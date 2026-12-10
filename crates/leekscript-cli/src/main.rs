@@ -95,6 +95,10 @@ enum Command {
         /// Seed of the random generator.
         #[arg(long, default_value_t = 0)]
         seed: i64,
+        /// Profile the operations (interpreted): print the N functions and lines that spent
+        /// the most (default 20) to standard error.
+        #[arg(long, value_name = "N", num_args = 0..=1, default_missing_value = "20")]
+        profile: Option<usize>,
     },
     /// Compile a program (includes resolved) into a native plugin (shared library).
     Compile {
@@ -142,9 +146,10 @@ fn main() -> ExitCode {
             lang,
             max_ops,
             seed,
+            profile,
         } => match (file, plugin) {
-            (_, Some(plugin)) => run_plugin(&plugin, &lang, max_ops, seed),
-            (Some(file), None) => run(&file, &lang, max_ops, seed),
+            (_, Some(plugin)) => run_plugin(&plugin, &lang, max_ops, seed, profile),
+            (Some(file), None) => run(&file, &lang, max_ops, seed, profile),
             (None, None) => Err("a file or --plugin is required".into()),
         },
         Command::Compile { file, lang, output } => compile_plugin(&file, &lang, &output),
@@ -443,7 +448,13 @@ fn print_log(entry: &LogEntry) {
     }
 }
 
-fn run(file: &Path, lang: &LangArgs, max_ops: i64, seed: i64) -> Result<ExitCode, String> {
+fn run(
+    file: &Path,
+    lang: &LangArgs,
+    max_ops: i64,
+    seed: i64,
+    profile: Option<usize>,
+) -> Result<ExitCode, String> {
     let project = Project::open(file, lang.manifest.as_deref())?;
     let compiled = compile_file(&project, file, lang, &mut Vec::new())?;
     let style = Style {
@@ -462,12 +473,18 @@ fn run(file: &Path, lang: &LangArgs, max_ops: i64, seed: i64) -> Result<ExitCode
         eprintln!("the program did not compile");
         return Ok(ExitCode::FAILURE);
     };
-    run_turn(ai, max_ops)
+    run_turn(ai, max_ops, profile)
 }
 
 /// Runs the program of a compiled plugin. `lsc` serves no host functions: the plugin is
 /// checked against `--manifest` when given, else against the manifest it was compiled for.
-fn run_plugin(path: &Path, lang: &LangArgs, max_ops: i64, seed: i64) -> Result<ExitCode, String> {
+fn run_plugin(
+    path: &Path,
+    lang: &LangArgs,
+    max_ops: i64,
+    seed: i64,
+    profile: Option<usize>,
+) -> Result<ExitCode, String> {
     let expected = match &lang.manifest {
         Some(m) => Some(project::load_manifest(m)?.hash()),
         None => Plugin::inspect(path)
@@ -483,7 +500,7 @@ fn run_plugin(path: &Path, lang: &LangArgs, max_ops: i64, seed: i64) -> Result<E
         seed,
         ..AiOptions::default()
     });
-    run_turn(ai, max_ops)
+    run_turn(ai, max_ops, profile)
 }
 
 /// Compiles a program into a plugin.
@@ -516,9 +533,13 @@ fn compile_plugin(file: &Path, lang: &LangArgs, output: &Path) -> Result<ExitCod
 }
 
 /// Runs one turn of an AI and prints its log, result and operations.
-fn run_turn(mut ai: Ai, max_ops: i64) -> Result<ExitCode, String> {
+fn run_turn(mut ai: Ai, max_ops: i64, profile: Option<usize>) -> Result<ExitCode, String> {
     let mut host = NoHost;
+    ai.set_profiling(profile.is_some());
     let turn = ai.run_turn(&mut host, max_ops);
+    if let (Some(top), Some(p)) = (profile, ai.take_profile()) {
+        print_profile(&p, top);
+    }
     for l in &turn.logs {
         print_log(l);
     }
@@ -548,6 +569,52 @@ fn run_turn(mut ai: Ai, max_ops: i64) -> Result<ExitCode, String> {
     };
     println!("operations: {}", turn.ops);
     Ok(code)
+}
+
+/// The `top` functions and lines of a profile by self operations, to standard error.
+fn print_profile(p: &leekscript_vm::profile::Profile, top: usize) {
+    let share = |n: i64| 100.0 * n as f64 / p.total.max(1) as f64;
+    eprintln!("profile: {} operations", p.total);
+    eprintln!(
+        "{:>12} {:>6} {:>12} {:>6} {:>8}  function",
+        "self", "%", "inclusive", "%", "calls"
+    );
+    let mut functions: Vec<_> = p.functions.iter().collect();
+    functions.sort_by_key(|f| std::cmp::Reverse(f.self_ops));
+    for f in functions.iter().take(top) {
+        let at = if f.line == 0 {
+            String::new()
+        } else {
+            format!("  ({}:{})", f.file, f.line)
+        };
+        eprintln!(
+            "{:>12} {:>6.2} {:>12} {:>6.2} {:>8}  {}{at}",
+            f.self_ops,
+            share(f.self_ops),
+            f.inclusive_ops,
+            share(f.inclusive_ops),
+            f.calls,
+            f.name
+        );
+    }
+    eprintln!(
+        "{:>12} {:>6} {:>12} {:>8}  line",
+        "self", "%", "inclusive", "hits"
+    );
+    let mut lines: Vec<_> = p.lines.iter().collect();
+    lines.sort_by_key(|l| std::cmp::Reverse(l.self_ops));
+    for l in lines.iter().take(top) {
+        eprintln!(
+            "{:>12} {:>6.2} {:>12} {:>8}  {}:{} ({})",
+            l.self_ops,
+            share(l.self_ops),
+            l.inclusive_ops,
+            l.hits,
+            p.files.get(l.file).map_or("", String::as_str),
+            l.line,
+            p.functions[l.function].name
+        );
+    }
 }
 
 // -- manifest ---------------------------------------------------------------------------------
