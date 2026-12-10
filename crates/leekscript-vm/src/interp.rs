@@ -179,8 +179,6 @@ pub(crate) struct VmState {
     lines: Vec<(u32, u32)>,
     /// The trace at the point a fatal error was raised (taken by the outcome).
     pub(crate) error_trace: Option<String>,
-    /// A compiling backend running function bodies in place of the interpreter.
-    pub(crate) backend: Option<Rc<dyn backend::Backend>>,
     /// Value-temporary and walk buffers of compiled bodies, reused between calls.
     #[allow(clippy::type_complexity)]
     temp_pool: Vec<Vec<Value>>,
@@ -250,7 +248,6 @@ impl VmState {
             initialised: false,
             lines: Vec::new(),
             error_trace: None,
-            backend: None,
             temp_pool: Vec::new(),
             iter_pool: Vec::new(),
             no_env: Rc::new(Vec::new()),
@@ -285,6 +282,8 @@ impl VmState {
 /// The interpreter: a program, its state and (during a host-enabled run) the host.
 pub(crate) struct Vm<'p, 'h> {
     prog: &'p Program,
+    /// A compiling backend running function bodies in place of the interpreter.
+    backend: Option<&'p dyn backend::Backend>,
     s: &'h mut VmState,
     host: Option<&'h mut (dyn HostFunctions + 'h)>,
 }
@@ -385,10 +384,16 @@ impl<'p, 'h> Vm<'p, 'h> {
     /// A VM over a program and its state, with the host functions' implementation.
     pub(crate) fn new(
         prog: &'p Program,
+        backend: Option<&'p dyn backend::Backend>,
         s: &'h mut VmState,
         host: Option<&'h mut (dyn HostFunctions + 'h)>,
     ) -> Self {
-        Vm { prog, s, host }
+        Vm {
+            prog,
+            backend,
+            s,
+            host,
+        }
     }
 
     /// Runs `f` (a call's body) with at least [`STACK_RED_ZONE`] of native stack: deep
@@ -1179,8 +1184,7 @@ impl<'p, 'h> Vm<'p, 'h> {
         fi: FuncIdx,
         frame: &mut Frame,
     ) -> (R<Flow>, Option<(Vec<Value>, Vec<(ForIter, Value)>, u32)>) {
-        let backend = self.s.backend.clone();
-        let Some((b, lay)) = backend.as_deref().and_then(|b| Some((b, b.layout(fi)?))) else {
+        let Some((b, lay)) = self.backend.and_then(|b| Some((b, b.layout(fi)?))) else {
             return (self.run_body(fi, frame), None);
         };
         let (mut temps, mut iters) = self.take_temps(lay);
@@ -1199,7 +1203,7 @@ impl<'p, 'h> Vm<'p, 'h> {
     }
 
     /// Buffers for a compiled body of layout `lay` (from the pools), its temporaries null.
-    #[inline]
+    #[inline(always)]
     fn take_temps(&mut self, lay: &backend::BodyLayout) -> (Vec<Value>, Vec<(ForIter, Value)>) {
         let mut temps = self.s.temp_pool.pop().unwrap_or_default();
         let n = lay.temps() as usize;
@@ -1221,7 +1225,7 @@ impl<'p, 'h> Vm<'p, 'h> {
 
     /// Drops the first `keep` temporaries of a finished compiled body (its locals, dropped
     /// with its frame) and keeps the buffers for the next calls.
-    #[inline]
+    #[inline(always)]
     fn give_temps(&mut self, mut temps: Vec<Value>, iters: Vec<(ForIter, Value)>, keep: u32) {
         for t in temps.iter_mut().take(keep as usize) {
             if !t.is_null() {
@@ -1231,7 +1235,10 @@ impl<'p, 'h> Vm<'p, 'h> {
         if self.s.temp_pool.len() < POOL_MAX {
             self.s.temp_pool.push(temps);
         }
-        if iters.capacity() != 0 && self.s.iter_pool.len() < POOL_MAX {
+        if iters.capacity() == 0 {
+            // Nothing allocated: nothing to free.
+            std::mem::forget(iters);
+        } else if self.s.iter_pool.len() < POOL_MAX {
             self.s.iter_pool.push(iters);
         }
     }
@@ -1239,6 +1246,7 @@ impl<'p, 'h> Vm<'p, 'h> {
     /// Runs the compiled body of `fi` (layout `lay`, parameters bound) in `frame` with the
     /// buffers `temps` and `iters`; the locals it kept in its first temporaries are still
     /// there.
+    #[inline(always)]
     fn run_compiled(
         &mut self,
         fi: FuncIdx,
@@ -4554,7 +4562,30 @@ impl<'p, 'h> Vm<'p, 'h> {
     /// [`Vm::invoke`] with the arguments in a slice: they are moved out of it, and the extra
     /// ones are dropped at the end of the call (last first, as [`Vm::recycle_args`] does);
     /// after an error, what is left is the caller's to drop.
+    #[inline(always)]
     pub(crate) fn invoke_from(
+        &mut self,
+        fi: FuncIdx,
+        args: &mut [Value],
+        this: Value,
+        class: Option<ClassIdx>,
+        env: Rc<Vec<Cell>>,
+        direct: bool,
+    ) -> R<Value> {
+        // A compiled body called with all its arguments (no default evaluated in the frame).
+        if let Some(b) = self.backend
+            && let Some(lay) = b.layout(fi)
+            && args.len() >= lay.param_temps.len()
+            && !self.s.v1
+        {
+            return self.invoke_compiled(fi, b, lay, args, this, class, env, direct);
+        }
+        self.invoke_interpreted(fi, args, this, class, env, direct)
+    }
+
+    /// [`Vm::invoke_from`] of an interpreted body (or of a compiled one missing arguments).
+    #[inline(never)]
+    fn invoke_interpreted(
         &mut self,
         fi: FuncIdx,
         args: &mut [Value],
@@ -4565,14 +4596,6 @@ impl<'p, 'h> Vm<'p, 'h> {
     ) -> R<Value> {
         let prog = self.prog;
         let func = &prog.funcs[fi];
-        // A compiled body called with all its arguments (no default evaluated in the frame).
-        if args.len() >= func.params.len()
-            && !self.s.v1
-            && let Some(b) = self.s.backend.clone()
-            && let Some(lay) = b.layout(fi)
-        {
-            return self.invoke_compiled(fi, &*b, lay, args, this, class, env, direct);
-        }
         if self.s.depth >= self.s.max_depth {
             // Under a reflective call the reference's JVM error escapes its handlers.
             if self.s.reflective > 0 {
@@ -4711,6 +4734,7 @@ impl<'p, 'h> Vm<'p, 'h> {
     /// temporaries are bound straight into them, the frame only has the slots the body uses,
     /// and the body's own locals stay in its temporaries until the frame is freed.
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     fn invoke_compiled(
         &mut self,
         fi: FuncIdx,
@@ -4722,33 +4746,136 @@ impl<'p, 'h> Vm<'p, 'h> {
         env: Rc<Vec<Cell>>,
         direct: bool,
     ) -> R<Value> {
-        let prog = self.prog;
-        let func = &prog.funcs[fi];
         if self.s.depth >= self.s.max_depth {
-            // Under a reflective call the reference's JVM error escapes its handlers.
-            if self.s.reflective > 0 {
-                return Err(RuntimeError::with_params(
-                    ErrorCode::UnknownError,
-                    vec!["java.lang.StackOverflowError".to_owned()],
-                ));
-            }
-            return Err(RuntimeError::new(ErrorCode::Stackoverflow));
+            return Err(self.stack_overflow());
         }
-        let mut frame = self.compiled_frame(lay.frame_slots(), env, this, class);
+        let slots = lay.frame_slots();
+        let mut frame = if slots == 0 {
+            Frame {
+                slots: Vec::new(),
+                env,
+                this,
+                class,
+            }
+        } else {
+            self.compiled_frame(slots, env, this, class)
+        };
         let (mut temps, mut iters) = self.take_temps(lay);
         if self.s.legacy {
-            self.legacy_array_params(func, args)?;
+            self.legacy_array_params(&self.prog.funcs[fi], args)?;
         }
-        for (pi, p) in func.params.iter().enumerate() {
+        if lay.plain {
+            // The body's temporaries are null before it runs.
+            for pi in 0..lay.param_temps.len() {
+                let v = std::mem::take(&mut args[pi]);
+                // A value the conversion keeps as it is skips it.
+                let accept = lay.param_accept[pi];
+                let v = if accept == backend::ACCEPT_ANY || accept == v.tag() {
+                    v
+                } else {
+                    self.convert_param(fi, pi, v, direct)?
+                };
+                temps[lay.param_temps[pi] as usize] = v;
+            }
+        } else {
+            self.bind_params(fi, lay, args, &mut frame, &mut temps, direct)?;
+        }
+        if lay.entry_charge {
+            self.s.ctx.ops.charge(1)?;
+        }
+        self.s.depth += 1;
+        let ctor = std::mem::take(&mut self.s.pending_ctor);
+        let saved_ctor = std::mem::replace(&mut self.s.in_ctor, ctor);
+        self.s.lines.push((0, 0));
+        let r = if stack_address() >= self.s.stack_fast {
+            self.run_compiled(fi, b, lay, &mut frame, &mut temps, &mut iters)
+        } else {
+            self.grow_stack(|vm| vm.run_compiled(fi, b, lay, &mut frame, &mut temps, &mut iters))
+        };
+        if r.is_err() {
+            self.leave_frame(true);
+        } else {
+            self.s.lines.pop();
+        }
+        self.s.in_ctor = saved_ctor;
+        self.s.depth -= 1;
+        let out = match r {
+            Ok(Flow::Return(v))
+                if lay.ret_accept == backend::ACCEPT_ANY || lay.ret_accept == v.tag() =>
+            {
+                Ok(v)
+            }
+            r => self.compiled_result(fi, r),
+        };
+        // Dropped as at the end of the call: the extra arguments, then the frame (the locals
+        // the body kept in its temporaries, then its slots).
+        for v in args.iter_mut().rev() {
+            if !v.is_null() {
+                discard(std::mem::take(v));
+            }
+        }
+        self.give_temps(temps, iters, lay.keep);
+        if slots == 0 {
+            // No slot buffer (nothing to free): only `this` and the environment to drop.
+            let Frame {
+                slots, env, this, ..
+            } = frame;
+            std::mem::forget(slots);
+            discard(this);
+            drop(env);
+        } else {
+            self.free_frame(frame);
+        }
+        out
+    }
+
+    /// `STACKOVERFLOW` (under a reflective call the reference's JVM error escapes its
+    /// handlers).
+    #[cold]
+    #[inline(never)]
+    fn stack_overflow(&self) -> RuntimeError {
+        if self.s.reflective > 0 {
+            return RuntimeError::with_params(
+                ErrorCode::UnknownError,
+                vec!["java.lang.StackOverflowError".to_owned()],
+            );
+        }
+        RuntimeError::new(ErrorCode::Stackoverflow)
+    }
+
+    /// The conversion of argument `pi` of a call into compiled body `fi` when it may change
+    /// the value.
+    #[inline(never)]
+    fn convert_param(&mut self, fi: FuncIdx, pi: usize, v: Value, direct: bool) -> R<Value> {
+        let conv = &self.prog.funcs[fi].params[pi].conv;
+        if direct {
+            self.convert_at(v, conv, pi as i64)
+        } else {
+            self.cast_arg(v, conv, pi as i64)
+        }
+    }
+
+    /// Binds the parameters of a call into compiled body `fi` that are not all plain
+    /// (`@` copies, cells, slots left in the frame).
+    #[inline(never)]
+    fn bind_params(
+        &mut self,
+        fi: FuncIdx,
+        lay: &backend::BodyLayout,
+        args: &mut [Value],
+        frame: &mut Frame,
+        temps: &mut [Value],
+        direct: bool,
+    ) -> R<()> {
+        let prog = self.prog;
+        for (pi, p) in prog.funcs[fi].params.iter().enumerate() {
             let v = std::mem::take(&mut args[pi]);
             // A value the conversion keeps as it is skips it.
             let accept = lay.param_accept[pi];
             let v = if accept == backend::ACCEPT_ANY || accept == v.tag() {
                 v
-            } else if direct {
-                self.convert_at(v, &p.conv, pi as i64)?
             } else {
-                self.cast_arg(v, &p.conv, pi as i64)?
+                self.convert_param(fi, pi, v, direct)?
             };
             let v = if p.copy {
                 // `@p`: shallow copy of the argument (semantics §2.10.3).
@@ -4768,25 +4895,16 @@ impl<'p, 'h> Vm<'p, 'h> {
                 }
             }
         }
-        if matches!(func.kind, FuncKind::Named | FuncKind::Lambda) {
-            self.charge(1)?;
-        }
-        self.s.depth += 1;
-        let ctor = std::mem::take(&mut self.s.pending_ctor);
-        let saved_ctor = std::mem::replace(&mut self.s.in_ctor, ctor);
-        self.s.lines.push((0, 0));
-        let r =
-            self.with_stack(|vm| vm.run_compiled(fi, b, lay, &mut frame, &mut temps, &mut iters));
-        self.leave_frame(r.is_err());
-        self.s.in_ctor = saved_ctor;
-        self.s.depth -= 1;
-        let out = match r {
+        Ok(())
+    }
+
+    /// The result of a call into compiled body `fi` once it ended with `r`, unless it
+    /// returned a value its conversion keeps.
+    #[inline(never)]
+    fn compiled_result(&mut self, fi: FuncIdx, r: R<Flow>) -> R<Value> {
+        let func = &self.prog.funcs[fi];
+        match r {
             Err(e) => Err(e),
-            Ok(Flow::Return(v))
-                if lay.ret_accept == backend::ACCEPT_ANY || lay.ret_accept == v.tag() =>
-            {
-                Ok(v)
-            }
             Ok(Flow::Return(v)) => self.convert(v, &func.ret),
             Ok(_) => {
                 let d = func.ret_default.clone();
@@ -4798,17 +4916,7 @@ impl<'p, 'h> Vm<'p, 'h> {
                     _ => Ok(d),
                 }
             }
-        };
-        // Dropped as at the end of the call: the extra arguments, then the frame (the locals
-        // the body kept in its temporaries, then its slots).
-        for v in args.iter_mut().rev() {
-            if !v.is_null() {
-                discard(std::mem::take(v));
-            }
         }
-        self.give_temps(temps, iters, lay.keep);
-        self.free_frame(frame);
-        out
     }
 
     /// Legacy spec §5.10: a wrong argument for an `Array` parameter logs and an empty legacy
@@ -5328,6 +5436,7 @@ impl HostVm for Vm<'_, '_> {
     ) -> Result<Value, RuntimeError> {
         let mut inner = Vm {
             prog: self.prog,
+            backend: self.backend,
             s: &mut *self.s,
             host: Some(host),
         };
@@ -5349,6 +5458,7 @@ impl HostVm for Vm<'_, '_> {
     ) -> Result<Value, RuntimeError> {
         let mut inner = Vm {
             prog: self.prog,
+            backend: self.backend,
             s: &mut *self.s,
             host: Some(host),
         };

@@ -105,6 +105,10 @@ pub struct BodyLayout {
     pub(crate) restore: Vec<(usize, u32)>,
     /// Frame slots the body uses (the first ones).
     frame_slots: usize,
+    /// Every parameter is bound into a temporary as it is (no `@` copy, no cell).
+    pub(crate) plain: bool,
+    /// The call charges its entry (named functions and lambdas).
+    pub(crate) entry_charge: bool,
 }
 
 impl BodyLayout {
@@ -141,9 +145,16 @@ impl BodyLayout {
         for &(s, _) in &restore {
             frame_slots = frame_slots.max(s + 1);
         }
+        let plain = func
+            .params
+            .iter()
+            .zip(&param_temps)
+            .all(|(p, &t)| !p.copy && !p.boxed && t != NO_TEMP);
         BodyLayout {
             temps,
             iters,
+            plain,
+            entry_charge: matches!(func.kind, FuncKind::Named | FuncKind::Lambda),
             param_accept: func.params.iter().map(|p| accepted_tag(&p.conv)).collect(),
             ret_accept: accepted_tag(&func.ret),
             param_temps,
@@ -213,6 +224,7 @@ pub const BODY_RET_OFFSET: usize = std::mem::offset_of!(Body<'static, 'static, '
 
 impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
     /// A body on `frame` with the buffers `temps` (`used` of them in use, null) and `iters`.
+    #[inline(always)]
     pub(crate) fn with(
         vm: &'a mut Vm<'p, 'h>,
         frame: &'a mut Frame,
@@ -233,18 +245,31 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
 
     /// Drops the temporaries from `keep` on and the walks (in that order); returns the
     /// returned value (the first `keep` temporaries still hold their values).
-    pub(crate) fn finish(&mut self, keep: usize) -> Value {
-        for t in self.temps.iter_mut().take(self.used).skip(keep) {
+    #[inline(always)]
+    pub(crate) fn finish(self, keep: usize) -> Value {
+        let Body {
+            temps,
+            used,
+            iters,
+            ret,
+            error,
+            ..
+        } = self;
+        let end = used.min(temps.len());
+        for t in &mut temps[keep.min(end)..end] {
             if !t.is_null() {
-                *t = Value::Null;
+                discard(std::mem::take(t));
             }
         }
-        for w in self.iters.iter_mut() {
+        for w in iters.iter_mut() {
             if !matches!(w.0, ForIter::Done) || !w.1.is_null() {
                 *w = (ForIter::Done, Value::Null);
             }
         }
-        std::mem::take(&mut self.ret)
+        if error.is_some() {
+            drop(error);
+        }
+        ret
     }
 
     // -----------------------------------------------------------------------------------------
@@ -951,16 +976,25 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
         dst: u32,
     ) -> Result<(), RuntimeError> {
         let range = t0 as usize..(t0 + n) as usize;
-        let env = self.vm.s.no_env.clone();
-        let r = match self.temps.get_mut(range.clone()) {
-            Some(args) => self
-                .vm
-                .invoke_from(func, args, Value::Null, None, env, true),
-            None => Ok(Value::Null),
+        let Some(args) = self.temps.get_mut(range.clone()) else {
+            self.put(dst, Value::Null);
+            return Ok(());
         };
-        self.drop_args(range);
-        self.put(dst, r?);
-        Ok(())
+        let env = self.vm.s.no_env.clone();
+        let r = self
+            .vm
+            .invoke_from(func, args, Value::Null, None, env, true);
+        // A call that returns moved or dropped every argument.
+        match r {
+            Ok(v) => {
+                self.put(dst, v);
+                Ok(())
+            }
+            Err(e) => {
+                self.drop_args(range);
+                Err(e)
+            }
+        }
     }
 
     /// `m(…)` inside class `c` (method of `this` or static method), as [`Body::call_user`].
@@ -981,14 +1015,20 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
         let r = match (target, range.end <= self.temps.len()) {
             (Some((func, this, dc)), true) => {
                 let env = self.vm.s.no_env.clone();
-                self.vm.invoke_from(
+                let r = self.vm.invoke_from(
                     func,
                     &mut self.temps[range.clone()],
                     this,
                     Some(dc),
                     env,
                     true,
-                )
+                );
+                // A call that returns moved or dropped every argument.
+                if let Ok(v) = r {
+                    self.put(dst, v);
+                    return Ok(());
+                }
+                r
             }
             _ => Ok(Value::Null),
         };

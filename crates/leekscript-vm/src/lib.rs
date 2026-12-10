@@ -358,6 +358,8 @@ impl std::error::Error for NotCompiled {}
 /// run only.
 pub struct Ai {
     program: Rc<ir::Program>,
+    /// A compiling backend running function bodies in place of the interpreter.
+    backend: Option<Rc<dyn Backend>>,
     state: VmState,
     manifest_hash: Option<ManifestHash>,
 }
@@ -402,6 +404,7 @@ impl Ai {
         let state = VmState::new(&program, ctx, options.max_depth);
         Ai {
             program,
+            backend: None,
             state,
             manifest_hash,
         }
@@ -420,7 +423,7 @@ impl Ai {
     /// Runs the function bodies `backend` compiled with it instead of interpreting them
     /// (`backend` must have been built from [`Ai::program`]); `None` interprets everything.
     pub fn set_backend(&mut self, backend: Option<Rc<dyn Backend>>) {
-        self.state.backend = backend;
+        self.backend = backend;
     }
 
     /// The runtime context (operation counter and limit, RAM, random generator, log, clock).
@@ -448,7 +451,13 @@ impl Ai {
         }
         self.state.initialised = true;
         self.state.reset_calls();
-        let r = Vm::new(&self.program, &mut self.state, Some(host)).init_classes();
+        let r = Vm::new(
+            &self.program,
+            self.backend.as_deref(),
+            &mut self.state,
+            Some(host),
+        )
+        .init_classes();
         self.state.reset_calls();
         self.log_warning(r)
     }
@@ -482,7 +491,13 @@ impl Ai {
     pub fn run_main(&mut self, host: &mut dyn HostFunctions) -> TurnOutcome {
         let r = self.init(host).and_then(|()| {
             self.state.reset_calls();
-            let r = Vm::new(&self.program, &mut self.state, Some(host)).run_main();
+            let r = Vm::new(
+                &self.program,
+                self.backend.as_deref(),
+                &mut self.state,
+                Some(host),
+            )
+            .run_main();
             self.log_warning(r)
         });
         self.outcome(r)
@@ -495,7 +510,12 @@ impl Ai {
         let r = self.init(host).and_then(|()| {
             self.state.reset_calls();
             let r = HostVm::call(
-                &mut Vm::new(&self.program, &mut self.state, None),
+                &mut Vm::new(
+                    &self.program,
+                    self.backend.as_deref(),
+                    &mut self.state,
+                    None,
+                ),
                 host,
                 f,
                 args,
@@ -510,7 +530,12 @@ impl Ai {
     pub fn param_count(&mut self, f: &Value) -> Option<usize> {
         let mut host = NoHost;
         Host::param_count(
-            &mut Vm::new(&self.program, &mut self.state, Some(&mut host)),
+            &mut Vm::new(
+                &self.program,
+                self.backend.as_deref(),
+                &mut self.state,
+                Some(&mut host),
+            ),
             f,
         )
     }
@@ -529,7 +554,15 @@ impl Ai {
             return Some(v.clone());
         }
         let mut host = NoHost;
-        Some(Vm::new(&self.program, &mut self.state, Some(&mut host)).named_value(i))
+        Some(
+            Vm::new(
+                &self.program,
+                self.backend.as_deref(),
+                &mut self.state,
+                Some(&mut host),
+            )
+            .named_value(i),
+        )
     }
 
     /// Runs `f` with the AI as a runtime-library [`Host`] (rendering, conversions, building
@@ -539,7 +572,12 @@ impl Ai {
         host: &mut dyn HostFunctions,
         f: impl FnOnce(&mut dyn Host) -> T,
     ) -> T {
-        let mut vm = Vm::new(&self.program, &mut self.state, Some(host));
+        let mut vm = Vm::new(
+            &self.program,
+            self.backend.as_deref(),
+            &mut self.state,
+            Some(host),
+        );
         f(&mut vm)
     }
 
