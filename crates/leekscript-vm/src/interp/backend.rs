@@ -684,16 +684,58 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
         n: u32,
         dst: u32,
     ) -> Result<(), RuntimeError> {
-        let a = self.take(pre);
-        let b = self.take(pre2);
-        let mut args = self.vm.arg_buffer(n as usize);
-        for t in t0..t0 + n {
-            let v = self.take(t);
-            args.push(v);
-        }
-        let v = self.vm.call_dispatch(callee, a, b, args, self.frame)?;
+        // Calls by name take their arguments in place (no argument buffer): library and host
+        // functions read them, user functions move them into their frame; what is left is
+        // dropped after the call, last first, as the interpreter drops its buffer.
+        let range = t0 as usize..(t0 + n) as usize;
+        let r = match callee {
+            Callee::System(def) | Callee::Namespace(def) if range.end <= self.temps.len() => {
+                let r = self.vm.call_system(def, &self.temps[range.clone()]);
+                self.drop_args(range);
+                r
+            }
+            Callee::Host(id) if range.end <= self.temps.len() => {
+                let r = self.vm.call_host(*id, &self.temps[range.clone()]);
+                self.drop_args(range);
+                r
+            }
+            Callee::User(func) if range.end <= self.temps.len() => {
+                let env = self.vm.s.no_env.clone();
+                let r = self.vm.invoke_from(
+                    *func,
+                    &mut self.temps[range.clone()],
+                    Value::Null,
+                    None,
+                    env,
+                    true,
+                );
+                self.drop_args(range);
+                r
+            }
+            _ => {
+                let a = self.take(pre);
+                let b = self.take(pre2);
+                let mut args = self.vm.arg_buffer(n as usize);
+                for t in t0..t0 + n {
+                    let v = self.take(t);
+                    args.push(v);
+                }
+                self.vm.call_dispatch(callee, a, b, args, self.frame)
+            }
+        };
+        let v = r?;
         self.put(dst, v);
         Ok(())
+    }
+
+    /// Drops the arguments left in the temporaries `range` after a call, last first.
+    #[inline]
+    fn drop_args(&mut self, range: std::ops::Range<usize>) {
+        for v in self.temps[range].iter_mut().rev() {
+            if !v.is_null() {
+                discard(std::mem::take(v));
+            }
+        }
     }
 
     // -----------------------------------------------------------------------------------------

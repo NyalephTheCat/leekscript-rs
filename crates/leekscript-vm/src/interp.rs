@@ -4194,7 +4194,24 @@ impl<'p, 'h> Vm<'p, 'h> {
     fn invoke(
         &mut self,
         fi: FuncIdx,
-        args: Vec<Value>,
+        mut args: Vec<Value>,
+        this: Value,
+        class: Option<ClassIdx>,
+        env: Rc<Vec<Cell>>,
+        direct: bool,
+    ) -> R<Value> {
+        let r = self.invoke_from(fi, &mut args, this, class, env, direct);
+        self.recycle_args(args);
+        r
+    }
+
+    /// [`Vm::invoke`] with the arguments in a slice: they are moved out of it, and the extra
+    /// ones are dropped at the end of the call (last first, as [`Vm::recycle_args`] does);
+    /// after an error, what is left is the caller's to drop.
+    pub(crate) fn invoke_from(
+        &mut self,
+        fi: FuncIdx,
+        args: &mut [Value],
         this: Value,
         class: Option<ClassIdx>,
         env: Rc<Vec<Cell>>,
@@ -4218,13 +4235,12 @@ impl<'p, 'h> Vm<'p, 'h> {
         } else {
             Vec::new()
         };
-        let mut args: Vec<Value> = args;
         if self.s.legacy {
-            self.legacy_array_params(func, &mut args)?;
+            self.legacy_array_params(func, args)?;
         }
         // The arguments are moved out one by one (the extra ones are dropped at the end).
         let mut taken = 0;
-        let mut next_arg = |args: &mut Vec<Value>| {
+        let mut next_arg = |args: &mut [Value]| {
             let v = args.get_mut(taken).map(std::mem::take);
             taken += 1;
             v
@@ -4233,14 +4249,14 @@ impl<'p, 'h> Vm<'p, 'h> {
             // Legacy spec §4.2 / §7.1: every v1 parameter is a cell (`C(1)`); a plain one
             // receives a copy, an `@` one aliases the caller's cell (free) when there is one.
             if self.s.v1
-                && let Some(v) = next_arg(&mut args)
+                && let Some(v) = next_arg(args)
             {
                 let r = refs.get(pi).cloned().flatten();
                 let named = func.kind == FuncKind::Named;
                 self.bind_v1_param(&mut frame, p, v, r, named, direct)?;
                 continue;
             }
-            let v = match next_arg(&mut args) {
+            let v = match next_arg(args) {
                 Some(v) => {
                     let v = if direct {
                         self.convert_at(v, &p.conv, pi as i64)?
@@ -4325,7 +4341,11 @@ impl<'p, 'h> Vm<'p, 'h> {
             }
         };
         // Dropped as at the end of the call: the extra arguments, then the frame.
-        self.recycle_args(args);
+        for v in args.iter_mut().rev() {
+            if !v.is_null() {
+                discard(std::mem::take(v));
+            }
+        }
         drop(refs);
         self.free_frame(frame);
         out
