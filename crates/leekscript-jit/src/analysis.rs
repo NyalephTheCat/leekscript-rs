@@ -55,7 +55,6 @@ pub(crate) fn expr_fallback(e: &Expr) -> bool {
             | Expr::Capture(_)
             | Expr::This
             | Expr::SuperThis
-            | Expr::ThisField(_)
             | Expr::Static(..)
             | Expr::FuncValue(_)
             | Expr::SystemValue(_)

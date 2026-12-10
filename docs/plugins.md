@@ -58,12 +58,12 @@ All integers little-endian; `leekscript_aot::abi::Header` is the `#[repr(C)]` de
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 8 | magic `LSAIPLUG` |
-| 8 | 4 | ABI version (`abi::ABI_VERSION`, currently 1) |
+| 8 | 4 | ABI version (`abi::ABI_VERSION`, currently 2) |
 | 12 | 4 | header size (80) |
 | 16 | 32 | toolchain, NUL-padded (`leekscript-aot <version>`) |
 | 48 | 4 | number of runtime helpers at the start of the table |
 | 52 | 4 | number of programs |
-| 56 | 8 | helper fingerprint: FNV-1a 64 of the helpers' names and C signatures, in table order |
+| 56 | 8 | helper fingerprint: FNV-1a 64 of the helpers' names and C signatures, in table order, and of the runtime layout the code works with in place |
 | 64 | 8 | payload size |
 | 72 | 8 | payload checksum (FNV-1a 64) |
 
@@ -91,14 +91,20 @@ program  := name:str  version:u32  strict:bool  manifest-hash:(0 | 1 u128-le)
   programs have no compiled body (cell model: interpreted, like the JIT).
 * **references**: the table entries after the helpers — an IR node (kind: 0 expression,
   1 statement, 2 place, 3 conversion, 4 callee, 5 member name; ordinal in the depth-first
-  order of `leekscript_jit::aot::NodeTable`) or `255`, a fresh inline cache.
+  order of `leekscript_jit::aot::NodeTable`) or `255`, a fresh inline cache of a field read
+  (`leekscript_jit::FieldCache`).
 
 ### Bodies and the table
 
 ```c
-int32_t lsai_body_P_F(void *body, int64_t *ops_counter, int64_t *ops_limit, const uintptr_t *table);
+int32_t lsai_body_P_F(void *body, int64_t *ops_counter, int64_t *ops_limit,
+                      const struct native_ctx *ctx, const uintptr_t *table);
 // 0: end of body, 3: `return` (value stored in the body), 4: error (recorded in the body)
+struct native_ctx { void *temps; const void *this_value; int64_t class; };
 ```
+
+`ctx` (`leekscript_jit::NativeCtx`) gives the body's value temporaries, `this` and the reading
+class: the code reads instance fields and array elements in place (below).
 
 `table[0 .. helpers)` are the helpers of the loading process (`extern "C"` shims over the
 interpreter's `Body` operations, the same functions the JIT calls directly), followed by the
@@ -130,11 +136,25 @@ the same way (tests: `crates/leekscript-aot/tests/plugin.rs`).
 A plugin is native code running in the process: load only plugins you built. The checks guard
 against mistakes (stale or foreign files), not against a malicious library.
 
+### Values in place
+
+Compiled code (JIT and plugins alike) reads instance fields and array elements without a
+helper call when it can: `Value` has a fixed layout (`repr(C, u8)`: a tag byte, the payload at
+8), and the rest — where an `Rc` keeps its strong count and its value, where an instance keeps
+its class and fields, an array its elements, a vector its buffer and length — is **measured**
+on live values once per process (`leekscript_jit` `native::layout`) and checked; without a
+layout the code generator only emits helper calls. A plugin bakes the measured offsets into
+its code, so they are part of the helper fingerprint: a host whose layout differs refuses it.
+Reference counts are updated in place as cloning and dropping would; the last reference is
+always dropped by a helper (the value is freed and its RAM given back at the same point as in
+the interpreter).
+
 ## Versioning
 
 `abi::ABI_VERSION` is bumped whenever the header, the payload encoding, the body signature, the
 table layout or the meaning of a helper changes; the toolchain version is checked too, and the
-helper fingerprint catches any change of the helper list or signatures automatically. Plugins
+helper fingerprint catches any change of the helper list or signatures, or of the runtime
+layout, automatically. Plugins
 are build artefacts: rebuild them with the toolchain that loads them.
 
 ## `unsafe`

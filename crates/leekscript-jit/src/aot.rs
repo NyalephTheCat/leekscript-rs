@@ -15,8 +15,9 @@
 //! constants are read from the table instead.
 //!
 //! Signature of a body compiled ahead of time ([`AotEntry`]):
-//! `extern "C" fn(body: *mut Body, counter: *mut i64, limit: *mut i64, table: *const usize)
-//! -> i32`, returning 0 at the end of the body, 3 after a `return` and 4 after an error.
+//! `extern "C" fn(body: *mut Body, counter: *mut i64, limit: *mut i64, ctx: *const NativeCtx,
+//! table: *const usize) -> i32`, returning 0 at the end of the body, 3 after a `return` and 4
+//! after an error.
 
 use std::hash::Hasher;
 
@@ -30,7 +31,8 @@ use crate::codegen::{self, AotRefs, Compiler, Coverage};
 use crate::{JitError, analysis};
 
 /// The signature of a body compiled ahead of time.
-pub type AotEntry = extern "C" fn(*mut u8, *mut i64, *mut i64, *const usize) -> i32;
+pub type AotEntry =
+    extern "C" fn(*mut u8, *mut i64, *mut i64, *const crate::NativeCtx, *const usize) -> i32;
 
 /// Number of helpers at the start of the table.
 pub fn helper_count() -> usize {
@@ -44,14 +46,34 @@ pub fn helper_table() -> Vec<usize> {
         .collect()
 }
 
-/// A fingerprint of the helpers' names and signatures in table order (FNV-1a): a plugin
-/// built against another helper table is refused.
+/// A fingerprint of the helpers' names and signatures in table order and of the runtime
+/// layout the code works with in place (FNV-1a): a plugin built against another helper table,
+/// or by a build whose values, `Rc`s, instances, arrays or vectors are laid out differently,
+/// is refused.
 pub fn helper_fingerprint() -> u64 {
     let mut h = Fnv64::default();
     for (name, _, params, results) in codegen::helper_defs() {
         for part in [name, "(", params, ")", results, ";"] {
             h.write(part.as_bytes());
         }
+    }
+    match crate::native::layout() {
+        Some(l) => {
+            h.write(b"layout:");
+            for x in [
+                l.rc_value,
+                l.rc_strong,
+                l.str_rc,
+                l.inst_class,
+                l.inst_fields,
+                l.array_items,
+                l.vec_ptr,
+                l.vec_len,
+            ] {
+                h.write(&x.to_le_bytes());
+            }
+        }
+        None => h.write(b"no layout"),
     }
     h.finish()
 }
@@ -123,8 +145,7 @@ impl NodeKind {
 pub enum Ref {
     /// The node of that kind with that ordinal in [`NodeTable`] order.
     Node(NodeKind, u32),
-    /// A fresh inline cache of an instance member read (`leekscript_vm::MemberCache`,
-    /// initially empty).
+    /// A fresh inline cache of a field read ([`crate::FieldCache`], initially empty).
     Cache,
 }
 

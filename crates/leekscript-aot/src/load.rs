@@ -8,10 +8,11 @@ use std::rc::Rc;
 
 use leekscript_host::ManifestHash;
 use leekscript_jit::aot::{self, AotEntry, Fnv64, NodeKind, NodeTable};
+use leekscript_jit::{FieldCache, NativeCtx};
 use leekscript_runtime::RuntimeError;
 use leekscript_syntax::Version;
 use leekscript_vm::ir::{FuncIdx, Program};
-use leekscript_vm::{Ai, AiOptions, Backend, Body, Exit, MemberCache};
+use leekscript_vm::{Ai, AiOptions, Backend, Body, Exit};
 
 use crate::abi::{self, Header};
 use crate::build::CACHE_REF;
@@ -114,7 +115,7 @@ struct PluginBackend {
     table: Box<[usize]>,
     /// Inline caches the table points to.
     #[allow(clippy::vec_box)]
-    _caches: Vec<Box<MemberCache>>,
+    _caches: Vec<Box<FieldCache>>,
     /// The program the table points into.
     _program: Rc<Program>,
     /// The library the bodies live in (unloaded when the last backend is dropped).
@@ -139,11 +140,14 @@ impl Backend for PluginBackend {
         };
         body.reserve(f.temps as usize, f.iters as usize);
         let (counter, limit) = body.ops().raw_parts();
+        let ctx = NativeCtx::of(body);
         let p = std::ptr::from_mut(body).cast::<u8>();
         // The entry's contract (asserted when it was resolved, `resolve`): `p` is the
         // exclusive body lent for the call, `counter` and `limit` the operation counter's
-        // cells (alive for the run), `table` this program's table (owned by `self`).
-        let code = (f.entry)(p, counter, limit, self.table.as_ptr());
+        // cells (alive for the run), `ctx` the body's context (on this stack frame, pointing
+        // to its reserved temporaries and its `this`), `table` this program's table (owned
+        // by `self`).
+        let code = (f.entry)(p, counter, limit, &raw const ctx, self.table.as_ptr());
         for &(slot, t) in &f.dyn_slots {
             body.restore_slot(slot, t);
         }
@@ -481,7 +485,9 @@ fn resolve(library: &libloading::Library, symbol: &str) -> Result<AotEntry, AotE
     // compiled with the `AotEntry` signature (`leekscript_jit::aot`), for this toolchain's
     // helper table (checked). They are called by `PluginBackend::run` only, with: the
     // exclusive `Body` of the running call (handed back to the helpers unchanged), the
-    // operation counter's cells, and the table built for this very program (helpers of
+    // operation counter's cells, the body's `NativeCtx` (its reserved temporaries and
+    // `this`, read and written in place with the layout the helper fingerprint covers),
+    // and the table built for this very program (helpers of
     // this process, addresses of the nodes of the decoded program and of caches the
     // backend owns). The function pointer is used only while the backend keeps `library`
     // loaded.
@@ -510,8 +516,8 @@ fn load_program(
                 }
             },
             None => {
-                let c = Box::new(MemberCache::new(None));
-                table.push(std::ptr::from_ref::<MemberCache>(&*c) as usize);
+                let c = Box::new(FieldCache::new());
+                table.push(std::ptr::from_ref::<FieldCache>(&*c) as usize);
                 caches.push(c);
             }
         }

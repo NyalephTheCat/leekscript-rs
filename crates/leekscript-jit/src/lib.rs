@@ -12,8 +12,11 @@
 //!   or a boolean (in registers), other plain locals as a run-time tag and 64 bits (only
 //!   non-scalar values live in a value temporary), and the arithmetic, comparisons, `null`
 //!   tests and truthiness whenever the operands' tags are scalar;
-//! * through runtime helpers, one IR node at a time: everything else (member and element
-//!   accesses — instance fields with per-site inline caches —, calls, conversions, literals,
+//! * in place, on the runtime's values (layout measured once): instance field
+//!   reads through a per-site inline cache, array element reads with an integer key in range;
+//!   their other cases go through the helpers;
+//! * through runtime helpers, one IR node at a time: everything else (other member and element
+//!   accesses, calls, conversions, literals,
 //!   stores into the frame, globals and objects, `for … in` walks, non-numeric operators): the
 //!   interpreter's own operations on value temporaries that drop their values exactly when the
 //!   interpreter does, so results, charges and RAM accounting are the same;
@@ -51,6 +54,9 @@ mod analysis;
 pub mod aot;
 mod codegen;
 mod helpers;
+mod native;
+
+pub use native::{FieldCache, NativeCtx};
 
 pub use codegen::Coverage;
 
@@ -76,7 +82,7 @@ impl ExecMode {
 }
 
 /// The signature of a compiled body.
-type Entry = extern "C" fn(*mut u8, *mut i64, *mut i64) -> i32;
+type Entry = extern "C" fn(*mut u8, *mut i64, *mut i64, *const NativeCtx) -> i32;
 
 /// A compiled body.
 struct CompiledFn {
@@ -88,7 +94,7 @@ struct CompiledFn {
     /// Inline caches the code refers to (kept alive with it; boxed: their addresses are
     /// baked into the code).
     #[allow(clippy::vec_box)]
-    _caches: Vec<Box<leekscript_vm::MemberCache>>,
+    _caches: Vec<Box<FieldCache>>,
 }
 
 /// The native code of a program.
@@ -215,16 +221,19 @@ impl Backend for JitProgram {
         };
         body.reserve(f.temps as usize, f.iters as usize);
         let (counter, limit) = body.ops().raw_parts();
+        let ctx = NativeCtx::of(body);
         let p = std::ptr::from_mut(body).cast::<u8>();
         // SAFETY: `f.entry` is a function this program's module generated with the `Entry`
         // signature (`codegen::Compiler`), and the module is alive (owned by `self`). Its
         // arguments are valid for the whole call: `p` is the exclusive body borrowed for the
         // call (handed back to the helpers only), `counter` and `limit` point into the
         // shared cells of the AI's operation counter, which outlive the run and are only
-        // accessed through `Cell` operations meanwhile.
+        // accessed through `Cell` operations meanwhile; `ctx` is on this stack frame and
+        // points to the body's temporaries (reserved above, not reallocated while the body
+        // runs) and its frame's `this`, both alive for the call.
         let code = unsafe {
             let entry = std::mem::transmute::<*const u8, Entry>(f.entry);
-            entry(p, counter, limit)
+            entry(p, counter, limit, &raw const ctx)
         };
         // Values the body kept itself go back to the frame, to be dropped with it.
         for &(slot, t) in &f.dyn_slots {

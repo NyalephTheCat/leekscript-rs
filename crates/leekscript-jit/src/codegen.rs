@@ -1,8 +1,8 @@
 //! Translation of IR function bodies to Cranelift IR.
 //!
-//! A compiled body has the signature `fn(body: *mut Body, counter: *mut i64, limit: *mut i64)
-//! -> i32` and returns 0 at the end of the body, 3 after a `return` (value stored in the
-//! body) and 4 after an error (recorded in the body).
+//! A compiled body has the signature `fn(body: *mut Body, counter: *mut i64, limit: *mut i64,
+//! ctx: *const NativeCtx) -> i32` and returns 0 at the end of the body, 3 after a `return`
+//! (value stored in the body) and 4 after an error (recorded in the body).
 //!
 //! Values are represented three ways at compile time:
 //!
@@ -26,8 +26,8 @@ use std::collections::HashMap;
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
-    AbiParam, Block, FuncRef, InstBuilder, MemFlagsData, SigRef, Signature, StackSlotData,
-    StackSlotKind, UserFuncName, Value, types,
+    AbiParam, Block, FuncRef, InstBuilder, InstructionData, MemFlagsData, Opcode, SigRef,
+    Signature, StackSlotData, StackSlotKind, UserFuncName, Value, types,
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
@@ -36,11 +36,12 @@ use cranelift_object::{ObjectBuilder, ObjectModule};
 
 use leekscript_runtime::Value as LsValue;
 use leekscript_vm::ir::{BinOp, Callee, Conv, Expr, FuncIdx, Place, Program, Stmt, UnOp};
-use leekscript_vm::{MemberCache, NO_TEMP, TAG_BOOL, TAG_INT, TAG_NULL, TAG_REAL, TAG_REF};
+use leekscript_vm::{NO_TEMP, TAG_BOOL, TAG_INT, TAG_NULL, TAG_REAL, TAG_REF};
 
 use crate::analysis::{self, Facts, Kind};
 use crate::aot::{NodeKind, Ref};
 use crate::helpers as h;
+use crate::native::{self, FieldCache, RtLayout};
 
 /// Tag returned by a helper that failed.
 const TAG_ERR: i64 = 5;
@@ -95,6 +96,7 @@ enum H {
     Binary,
     BinaryBool,
     Member,
+    ThisField,
     IndexOf,
     Array,
     LegacyMap,
@@ -152,6 +154,7 @@ const ALL: [H; HELPER_COUNT] = [
     H::Binary,
     H::BinaryBool,
     H::Member,
+    H::ThisField,
     H::IndexOf,
     H::Array,
     H::LegacyMap,
@@ -211,6 +214,7 @@ impl H {
             H::Binary => ("ls_binary", h::h_binary as *const u8, "PIIIIO", "W"),
             H::BinaryBool => ("ls_binary_bool", h::h_binary_bool as *const u8, "PIII", "W"),
             H::Member => ("ls_member", h::h_member as *const u8, "PIIIIIO", "W"),
+            H::ThisField => ("ls_this_field", h::h_this_field as *const u8, "PIIIO", "W"),
             H::IndexOf => ("ls_index_of", h::h_index_of as *const u8, "PIIIIIIIO", "W"),
             H::Array => ("ls_array", h::h_array as *const u8, "PIIII", "W"),
             H::LegacyMap => ("ls_legacy_map", h::h_legacy_map as *const u8, "PIII", "W"),
@@ -273,6 +277,7 @@ impl H {
             | H::Binary
             | H::BinaryBool
             | H::Member
+            | H::ThisField
             | H::IndexOf
             | H::IncDecObj
             | H::IncDecDyn
@@ -402,7 +407,7 @@ pub(crate) struct Layout {
     pub(crate) coverage: Coverage,
     /// Inline caches the code refers to (boxed: their addresses are baked into the code).
     #[allow(clippy::vec_box)]
-    pub(crate) caches: Vec<Box<MemberCache>>,
+    pub(crate) caches: Vec<Box<FieldCache>>,
 }
 
 /// A module error as text.
@@ -441,7 +446,7 @@ impl Compiler<JITModule> {
                     .map_err(err)?,
             );
         }
-        let body_sig = body_signature(&module, 3);
+        let body_sig = body_signature(&module, 4);
         Ok(Compiler {
             ctx: module.make_context(),
             fctx: FunctionBuilderContext::new(),
@@ -479,7 +484,7 @@ impl Compiler<ObjectModule> {
         let builder = ObjectBuilder::new(isa, name, cranelift_module::default_libcall_names())
             .map_err(err)?;
         let module = ObjectModule::new(builder);
-        let body_sig = body_signature(&module, 4);
+        let body_sig = body_signature(&module, 5);
         Ok(Compiler {
             ctx: module.make_context(),
             fctx: FunctionBuilderContext::new(),
@@ -592,6 +597,14 @@ enum CV {
     },
 }
 
+/// The key of an element read: a static integer, or a value (its non-scalar value in the
+/// temporary).
+#[derive(Clone, Copy)]
+enum IndexKey {
+    Int(Value),
+    Value(CV, u32),
+}
+
 /// Where a frame slot lives in compiled code.
 #[derive(Clone, Copy)]
 enum Rep {
@@ -644,7 +657,11 @@ struct Gen<'a, 'b> {
     end_block: Block,
     cov: Coverage,
     #[allow(clippy::vec_box)]
-    caches: Vec<Box<MemberCache>>,
+    caches: Vec<Box<FieldCache>>,
+    /// The body's context ([`native::NativeCtx`]).
+    nctx: Value,
+    /// The runtime's layout, when code may work on values in place.
+    lay: Option<RtLayout>,
 }
 
 fn cl_type(k: Kind) -> types::Type {
@@ -678,7 +695,7 @@ impl<'a, 'b> Gen<'a, 'b> {
         let ret_block = b.create_block();
         let end_block = b.create_block();
         b.set_cold_block(err_block);
-        let table = aot.as_ref().map(|_| params[3]);
+        let table = aot.as_ref().map(|_| params[4]);
         Gen {
             b,
             module,
@@ -706,6 +723,8 @@ impl<'a, 'b> Gen<'a, 'b> {
             end_block,
             cov: Coverage::default(),
             caches: Vec::new(),
+            nctx: params[3],
+            lay: native::layout().copied(),
         }
     }
 
@@ -815,7 +834,7 @@ impl<'a, 'b> Gen<'a, 'b> {
     /// code) or a table entry the loader allocates (ahead of time).
     fn cache_value(&mut self) -> Value {
         let Some(table) = self.table else {
-            let cache = Box::new(MemberCache::new(None));
+            let cache = Box::new(FieldCache::new());
             let c = addr(&*cache);
             self.caches.push(cache);
             return self.iconst(c);
@@ -1237,6 +1256,395 @@ impl<'a, 'b> Gen<'a, 'b> {
                 let is_int = self.is_tag(tag, TAG_INT);
                 self.b.ins().select(is_int, fi, fr)
             }
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Values in place (the runtime's layout, `crate::native`)
+
+    /// A word of the body's context.
+    fn ctx_word(&mut self, off: i32) -> Value {
+        let flags = MemFlagsData::trusted().with_readonly(true);
+        self.b.ins().load(types::I64, flags, self.nctx, off)
+    }
+
+    /// The address of the temporary whose index is `t` (a run-time value).
+    fn temp_addr(&mut self, t: Value) -> Value {
+        let base = self.ctx_word(native::CTX_TEMPS);
+        let off = self.b.ins().imul_imm_s(t, native::VALUE_SIZE);
+        self.b.ins().iadd(base, off)
+    }
+
+    /// The address of temporary `t`.
+    fn temp_addr_of(&mut self, t: u32) -> Value {
+        let base = self.ctx_word(native::CTX_TEMPS);
+        self.b
+            .ins()
+            .iadd_imm_s(base, i64::from(t) * native::VALUE_SIZE)
+    }
+
+    /// The constant an `i64` value was made from, if any.
+    fn const_of(&self, v: Value) -> Option<i64> {
+        let inst = self.b.func.dfg.value_def(v).inst()?;
+        match self.b.func.dfg.insts[inst] {
+            InstructionData::UnaryImm {
+                opcode: Opcode::Iconst,
+                imm,
+            } => Some(imm.bits()),
+            _ => None,
+        }
+    }
+
+    /// The address of the value of an operand (`code` and `idx` of [`Gen::operand`]): `this`
+    /// or a temporary.
+    fn operand_addr(&mut self, code: Value, idx: Value) -> Value {
+        match self.const_of(code) {
+            Some(2) => self.ctx_word(native::CTX_THIS),
+            Some(_) => self.temp_addr(idx),
+            None => {
+                let t = self.temp_addr(idx);
+                let this = self.ctx_word(native::CTX_THIS);
+                let is_this = self.b.ins().icmp_imm_s(IntCC::Equal, code, 2);
+                self.b.ins().select(is_this, this, t)
+            }
+        }
+    }
+
+    /// The tag byte of the value at `addr`, as an `i64`.
+    fn tag_at(&mut self, addr: Value) -> Value {
+        self.b
+            .ins()
+            .uload8(types::I64, MemFlagsData::trusted(), addr, 0)
+    }
+
+    /// Adds one to the strong count of a value (tag `d`, payload words `w1`, `w2`) when it
+    /// holds a reference, as cloning it does.
+    fn rc_inc(&mut self, lay: RtLayout, d: Value, w1: Value, w2: Value) {
+        let is_ref = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, d, 4);
+        self.when(is_ref, |g| {
+            let p = if lay.str_rc == 0 {
+                w1
+            } else {
+                let is_str =
+                    g.b.ins()
+                        .icmp_imm_s(IntCC::Equal, d, i64::from(LsValue::TAG_STR));
+                g.b.ins().select(is_str, w2, w1)
+            };
+            let flags = MemFlagsData::trusted();
+            let c = g.b.ins().load(types::I64, flags, p, lay.rc_strong);
+            let c1 = g.b.ins().iadd_imm_s(c, 1);
+            g.b.ins().store(flags, c1, p, lay.rc_strong);
+        });
+    }
+
+    /// The `TAG_*` and bits of a value of tag byte `d` and first payload word `w1` (what
+    /// `Body::peek` reports).
+    fn tag_bits(&mut self, d: Value, w1: Value) -> (Value, Value) {
+        let four = self.iconst(i64::from(TAG_REF));
+        let small = self.b.ins().icmp_imm_s(IntCC::UnsignedLessThan, d, 4);
+        let t64 = self.b.ins().select(small, d, four);
+        let tag = self.b.ins().ireduce(types::I32, t64);
+        let d2 = self.b.ins().iadd_imm_s(d, -2);
+        let is_num = self.b.ins().icmp_imm_s(IntCC::UnsignedLessThan, d2, 2);
+        let is_bool = self.b.ins().icmp_imm_s(IntCC::Equal, d, 1);
+        let byte = self.b.ins().band_imm_s(w1, 0xff);
+        let zero = self.iconst(0);
+        let x = self.b.ins().select(is_bool, byte, zero);
+        let bits = self.b.ins().select(is_num, w1, x);
+        (tag, bits)
+    }
+
+    /// Clones the value at `src` into temporary `dst` (dropping what it held): the copy's tag
+    /// and bits.
+    fn copy_into(&mut self, lay: RtLayout, src: Value, dst: u32) -> (Value, Value) {
+        let flags = MemFlagsData::trusted();
+        let w0 = self.b.ins().load(types::I64, flags, src, 0);
+        let w1 = self.b.ins().load(types::I64, flags, src, native::PAYLOAD);
+        let w2 = self
+            .b
+            .ins()
+            .load(types::I64, flags, src, native::PAYLOAD + 8);
+        let d = self.b.ins().band_imm_s(w0, 0xff);
+        self.rc_inc(lay, d, w1, w2);
+        let da = self.temp_addr_of(dst);
+        let old = self.tag_at(da);
+        let old_ref = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, old, 4);
+        self.when(old_ref, |g| {
+            g.call(H::Drop, &[i64::from(dst)]);
+        });
+        self.b.ins().store(flags, w0, da, 0);
+        self.b.ins().store(flags, w1, da, native::PAYLOAD);
+        self.b.ins().store(flags, w2, da, native::PAYLOAD + 8);
+        self.tag_bits(d, w1)
+    }
+
+    /// Drops the value of temporary `idx` (address `ta`), known to hold a thin `Rc` (an
+    /// instance, an array): one strong count less in place, or the helper for the last one
+    /// (the value is freed, its RAM given back); the temporary is left null.
+    fn drop_rc_temp(&mut self, lay: RtLayout, ta: Value, idx: Value) {
+        let flags = MemFlagsData::trusted();
+        let p = self.b.ins().load(types::I64, flags, ta, native::PAYLOAD);
+        let c = self.b.ins().load(types::I64, flags, p, lay.rc_strong);
+        let last = self.b.ins().icmp_imm_s(IntCC::Equal, c, 1);
+        let yes = self.b.create_block();
+        let no = self.b.create_block();
+        let merge = self.b.create_block();
+        self.b.ins().brif(last, yes, &[], no, &[]);
+        self.enter(yes);
+        self.call_vals(H::Drop, &[idx]);
+        self.jump(merge);
+        self.enter(no);
+        let c1 = self.b.ins().iadd_imm_s(c, -1);
+        self.b.ins().store(flags, c1, p, lay.rc_strong);
+        let z = self.b.ins().iconst(types::I8, 0);
+        self.b.ins().store(flags, z, ta, 0);
+        self.jump(merge);
+        self.enter(merge);
+    }
+
+    /// Drops the operand (`code`, `idx`, at `oa`) when it was taken from a temporary (a
+    /// thin `Rc` value).
+    fn drop_operand(&mut self, lay: RtLayout, code: Value, idx: Value, oa: Value) {
+        match self.const_of(code) {
+            Some(0) => self.drop_rc_temp(lay, oa, idx),
+            Some(_) => {}
+            None => {
+                let owned = self.b.ins().icmp_imm_s(IntCC::Equal, code, 0);
+                self.when(owned, |g| g.drop_rc_temp(lay, oa, idx));
+            }
+        }
+    }
+
+    /// A field read: `o.name` on the operand (`code`, `idx`), or `name` alone (`this_field`,
+    /// a field of `this`). In place when the operand is an instance of the class its cache
+    /// holds (read from the same class), else through the helper, which fills the cache.
+    fn field_read(&mut self, e: &Expr, code: Value, idx: Value, dst: u32, this_field: bool) -> CV {
+        let cache = self.cache_value();
+        let ev = self.node_value(NodeKind::Expr, addr(e));
+        let slow = |g: &mut Self| -> CV {
+            let dv = g.iconst(i64::from(dst));
+            let tag = if this_field {
+                g.call_vals(H::ThisField, &[ev, dv, cache])
+            } else {
+                g.call_vals(H::Member, &[ev, code, idx, dv, cache])
+            };
+            g.tagged_result(tag.expect("tag"), dst)
+        };
+        let lay = match self.lay {
+            Some(l) if dst != NO_TEMP => l,
+            _ => {
+                self.cov.helper += 1;
+                return slow(self);
+            }
+        };
+        self.cov.native += 1;
+        let tag_v = self.b.declare_var(types::I32);
+        let bits_v = self.b.declare_var(types::I64);
+        let oa = self.operand_addr(code, idx);
+        let t = self.tag_at(oa);
+        let is_inst = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, t, i64::from(LsValue::TAG_INSTANCE));
+        let check = self.b.create_block();
+        let fast = self.b.create_block();
+        let slow_blk = self.b.create_block();
+        let merge = self.b.create_block();
+        self.b.ins().brif(is_inst, check, &[], slow_blk, &[]);
+        let dirty = self.line_dirty;
+        self.enter(check);
+        let flags = MemFlagsData::trusted();
+        let p = self.b.ins().load(types::I64, flags, oa, native::PAYLOAD);
+        let cls = self
+            .b
+            .ins()
+            .load(types::I64, flags, p, lay.rc_value + lay.inst_class);
+        let cc = self
+            .b
+            .ins()
+            .load(types::I64, flags, cache, native::CACHE_CLASS);
+        let from = self.ctx_word(native::CTX_CLASS);
+        let cf = self
+            .b
+            .ins()
+            .load(types::I64, flags, cache, native::CACHE_FROM);
+        let same_class = self.b.ins().icmp(IntCC::Equal, cls, cc);
+        let same_from = self.b.ins().icmp(IntCC::Equal, from, cf);
+        let ok = self.b.ins().band(same_class, same_from);
+        self.b.ins().brif(ok, fast, &[], slow_blk, &[]);
+        self.enter(fast);
+        let k = self
+            .b
+            .ins()
+            .load(types::I64, flags, cache, native::CACHE_INDEX);
+        let buf = self.b.ins().load(
+            types::I64,
+            flags,
+            p,
+            lay.rc_value + lay.inst_fields + lay.vec_ptr,
+        );
+        let off = self.b.ins().imul_imm_s(k, native::VALUE_SIZE);
+        let src = self.b.ins().iadd(buf, off);
+        let (tag, bits) = self.copy_into(lay, src, dst);
+        self.drop_operand(lay, code, idx, oa);
+        self.b.def_var(tag_v, tag);
+        self.b.def_var(bits_v, bits);
+        self.jump(merge);
+        self.b.switch_to_block(slow_blk);
+        self.b.seal_block(slow_blk);
+        self.line_dirty = dirty;
+        if let CV::D { tag, bits, .. } = slow(self) {
+            self.b.def_var(tag_v, tag);
+            self.b.def_var(bits_v, bits);
+        }
+        self.jump(merge);
+        self.b.seal_block(merge);
+        self.join(merge);
+        CV::D {
+            tag: self.b.use_var(tag_v),
+            bits: self.b.use_var(bits_v),
+            temp: dst,
+            full: true,
+        }
+    }
+
+    /// `o[k]` on the operand (`code`, `idx`): in place when it is an array and the key an
+    /// integer in range (the element having the kind the read checks, if any), else through
+    /// the helper.
+    fn index_read(
+        &mut self,
+        e: &Expr,
+        code: Value,
+        idx: Value,
+        key: IndexKey,
+        check: &Conv,
+        dst: u32,
+    ) -> CV {
+        // The element tags the read's check lets through unchanged (any when `None`).
+        let accept: Option<u8> = match check {
+            Conv::Int(_) => Some(LsValue::TAG_INT),
+            Conv::Real(_) => Some(LsValue::TAG_REAL),
+            Conv::Bool(_) => Some(LsValue::TAG_BOOL),
+            Conv::Str(_) => Some(LsValue::TAG_STR),
+            Conv::Big(_) => Some(LsValue::TAG_BIG),
+            _ => None,
+        };
+        let static_non_int = matches!(key, IndexKey::Value(CV::F(_) | CV::B(_), _));
+        let slow = |g: &mut Self| -> CV {
+            let (tk, has_int, kv) = match key {
+                IndexKey::Int(v) => (g.iconst(i64::from(NO_TEMP)), g.iconst(1), v),
+                IndexKey::Value(ck, t) => {
+                    g.materialize(ck, t);
+                    (g.iconst(i64::from(t)), g.iconst(0), g.iconst(0))
+                }
+            };
+            let ev = g.node_value(NodeKind::Expr, addr(e));
+            let dv = g.iconst(i64::from(dst));
+            let tag = g
+                .call_vals(H::IndexOf, &[ev, code, idx, tk, has_int, kv, dv])
+                .expect("tag");
+            g.tagged_result(tag, dst)
+        };
+        let lay = match self.lay {
+            Some(l) if dst != NO_TEMP && !static_non_int => l,
+            _ => {
+                self.cov.helper += 1;
+                return slow(self);
+            }
+        };
+        self.cov.native += 1;
+        let (kv, key_ok) = match key {
+            IndexKey::Int(v) => (v, None),
+            IndexKey::Value(ck, _) => {
+                let ok = self.is_int(ck);
+                (self.int_bits(ck), Some(ok))
+            }
+        };
+        let tag_v = self.b.declare_var(types::I32);
+        let bits_v = self.b.declare_var(types::I64);
+        let oa = self.operand_addr(code, idx);
+        let t = self.tag_at(oa);
+        let is_array = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, t, i64::from(LsValue::TAG_ARRAY));
+        let ok0 = match key_ok {
+            Some(k) => self.b.ins().band(is_array, k),
+            None => is_array,
+        };
+        let check_blk = self.b.create_block();
+        let fast = self.b.create_block();
+        let slow_blk = self.b.create_block();
+        let merge = self.b.create_block();
+        self.b.ins().brif(ok0, check_blk, &[], slow_blk, &[]);
+        let dirty = self.line_dirty;
+        self.enter(check_blk);
+        let flags = MemFlagsData::trusted();
+        let p = self.b.ins().load(types::I64, flags, oa, native::PAYLOAD);
+        let vec = lay.rc_value + lay.array_items;
+        let len = self.b.ins().load(types::I64, flags, p, vec + lay.vec_len);
+        let buf = self.b.ins().load(types::I64, flags, p, vec + lay.vec_ptr);
+        let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, kv, 0);
+        let wrapped = self.b.ins().iadd(kv, len);
+        let n = self.b.ins().select(neg, wrapped, kv);
+        let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, n, len);
+        let off = self.b.ins().imul_imm_s(n, native::VALUE_SIZE);
+        let src = self.b.ins().iadd(buf, off);
+        match accept {
+            None => {
+                self.b.ins().brif(inside, fast, &[], slow_blk, &[]);
+            }
+            Some(want) => {
+                let elem = self.b.create_block();
+                self.b.ins().brif(inside, elem, &[], slow_blk, &[]);
+                self.enter(elem);
+                let et = self.tag_at(src);
+                let is_want = self.b.ins().icmp_imm_s(IntCC::Equal, et, i64::from(want));
+                let is_null =
+                    self.b
+                        .ins()
+                        .icmp_imm_s(IntCC::Equal, et, i64::from(LsValue::TAG_NULL));
+                let ok = self.b.ins().bor(is_want, is_null);
+                self.b.ins().brif(ok, fast, &[], slow_blk, &[]);
+            }
+        }
+        self.enter(fast);
+        // `U(1)`, charged by the read itself.
+        let c = self.b.ins().load(types::I64, flags, self.ctr, 0);
+        let c1 = self.b.ins().iadd_imm_s(c, 1);
+        self.b.ins().store(flags, c1, self.ctr, 0);
+        let (tag, bits) = self.copy_into(lay, src, dst);
+        if let IndexKey::Value(CV::D { .. }, t) = key {
+            // The key was an integer: its temporary (if it held it) is free again.
+            let ta = self.temp_addr_of(t);
+            let z = self.b.ins().iconst(types::I8, 0);
+            self.b.ins().store(flags, z, ta, 0);
+        }
+        self.drop_operand(lay, code, idx, oa);
+        self.b.def_var(tag_v, tag);
+        self.b.def_var(bits_v, bits);
+        self.jump(merge);
+        self.b.switch_to_block(slow_blk);
+        self.b.seal_block(slow_blk);
+        self.line_dirty = dirty;
+        if let CV::D { tag, bits, .. } = slow(self) {
+            self.b.def_var(tag_v, tag);
+            self.b.def_var(bits_v, bits);
+        }
+        self.jump(merge);
+        self.b.seal_block(merge);
+        self.join(merge);
+        CV::D {
+            tag: self.b.use_var(tag_v),
+            bits: self.b.use_var(bits_v),
+            temp: dst,
+            full: true,
         }
     }
 
@@ -2534,14 +2942,12 @@ impl<'a, 'b> Gen<'a, 'b> {
             }
             Expr::Member(x, ..) => {
                 let (code, idx) = self.operand(x);
-                self.cov.helper += 1;
-                let dv = self.iconst(d);
-                let cv = self.cache_value();
-                let ev = self.node_value(NodeKind::Expr, addr(e));
-                let tag = self
-                    .call_vals(H::Member, &[ev, code, idx, dv, cv])
-                    .expect("tag");
-                self.tagged_result(tag, dst)
+                self.field_read(e, code, idx, dst, false)
+            }
+            Expr::ThisField(_) => {
+                let code = self.iconst(2);
+                let idx = self.iconst(0);
+                self.field_read(e, code, idx, dst, true)
             }
             Expr::Unary(_, x)
             | Expr::Required(x)
@@ -2568,7 +2974,7 @@ impl<'a, 'b> Gen<'a, 'b> {
                 }
                 self.arith_dyn(e, *op, a, b, dst)
             }
-            Expr::Index(o, k, ..) => {
+            Expr::Index(o, k, _, check) => {
                 let (code, idx) = if no_writes(k) {
                     self.operand(o)
                 } else {
@@ -2576,21 +2982,16 @@ impl<'a, 'b> Gen<'a, 'b> {
                     self.value(o, t);
                     (self.iconst(0), self.iconst(i64::from(t)))
                 };
-                let (tk, has_int, key) = if self.kind(k) == Kind::Int {
-                    let v = self.scalar(k);
-                    (self.iconst(i64::from(NO_TEMP)), self.iconst(1), v)
+                let key = if self.kind(k) == Kind::Int {
+                    IndexKey::Int(self.scalar(k))
                 } else {
                     let t = self.alloc(1);
-                    self.value(k, t);
-                    (self.iconst(i64::from(t)), self.iconst(0), self.iconst(0))
+                    let mark = self.top;
+                    let ck = self.expr(k, t);
+                    self.top = mark;
+                    IndexKey::Value(ck, t)
                 };
-                self.cov.helper += 1;
-                let ev = self.node_value(NodeKind::Expr, addr(e));
-                let dv = self.iconst(d);
-                let tag = self
-                    .call_vals(H::IndexOf, &[ev, code, idx, tk, has_int, key, dv])
-                    .expect("tag");
-                self.tagged_result(tag, dst)
+                self.index_read(e, code, idx, key, check, dst)
             }
             Expr::Array(xs) | Expr::LegacyArray(xs) => {
                 let n = xs.len() as u32;

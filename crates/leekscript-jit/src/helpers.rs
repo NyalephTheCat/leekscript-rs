@@ -11,7 +11,9 @@
 
 use leekscript_runtime::{RuntimeError, operators};
 use leekscript_vm::ir::{Callee, Conv, Expr, Place, Stmt};
-use leekscript_vm::{Body, MemberCache, NO_TEMP, Operand, Step, TAG_BOOL, TAG_INT, TAG_REAL};
+use leekscript_vm::{Body, NO_TEMP, Operand, Step, TAG_BOOL, TAG_INT, TAG_REAL};
+
+use crate::native::{self, FieldCache};
 
 /// Runs `f` on the body behind `p`.
 #[allow(unsafe_code)]
@@ -281,6 +283,13 @@ fn operand(code: i64, idx: i64) -> Operand {
     }
 }
 
+/// The reading class of the running code as compiled code sees it (`NativeCtx::class`).
+fn from_word(b: &Body<'_, '_, '_>) -> i64 {
+    b.class().map_or(-1, |c| c as i64)
+}
+
+/// `o.name` (the slow path of a field read: anything but an instance whose class the cache
+/// holds); fills the cache when the read found a field.
 pub(crate) extern "C" fn h_member(
     b: *mut u8,
     e: i64,
@@ -291,12 +300,41 @@ pub(crate) extern "C" fn h_member(
     out: i64,
 ) -> i32 {
     with_body(b, |b| {
-        let r = b.member(
-            node::<Expr>(e),
-            operand(code, idx),
-            temp(dst),
-            node::<MemberCache>(cache),
-        );
+        let e = node::<Expr>(e);
+        let cache = node::<FieldCache>(cache);
+        let src = operand(code, idx);
+        let slot = match e {
+            Expr::Member(_, name, _) if native::layout().is_some() => b.field_slot(src, name, true),
+            _ => None,
+        };
+        let r = b.member(e, src, temp(dst), &cache.vm);
+        if r.is_ok()
+            && let Some((class, k)) = slot
+        {
+            cache.fill(class, from_word(b), k);
+        }
+        tagged(b, r, dst, out)
+    })
+}
+
+/// `name` alone, a field of `this` (the slow path of [`Expr::ThisField`]): evaluated by the
+/// interpreter; fills the cache when `this` is an instance with that field.
+pub(crate) extern "C" fn h_this_field(b: *mut u8, e: i64, dst: i64, cache: i64, out: i64) -> i32 {
+    with_body(b, |b| {
+        let e = node::<Expr>(e);
+        let cache = node::<FieldCache>(cache);
+        let slot = match e {
+            Expr::ThisField(name) if native::layout().is_some() => {
+                b.field_slot(Operand::This, name, false)
+            }
+            _ => None,
+        };
+        let r = b.eval(e, temp(dst));
+        if r.is_ok()
+            && let Some((class, k)) = slot
+        {
+            cache.fill(class, from_word(b), k);
+        }
         tagged(b, r, dst, out)
     })
 }
