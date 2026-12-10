@@ -72,6 +72,7 @@ mod host;
 mod interp;
 pub mod ir;
 mod lower;
+pub mod profile;
 
 pub use host::{HostFunctions, HostVm, NoHost, arg, array, array_v4, int_arg, map, string};
 pub use interp::backend::{
@@ -426,6 +427,49 @@ impl Ai {
         self.backend = backend;
     }
 
+    /// Turns operation profiling on or off. While it is on, every run ([`Ai::run_turn`],
+    /// [`Ai::run_main`], [`Ai::call`], [`Ai::init`]) is interpreted (the backend is not used)
+    /// and its operations are attributed to the functions and source lines that spent them
+    /// ([`profile`]); [`Ai::take_profile`] collects them. Results, operations and logs are the
+    /// same as without profiling. Turning it off drops the profile taken so far.
+    pub fn set_profiling(&mut self, on: bool) {
+        match (on, self.state.prof.is_some()) {
+            (true, false) => {
+                self.state.prof = Some(Box::new(profile::Profiler::new(&self.program)));
+            }
+            (false, true) => self.state.prof = None,
+            _ => {}
+        }
+    }
+
+    /// Whether operation profiling is on ([`Ai::set_profiling`]).
+    pub fn is_profiling(&self) -> bool {
+        self.state.prof.is_some()
+    }
+
+    /// The profile of the runs since profiling was turned on or since the last call; its
+    /// counters restart from zero. `None` when profiling is off.
+    pub fn take_profile(&mut self) -> Option<profile::Profile> {
+        let program = &self.program;
+        self.state.prof.as_deref_mut().map(|p| p.take(program))
+    }
+
+    /// Profiling: a run starts.
+    fn profile_begin(&mut self) {
+        let now = self.state.ctx.ops.operations();
+        if let Some(p) = self.state.prof.as_deref_mut() {
+            p.begin(now);
+        }
+    }
+
+    /// Profiling: the run ends.
+    fn profile_end(&mut self) {
+        let now = self.state.ctx.ops.operations();
+        if let Some(p) = self.state.prof.as_deref_mut() {
+            p.end(now);
+        }
+    }
+
     /// The runtime context (operation counter and limit, RAM, random generator, log, clock).
     pub fn ctx(&self) -> &Ctx {
         &self.state.ctx
@@ -446,6 +490,17 @@ impl Ai {
     /// Runs the static initialisation if it has not run yet, charging the current counter
     /// (no reset). It runs at most once, even when it fails.
     pub fn init(&mut self, host: &mut dyn HostFunctions) -> Result<(), RuntimeError> {
+        if self.state.initialised {
+            return Ok(());
+        }
+        self.profile_begin();
+        let r = self.init_inner(host);
+        self.profile_end();
+        r
+    }
+
+    /// [`Ai::init`] within a run (profiled as part of it).
+    fn init_inner(&mut self, host: &mut dyn HostFunctions) -> Result<(), RuntimeError> {
         if self.state.initialised {
             return Ok(());
         }
@@ -489,7 +544,8 @@ impl Ai {
     /// Runs the main block with the counter and limit as they are (no reset), after the
     /// static initialisation if needed.
     pub fn run_main(&mut self, host: &mut dyn HostFunctions) -> TurnOutcome {
-        let r = self.init(host).and_then(|()| {
+        self.profile_begin();
+        let r = self.init_inner(host).and_then(|()| {
             self.state.reset_calls();
             let r = Vm::new(
                 &self.program,
@@ -500,6 +556,7 @@ impl Ai {
             .run_main();
             self.log_warning(r)
         });
+        self.profile_end();
         self.outcome(r)
     }
 
@@ -507,7 +564,8 @@ impl Ai {
     /// the host) with the counter and limit as they are, after the static initialisation if
     /// needed.
     pub fn call(&mut self, host: &mut dyn HostFunctions, f: &Value, args: &[Value]) -> TurnOutcome {
-        let r = self.init(host).and_then(|()| {
+        self.profile_begin();
+        let r = self.init_inner(host).and_then(|()| {
             self.state.reset_calls();
             let r = HostVm::call(
                 &mut Vm::new(
@@ -522,6 +580,7 @@ impl Ai {
             );
             self.log_warning(r)
         });
+        self.profile_end();
         self.outcome(r)
     }
 

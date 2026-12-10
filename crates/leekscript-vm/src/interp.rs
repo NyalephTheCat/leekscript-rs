@@ -199,6 +199,8 @@ pub(crate) struct VmState {
     /// [`Vm::find_method`] results: class, argument count, static, declaring class and the
     /// method's index there.
     method_cache: Vec<Option<MethodEntry>>,
+    /// The operation profile being taken (profiling on; interpreted bodies only).
+    pub(crate) prof: Option<Box<crate::profile::Profiler>>,
 }
 
 /// An entry of [`VmState::method_cache`]: class, argument count, static, declaring class,
@@ -256,6 +258,7 @@ impl VmState {
             member_cache: vec![None; MEMBER_CACHE],
             field_cache: vec![None; FIELD_CACHE],
             method_cache: vec![None; METHOD_CACHE],
+            prof: None,
         }
     }
 
@@ -380,13 +383,16 @@ fn fatal_cast(from: &Value, to: &str) -> RuntimeError {
 }
 
 impl<'p, 'h> Vm<'p, 'h> {
-    /// A VM over a program and its state, with the host functions' implementation.
+    /// A VM over a program and its state, with the host functions' implementation (and the
+    /// backend's compiled bodies unless a profile is being taken).
     pub(crate) fn new(
         prog: &'p Program,
         backend: Option<&'p dyn backend::Backend>,
         s: &'h mut VmState,
         host: Option<&'h mut (dyn HostFunctions + 'h)>,
     ) -> Self {
+        // A profile is taken by the interpreter only: compiled bodies are not run then.
+        let backend = if s.prof.is_some() { None } else { backend };
         Vm {
             prog,
             backend,
@@ -1168,6 +1174,9 @@ impl<'p, 'h> Vm<'p, 'h> {
         let main = &self.prog.funcs[0];
         let mut frame = Frame::new(main.slots, self.s.no_env.clone(), Value::Null, None);
         self.s.lines.push((0, 0));
+        if self.s.prof.is_some() {
+            self.prof_enter(0);
+        }
         let (r, kept) = self.run_any(0, &mut frame);
         self.leave_frame(r.is_err());
         if let Some((temps, iters, keep)) = kept {
@@ -1302,6 +1311,49 @@ impl<'p, 'h> Vm<'p, 'h> {
             self.s.error_trace = Some(self.trace_text());
         }
         self.s.lines.pop();
+        if self.s.prof.is_some() {
+            self.prof_leave();
+        }
+    }
+
+    /// Profiling: function `fi` starts.
+    #[cold]
+    #[inline(never)]
+    fn prof_enter(&mut self, fi: FuncIdx) {
+        let now = self.s.ctx.ops.operations();
+        if let Some(p) = self.s.prof.as_deref_mut() {
+            p.enter(fi, now);
+        }
+    }
+
+    /// Profiling: the running function returns.
+    #[cold]
+    #[inline(never)]
+    fn prof_leave(&mut self) {
+        let now = self.s.ctx.ops.operations();
+        if let Some(p) = self.s.prof.as_deref_mut() {
+            p.leave(now);
+        }
+    }
+
+    /// Profiling: a statement on `line` of `file` starts.
+    #[cold]
+    #[inline(never)]
+    fn prof_line(&mut self, file: u32, line: u32) {
+        let now = self.s.ctx.ops.operations();
+        if let Some(p) = self.s.prof.as_deref_mut() {
+            p.line(file, line, now);
+        }
+    }
+
+    /// Profiling: lambda `fi` is created at the current position.
+    #[cold]
+    #[inline(never)]
+    fn prof_created(&mut self, fi: FuncIdx) {
+        let (file, line) = self.s.lines.last().copied().unwrap_or((0, 0));
+        if let Some(p) = self.s.prof.as_deref_mut() {
+            p.created(fi, file, line);
+        }
     }
 
     /// `\t▶ AI <file>, line <n>\n` per frame with a known position, innermost first.
@@ -1326,6 +1378,9 @@ impl<'p, 'h> Vm<'p, 'h> {
             Stmt::Line(file, line) => {
                 if let Some(top) = self.s.lines.last_mut() {
                     *top = (*file, *line);
+                }
+                if self.s.prof.is_some() {
+                    self.prof_line(*file, *line);
                 }
                 Ok(Flow::Normal)
             }
@@ -2570,6 +2625,9 @@ impl<'p, 'h> Vm<'p, 'h> {
                             .unwrap_or_else(|| Rc::new(RefCell::new(Value::Null))),
                     })
                     .collect();
+                if self.s.prof.is_some() {
+                    self.prof_created(*func);
+                }
                 let payload = FnPayload::Closure {
                     func: *func,
                     env: Rc::new(env),
@@ -4718,6 +4776,9 @@ impl<'p, 'h> Vm<'p, 'h> {
         // Deep LeekScript recursion: grow the native stack on demand (bounded by the
         // `max_depth` limit, after which STACKOVERFLOW is raised).
         self.s.lines.push((0, 0));
+        if self.s.prof.is_some() {
+            self.prof_enter(fi);
+        }
         let (r, kept) = self.with_stack(|vm| vm.run_any(fi, &mut frame));
         self.leave_frame(r.is_err());
         self.s.in_ctor = saved_ctor;
