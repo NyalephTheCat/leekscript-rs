@@ -17,7 +17,7 @@
 //!   tests and truthiness whenever the operands' tags are scalar;
 //! * in place, on the runtime's values (their layout measured once and checked; reference
 //!   counts updated as clones and drops would, the last reference always dropped by a
-//!   helper): the value temporaries (storing scalars, moves, copies, drops, parameters,
+//!   helper, out of the straight-line code): the value temporaries (storing scalars, moves, copies, drops, parameters,
 //!   results of helpers, the returned value), instance field reads and writes through a
 //!   per-site inline cache (`o.name` and fields of `this`), array element reads with an
 //!   integer key in range, global, static field and `this` reads, walks of arrays in
@@ -28,8 +28,9 @@
 //!   objects, other `for … in` walks, non-numeric operators): the interpreter's own
 //!   operations on value temporaries that drop their values exactly when the interpreter
 //!   does, so results, charges and RAM accounting are the same; calls by name of library,
-//!   host and user functions and of methods take their arguments in place, through one
-//!   helper per kind of callee, methods through a per-site cache of the method found;
+//!   host and user functions (by id and by index) and of methods, and calls of static
+//!   methods `C.m(…)`, take their arguments in place, through one helper per kind of
+//!   callee, methods through a per-site cache of the method found;
 //! * handed whole to the interpreter: the few constructs not compiled (`switch`, `match`,
 //!   closure creation, string templates, slices, set and interval literals, `??=`, captured
 //!   declarations).
