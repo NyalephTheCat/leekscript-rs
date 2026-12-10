@@ -533,6 +533,38 @@ pub(crate) extern "C" fn h_call_method(
     })
 }
 
+/// `o.name = v` (`p` a `Place::Member`, the object in temporary `to`) or `name = v` (a
+/// `Place::ThisField`, `to` unused), the value in `tv`: fills the cache when the write is a
+/// plain store into a field.
+pub(crate) extern "C" fn h_write_field(
+    b: *mut u8,
+    p: i64,
+    to: i64,
+    tv: i64,
+    dst: i64,
+    cache: i64,
+) -> i32 {
+    with_body(b, |b| {
+        let p = node::<Place>(p);
+        let cache = node::<FieldCache>(cache);
+        let slot = if native::layout().is_some() {
+            b.field_write_slot(p, temp(to))
+        } else {
+            None
+        };
+        let r = match p {
+            Place::Member(..) => b.write_obj(p, temp(to), NO_TEMP, temp(tv), temp(dst)),
+            _ => b.write(p, temp(tv), temp(dst)),
+        };
+        if r.is_ok()
+            && let Some((class, k, accept)) = slot
+        {
+            cache.fill_write(class, from_word(b), k, accept);
+        }
+        tagged(b, r)
+    })
+}
+
 pub(crate) extern "C" fn h_write(b: *mut u8, p: i64, t: i64, dst: i64) -> i32 {
     with_body(b, |b| {
         let r = b.write(node::<Place>(p), temp(t), temp(dst));

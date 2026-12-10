@@ -115,6 +115,7 @@ enum H {
     CallUser,
     CallThis,
     CallMethod,
+    WriteField,
     Write,
     WriteObj,
     CompoundOld,
@@ -180,6 +181,7 @@ const ALL: [H; HELPER_COUNT] = [
     H::CallUser,
     H::CallThis,
     H::CallMethod,
+    H::WriteField,
     H::Write,
     H::WriteObj,
     H::CompoundOld,
@@ -257,6 +259,12 @@ impl H {
                 "PIIIIII",
                 "W",
             ),
+            H::WriteField => (
+                "ls_write_field",
+                h::h_write_field as *const u8,
+                "PIIIII",
+                "W",
+            ),
             H::Write => ("ls_write", h::h_write as *const u8, "PIII", "W"),
             H::WriteObj => ("ls_write_obj", h::h_write_obj as *const u8, "PIIIII", "W"),
             H::CompoundOld => (
@@ -322,7 +330,7 @@ impl H {
             | H::CompoundDyn => NodeKind::Expr,
             H::Exec | H::Decl | H::GlobalSet | H::IterStart => NodeKind::Stmt,
             H::Default | H::Convert => NodeKind::Conv,
-            H::Write | H::WriteObj => NodeKind::Place,
+            H::Write | H::WriteObj | H::WriteField => NodeKind::Place,
             H::Call | H::CallSystem | H::CallHost | H::CallUser | H::CallThis | H::CallMethod => {
                 NodeKind::Callee
             }
@@ -3773,26 +3781,147 @@ impl<'a, 'b> Gen<'a, 'b> {
                 )
             }
             Place::Member(o, _) => {
-                let t = self.alloc(2);
+                let t = self.alloc(3);
                 self.value(o, t);
                 self.value(v, t + 1);
-                self.tagged(
-                    H::WriteObj,
-                    &[
-                        addr(p),
-                        i64::from(t),
-                        i64::from(NO_TEMP),
-                        i64::from(t + 1),
-                        d,
-                    ],
-                    dst,
-                )
+                self.field_write(p, Some(t), t + 1, t + 2, dst)
+            }
+            Place::ThisField(_) => {
+                let t = self.alloc(2);
+                self.value(v, t);
+                self.field_write(p, None, t, t + 1, dst)
             }
             _ => {
                 let t = self.alloc(1);
                 self.value(v, t);
                 self.tagged(H::Write, &[addr(p), i64::from(t), d], dst)
             }
+        }
+    }
+
+    /// `o.name = v` (the object in temporary `to`) or `name = v` (a field of `this`, `to`
+    /// `None`), the value in `tv`: stored in place when the site's cache holds the instance's
+    /// class, the writing class and a tag of values stored as they are (the field found,
+    /// plain and writable), else through the helper, which fills the cache. The value
+    /// replaced is dropped (`scratch` holds it meanwhile), then the object.
+    fn field_write(&mut self, p: &Place, to: Option<u32>, tv: u32, scratch: u32, dst: u32) -> CV {
+        let cache = self.cache_value();
+        let pv = self.node_value(NodeKind::Place, addr(p));
+        let slow = |g: &mut Self| -> CV {
+            let args = [
+                pv,
+                g.iconst(to.map_or(i64::from(NO_TEMP), i64::from)),
+                g.iconst(i64::from(tv)),
+                g.iconst(i64::from(dst)),
+                cache,
+            ];
+            let tag = g.call_vals(H::WriteField, &args);
+            g.tagged_result(tag.expect("tag"), dst)
+        };
+        let Some(lay) = self.lay else {
+            self.cov.helper += 1;
+            return slow(self);
+        };
+        self.cov.native += 1;
+        let flags = MemFlagsData::trusted();
+        let tag_v = self.b.declare_var(types::I32);
+        let bits_v = self.b.declare_var(types::I64);
+        let oa = match to {
+            Some(t) => self.temp_addr_of(t),
+            None => self.ctx_word(native::CTX_THIS),
+        };
+        let t = self.tag_at(oa);
+        let is_inst = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, t, i64::from(LsValue::TAG_INSTANCE));
+        let check = self.b.create_block();
+        let fast = self.b.create_block();
+        let slow_blk = self.b.create_block();
+        let merge = self.b.create_block();
+        self.b.ins().brif(is_inst, check, &[], slow_blk, &[]);
+        let dirty = self.line_dirty;
+        self.enter(check);
+        let pa = self.b.ins().load(types::I64, flags, oa, native::PAYLOAD);
+        let cls = self
+            .b
+            .ins()
+            .load(types::I64, flags, pa, lay.rc_value + lay.inst_class);
+        let cc = self
+            .b
+            .ins()
+            .load(types::I64, flags, cache, native::CACHE_CLASS);
+        let from = self.ctx_word(native::CTX_CLASS);
+        let cf = self
+            .b
+            .ins()
+            .load(types::I64, flags, cache, native::CACHE_FROM);
+        let accept = self
+            .b
+            .ins()
+            .load(types::I64, flags, cache, native::CACHE_ACCEPT);
+        let va = self.temp_addr_of(tv);
+        let vt = self.tag_at(va);
+        let same_class = self.b.ins().icmp(IntCC::Equal, cls, cc);
+        let same_from = self.b.ins().icmp(IntCC::Equal, from, cf);
+        let any = self.b.ins().icmp_imm_s(IntCC::Equal, accept, 0xFF);
+        let kept = self.b.ins().icmp(IntCC::Equal, accept, vt);
+        let plain = self.b.ins().bor(any, kept);
+        let ok = self.b.ins().band(same_class, same_from);
+        let ok = self.b.ins().band(ok, plain);
+        self.b.ins().brif(ok, fast, &[], slow_blk, &[]);
+        self.enter(fast);
+        let k = self
+            .b
+            .ins()
+            .load(types::I64, flags, cache, native::CACHE_INDEX);
+        let buf = self.b.ins().load(
+            types::I64,
+            flags,
+            pa,
+            lay.rc_value + lay.inst_fields + lay.vec_ptr,
+        );
+        let off = self.b.ins().imul_imm_s(k, native::VALUE_SIZE);
+        let slot = self.b.ins().iadd(buf, off);
+        // The value replaced goes to `scratch` (free: null), the new one into the field.
+        let sa = self.temp_addr_of(scratch);
+        for o in [0, native::PAYLOAD, native::PAYLOAD + 8] {
+            let w = self.b.ins().load(types::I64, flags, slot, o);
+            self.b.ins().store(flags, w, sa, o);
+        }
+        for o in [0, native::PAYLOAD, native::PAYLOAD + 8] {
+            let w = self.b.ins().load(types::I64, flags, va, o);
+            self.b.ins().store(flags, w, slot, o);
+        }
+        let z = self.b.ins().iconst(types::I8, 0);
+        self.b.ins().store(flags, z, va, 0);
+        let (tag, bits) = if dst == NO_TEMP {
+            (self.tag_const(TAG_NULL), self.iconst(0))
+        } else {
+            self.copy_into(lay, slot, dst)
+        };
+        self.n_drop(scratch);
+        if let Some(t) = to {
+            self.n_drop(t);
+        }
+        self.b.def_var(tag_v, tag);
+        self.b.def_var(bits_v, bits);
+        self.jump(merge);
+        self.b.switch_to_block(slow_blk);
+        self.b.seal_block(slow_blk);
+        self.line_dirty = dirty;
+        if let CV::D { tag, bits, .. } = slow(self) {
+            self.b.def_var(tag_v, tag);
+            self.b.def_var(bits_v, bits);
+        }
+        self.jump(merge);
+        self.b.seal_block(merge);
+        self.join(merge);
+        CV::D {
+            tag: self.b.use_var(tag_v),
+            bits: self.b.use_var(bits_v),
+            temp: dst,
+            full: true,
         }
     }
 

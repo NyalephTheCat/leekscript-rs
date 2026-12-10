@@ -315,6 +315,8 @@ pub struct FieldCache {
     class: Cell<usize>,
     from: Cell<i64>,
     index: Cell<usize>,
+    /// For a field write, the tag of the values stored without conversion (`0xFF`: any).
+    accept: Cell<i64>,
     keep: RefCell<Option<Rc<ClassDef>>>,
     /// The interpreter's cache of the member read (used by its slow path).
     pub(crate) vm: MemberCache,
@@ -324,6 +326,7 @@ pub struct FieldCache {
 pub(crate) const CACHE_CLASS: i32 = 0;
 pub(crate) const CACHE_FROM: i32 = 8;
 pub(crate) const CACHE_INDEX: i32 = 16;
+pub(crate) const CACHE_ACCEPT: i32 = 24;
 
 impl Default for FieldCache {
     fn default() -> Self {
@@ -338,6 +341,7 @@ impl FieldCache {
             class: Cell::new(0),
             from: Cell::new(-1),
             index: Cell::new(0),
+            accept: Cell::new(-1),
             keep: RefCell::new(None),
             vm: MemberCache::new(None),
         }
@@ -349,6 +353,13 @@ impl FieldCache {
         self.class.set(class + 1);
         self.from.set(from);
         self.index.set(index);
+    }
+
+    /// Records a plain field write: instances of `class` written from `from` store into the
+    /// field at `index`, values of tag `accept` (`0xFF`: any) without conversion.
+    pub(crate) fn fill_write(&self, class: Rc<ClassDef>, from: i64, index: usize, accept: u8) {
+        self.accept.set(i64::from(accept));
+        self.fill(class, from, index);
     }
 
     /// Records a hit: instances of `class` read from `from` find the field at `index`.

@@ -342,6 +342,40 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
         Some((inst.class.clone(), k))
     }
 
+    /// For a write `o.name = v` (`Place::Member`, the object in temporary `to`) or
+    /// `name = v` (`Place::ThisField`): the instance's class, the field's layout index and
+    /// the tag of the values its conversion keeps as they are ([`ACCEPT_ANY`]: any), when
+    /// the write is a plain store (a field found, and for `o.name` writable from the running
+    /// code: not final, visible). The object is left in place; nothing is charged or logged.
+    pub fn field_write_slot(&mut self, p: &Place, to: u32) -> Option<(Rc<ClassDef>, usize, u8)> {
+        match p {
+            Place::Member(_, name) => {
+                let Some(Value::Instance(inst)) = self.temps.get(to as usize) else {
+                    return None;
+                };
+                let inst = inst.clone();
+                let ci = Vm::class_idx(&inst.class)?;
+                let (c, j, k) = self.vm.field_slot(ci, &inst, name)?;
+                let prog = self.vm.prog;
+                let fd = &prog.classes[c].fields[j];
+                if fd.is_final || !self.vm.visible(c, fd.visibility, self.frame.class) {
+                    return None;
+                }
+                Some((inst.class.clone(), k, accepted_tag(&fd.conv)))
+            }
+            Place::ThisField(name) => {
+                let Value::Instance(inst) = &self.frame.this else {
+                    return None;
+                };
+                let inst = inst.clone();
+                let k = self.vm.field_index(&inst, name)?;
+                let conv = self.vm.field_conv(&inst, name);
+                Some((inst.class.clone(), k, accepted_tag(&conv)))
+            }
+            _ => None,
+        }
+    }
+
     /// The operation counter (for its [`leekscript_runtime::Ops::raw_parts`]).
     #[inline]
     pub fn ops(&self) -> &leekscript_runtime::Ops {

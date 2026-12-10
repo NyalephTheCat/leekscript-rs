@@ -46,6 +46,14 @@ const SNIPPETS: &[&str] = &[
      var a = new A(5) var t = 0 for (var i = 0; i < 20; i++) { t += a.m(i, 1) + A.s(i) } return t",
     "class A { f(integer a) { return a } } var a = new A() return [a.f(2), a.f(2.5)]",
     "class B { v = [] add(x) { push(v, x) return count(v) } } var b = new B() var r = 0 for (var i = 0; i < 30; i++) { r += b.add(i) } return [r, b.v]",
+    // Field writes: typed, final, private, through `this` and implicit, replaced values.
+    "class P { x = 0 integer n = 0 real r = 0.0 Array a = [] constructor(v) { x = v this.n = v } set(v) { x = v n = v r = v a = [v] return this.x } }
+     var p = new P(1) var s = 0 for (var i = 0; i < 30; i++) { s += p.set(i) p.x = [i] p.n = i * 2 p.r = i / 2 } return [s, p.x, p.n, p.r, p.a]",
+    "class P { integer n = 0 } var p = new P() p.n = 2.7 var a = p.n p.n = 'x' return [a, p.n]",
+    "class P { final f = 1 g = 2 private h = 3 constructor() { f = 5 } setH(v) { h = v return h } } var p = new P() p.g = 4 p.f = 9 return [p.f, p.g, p.setH(7)]",
+    "class P { private h = 3 } var p = new P() p.h = 8 return 1",
+    "class P { v = null } var p = new P() var q = new P() for (var i = 0; i < 20; i++) { p.v = [i, [i]] q.v = p.v p.v = null } return [p.v, q.v]",
+    "class A { x = 1 } class B extends A { y = 2 } var o = [new A(), new B(), new A()] for (var i = 0; i < 9; i++) { var e = o[i % 3] e.x = i } return [o[0].x, o[1].x, o[2].x]",
 ];
 
 #[test]
