@@ -70,6 +70,7 @@ pub fn helper_fingerprint() -> u64 {
                 l.class_statics,
                 l.vec_ptr,
                 l.vec_len,
+                i32::from(l.pos_file_low),
             ] {
                 h.write(&x.to_le_bytes());
             }

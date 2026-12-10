@@ -786,9 +786,57 @@ impl<'a, 'b> Gen<'a, 'b> {
         if self.line_dirty {
             self.line_dirty = false;
             let l = self.b.use_var(self.line);
+            if let Some(lay) = self.lay {
+                // In place: the last position of the frames' stack (none: nothing to set).
+                let (len, top) = self.top_position(lay);
+                let some = self.b.ins().icmp_imm_s(IntCC::NotEqual, len, 0);
+                self.when(some, |g| {
+                    let v = if lay.pos_file_low {
+                        g.b.ins().rotl_imm_s(l, 32)
+                    } else {
+                        l
+                    };
+                    g.b.ins().store(MemFlagsData::trusted(), v, top, 0);
+                });
+                self.line_dirty = false;
+                return;
+            }
             let body = self.body;
             self.raw_call(H::Line, &[body, l]);
         }
+    }
+
+    /// The length of the frames' positions and the address of the last one.
+    fn top_position(&mut self, lay: RtLayout) -> (Value, Value) {
+        let flags = MemFlagsData::trusted();
+        let lines = self.ctx_word(native::CTX_LINES);
+        let len = self.b.ins().load(types::I64, flags, lines, lay.vec_len);
+        let buf = self.b.ins().load(types::I64, flags, lines, lay.vec_ptr);
+        let off = self.b.ins().imul_imm_s(len, 8);
+        let end = self.b.ins().iadd(buf, off);
+        (len, self.b.ins().iadd_imm_s(end, -8))
+    }
+
+    /// The running body's position as last recorded (packed file and line).
+    fn get_line(&mut self) -> Value {
+        let Some(lay) = self.lay else {
+            let body = self.body;
+            return self.raw_call(H::GetLine, &[body]).expect("line");
+        };
+        let (len, top) = self.top_position(lay);
+        let some = self.b.ins().icmp_imm_s(IntCC::NotEqual, len, 0);
+        let safe = self.b.ins().select(some, top, self.nctx);
+        let w = self
+            .b
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), safe, 0);
+        let w = if lay.pos_file_low {
+            self.b.ins().rotl_imm_s(w, 32)
+        } else {
+            w
+        };
+        let zero = self.iconst(0);
+        self.b.ins().select(some, w, zero)
     }
 
     fn raw_call(&mut self, hlp: H, args: &[Value]) -> Option<Value> {
@@ -2335,10 +2383,8 @@ impl<'a, 'b> Gen<'a, 'b> {
         self.cov.interpreted += count_stmt(s);
         let r = self.call(H::Exec, &[addr(s)]).expect("step");
         // The interpreter recorded positions of its own: take the current one back.
-        let body = self.body;
-        if let Some(l) = self.raw_call(H::GetLine, &[body]) {
-            self.b.def_var(self.line, l);
-        }
+        let l = self.get_line();
+        self.b.def_var(self.line, l);
         self.line_dirty = false;
         let next = self.b.create_block();
         let other = self.b.create_block();

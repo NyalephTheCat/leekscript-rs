@@ -41,6 +41,9 @@ pub(crate) struct RtLayout {
     pub(crate) vec_ptr: i32,
     /// From a `Vec<Value>` to its length.
     pub(crate) vec_len: i32,
+    /// Whether a statement position `(file, line)` (`(u32, u32)`) keeps the file in its
+    /// low half (as a little-endian `u64`; else the line).
+    pub(crate) pos_file_low: bool,
 }
 
 /// Size of a [`Value`].
@@ -221,6 +224,24 @@ fn measure() -> Option<RtLayout> {
     if !fields_ok || array.len() != 4 {
         return None;
     }
+    // Statement positions: a `Vec<(u32, u32)>` laid out like the other vectors.
+    let mut positions: Vec<(u32, u32)> = Vec::with_capacity(5);
+    positions.push((7, 9));
+    positions.push((1, 2));
+    let pv = std::ptr::from_ref(&positions) as usize;
+    let pbuf = word(pv + vec_ptr as usize);
+    if pbuf != positions.as_ptr() as usize || word(pv + vec_len as usize) != 2 {
+        return None;
+    }
+    let first = word(pbuf) as u64;
+    let pos_file_low = if first == 7 | (9 << 32) {
+        true
+    } else if first == 9 | (7 << 32) {
+        false
+    } else {
+        return None;
+    };
+    drop(positions);
     Some(RtLayout {
         rc_value,
         rc_strong,
@@ -231,6 +252,7 @@ fn measure() -> Option<RtLayout> {
         class_statics,
         vec_ptr,
         vec_len,
+        pos_file_low,
     })
 }
 
@@ -249,6 +271,8 @@ pub struct NativeCtx {
     pub globals: *const Value,
     /// [`leekscript_vm::Body::classes_ptr`].
     pub classes: *const Rc<ClassDef>,
+    /// [`leekscript_vm::Body::lines_ptr`].
+    pub lines: *mut Vec<(u32, u32)>,
 }
 
 impl NativeCtx {
@@ -260,6 +284,7 @@ impl NativeCtx {
             class: body.class().map_or(-1, |c| c as i64),
             globals: body.globals_ptr(),
             classes: body.classes_ptr(),
+            lines: body.lines_ptr(),
         }
     }
 }
@@ -270,6 +295,7 @@ pub(crate) const CTX_THIS: i32 = 8;
 pub(crate) const CTX_CLASS: i32 = 16;
 pub(crate) const CTX_GLOBALS: i32 = 24;
 pub(crate) const CTX_CLASSES: i32 = 32;
+pub(crate) const CTX_LINES: i32 = 40;
 
 /// The inline cache of a field read (`o.name`, or `name` alone for a field of `this`): the
 /// class of the last instance read (the word its `Rc` holds, kept alive by `keep` so that the
