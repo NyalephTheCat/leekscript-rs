@@ -192,7 +192,16 @@ pub(crate) struct VmState {
     member_cache: Vec<Option<MemberEntry>>,
     /// [`Vm::field_slot`] results: class, declaring class, index there, layout index.
     field_cache: Vec<Option<(ClassIdx, ClassIdx, usize, usize)>>,
+    /// [`Vm::find_method`] results: class, argument count, static, declaring class and the
+    /// method's index there.
+    method_cache: Vec<Option<MethodEntry>>,
 }
+
+/// An entry of [`VmState::method_cache`].
+type MethodEntry = (ClassIdx, usize, bool, ClassIdx, usize);
+
+/// Entries of [`VmState::method_cache`].
+const METHOD_CACHE: usize = 256;
 
 /// An entry of [`VmState::member_cache`].
 type MemberEntry = (usize, ClassIdx, Option<ClassIdx>, usize, usize);
@@ -240,6 +249,7 @@ impl VmState {
             arg_pool: Vec::new(),
             member_cache: vec![None; MEMBER_CACHE],
             field_cache: vec![None; FIELD_CACHE],
+            method_cache: vec![None; METHOD_CACHE],
         }
     }
 
@@ -520,23 +530,43 @@ impl<'p, 'h> Vm<'p, 'h> {
     }
 
     fn find_method(
-        &self,
+        &mut self,
         class: ClassIdx,
         name: &str,
         n: usize,
         is_static: bool,
     ) -> Option<(ClassIdx, &'p MethodDef)> {
-        for c in self.chain_iter(class) {
-            let list = if is_static {
-                &self.prog.classes[c].static_methods
+        let prog: &'p Program = self.prog;
+        let list = |c: ClassIdx| -> &'p [MethodDef] {
+            if is_static {
+                &prog.classes[c].static_methods
             } else {
-                &self.prog.classes[c].methods
-            };
-            if let Some(m) = list
+                &prog.classes[c].methods
+            }
+        };
+        // A small cache by class, name, count and kind: an entry is used only when the
+        // method it found has this name (the search would find it again).
+        let at = ((name.as_ptr() as usize >> 3)
+            ^ name.len().wrapping_mul(0x9E37)
+            ^ class.wrapping_mul(0x85EB)
+            ^ n.wrapping_mul(0xC2B2)
+            ^ usize::from(is_static))
+            % METHOD_CACHE;
+        if let Some((cc, cn, cs, c, i)) = self.s.method_cache[at]
+            && cc == class
+            && cn == n
+            && cs == is_static
+            && list(c)[i].name == name
+        {
+            return Some((c, &list(c)[i]));
+        }
+        for c in self.chain_iter(class) {
+            if let Some(i) = list(c)
                 .iter()
-                .find(|m| m.name == name && m.min <= n && n <= m.max)
+                .position(|m| m.name == name && m.min <= n && n <= m.max)
             {
-                return Some((c, m));
+                self.s.method_cache[at] = Some((class, n, is_static, c, i));
+                return Some((c, &list(c)[i]));
             }
         }
         None
@@ -555,7 +585,7 @@ impl<'p, 'h> Vm<'p, 'h> {
 
     /// Bound-method dispatch: exact arity, else closest lower, else closest higher.
     fn find_method_loose(
-        &self,
+        &mut self,
         class: ClassIdx,
         name: &str,
         n: usize,
@@ -3637,32 +3667,12 @@ impl<'p, 'h> Vm<'p, 'h> {
                 self.s.reflective -= usize::from(reflective);
                 r
             }
-            Callee::ThisMethod(c, name) => {
-                let n = args.len();
-                // Instance method on `this` (virtual), else static.
-                if let Value::Instance(inst) = &f.this
-                    && let Some(ci) = Self::class_idx(&inst.class)
-                    && let Some((dc, m)) = self.find_method(ci, name, n, false)
-                {
-                    let this = f.this.clone();
-                    return self.invoke(m.func, args, this, Some(dc), self.s.no_env.clone(), true);
+            Callee::ThisMethod(c, name) => match self.this_method(&f.this, *c, name, args.len()) {
+                Some((func, this, dc)) => {
+                    self.invoke(func, args, this, Some(dc), self.s.no_env.clone(), true)
                 }
-                if let Some((dc, m)) = self.find_method(*c, name, n, true) {
-                    return self.invoke(
-                        m.func,
-                        args,
-                        Value::Null,
-                        Some(dc),
-                        self.s.no_env.clone(),
-                        true,
-                    );
-                }
-                if let Some((dc, m)) = self.find_method(*c, name, n, false) {
-                    let this = f.this.clone();
-                    return self.invoke(m.func, args, this, Some(dc), self.s.no_env.clone(), true);
-                }
-                Ok(Value::Null)
-            }
+                None => Ok(Value::Null),
+            },
             Callee::SuperMethod(c, name) => {
                 let Some(p) = self.prog.classes[*c].parent else {
                     return Ok(Value::Null);
@@ -3719,6 +3729,31 @@ impl<'p, 'h> Vm<'p, 'h> {
                 self.construct_builtin(*b)
             }
         }
+    }
+
+    /// The target of `m(…)` inside class `c` (`Callee::ThisMethod`) with `n` arguments: an
+    /// instance method of `this` (virtual), else a static method of the class, else one of
+    /// its instance methods; with the `this` it runs with and its declaring class.
+    pub(crate) fn this_method(
+        &mut self,
+        this: &Value,
+        c: ClassIdx,
+        name: &str,
+        n: usize,
+    ) -> Option<(FuncIdx, Value, ClassIdx)> {
+        if let Value::Instance(inst) = this
+            && let Some(ci) = Self::class_idx(&inst.class)
+            && let Some((dc, m)) = self.find_method(ci, name, n, false)
+        {
+            return Some((m.func, this.clone(), dc));
+        }
+        if let Some((dc, m)) = self.find_method(c, name, n, true) {
+            return Some((m.func, Value::Null, dc));
+        }
+        if let Some((dc, m)) = self.find_method(c, name, n, false) {
+            return Some((m.func, this.clone(), dc));
+        }
+        None
     }
 
     /// `o[name](args)`: method lookup by name and argument count on objects and instances
