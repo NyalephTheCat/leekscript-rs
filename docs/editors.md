@@ -20,7 +20,7 @@ Commands:
 |---|---|
 | `lsc check <files\|dirs> [--version N] [--strict] [--manifest FILE]` | Report diagnostics (official codes) in a compiler-like format; exit code 1 on errors. A directory checks its programs: the files no other file of it includes. |
 | `lsc fmt [--check] <files\|dirs\|->` | Format in place (`-`: stdin to stdout); `--check` only lists the files that would change (exit code 1). |
-| `lsc run <file> [--version N] [--strict] [--max-ops N] [--manifest FILE]` | Compile (includes resolved) and run the main block; prints the log, the result and the operation count. Host functions have no implementation here. |
+| `lsc run <file> [--version N] [--strict] [--max-ops N] [--manifest FILE] [--profile [N]]` | Compile (includes resolved) and run the main block; prints the log, the result and the operation count (`--profile`: the N functions and lines that spent the most, see [Operation profiles](profiling.md)). Host functions have no implementation here. |
 | `lsc lsp` | Start the language server on stdio. |
 | `lsc manifest validate <file>` | Validate a host manifest. |
 

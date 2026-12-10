@@ -14,6 +14,7 @@
 
 - [Editors](editors.md)
 - [Compiled AI plugins](plugins.md)
+- [Operation profiles](profiling.md)
 - [Language bindings](bindings.md)
 
 # Project
