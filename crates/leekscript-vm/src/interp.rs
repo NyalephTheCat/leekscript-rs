@@ -4770,7 +4770,10 @@ impl<'p, 'h> Vm<'p, 'h> {
                 let v = std::mem::take(&mut args[pi]);
                 // A value the conversion keeps as it is skips it.
                 let accept = lay.param_accept[pi];
-                let v = if accept == backend::ACCEPT_ANY || accept == v.tag() {
+                let v = if accept == backend::ACCEPT_ANY
+                    || accept == v.tag()
+                    || (direct && self.keeps(&self.prog.funcs[fi].params[pi].conv, &v))
+                {
                     v
                 } else {
                     self.convert_param(fi, pi, v, direct)?
@@ -4801,7 +4804,9 @@ impl<'p, 'h> Vm<'p, 'h> {
         self.s.depth -= 1;
         let out = match r {
             Ok(Flow::Return(v))
-                if lay.ret_accept == backend::ACCEPT_ANY || lay.ret_accept == v.tag() =>
+                if lay.ret_accept == backend::ACCEPT_ANY
+                    || lay.ret_accept == v.tag()
+                    || self.keeps(&self.prog.funcs[fi].ret, &v) =>
             {
                 Ok(v)
             }
@@ -4827,6 +4832,42 @@ impl<'p, 'h> Vm<'p, 'h> {
             self.free_frame(frame);
         }
         out
+    }
+
+    /// Whether [`Vm::convert_at`] keeps `v` as it is for `conv` (the cases of
+    /// [`Vm::convert_other`] that return the value with no check and no log; a container
+    /// of the kind only before v5, which checks the content). Further cases than the tags of
+    /// [`backend::BodyLayout`], for the calls of compiled bodies.
+    #[inline(always)]
+    fn keeps(&self, conv: &Conv, v: &Value) -> bool {
+        match (conv, v) {
+            (Conv::None | Conv::Null | Conv::Union(..), _)
+            | (Conv::Int(_), Value::Int(_))
+            | (Conv::Real(_), Value::Real(_))
+            | (Conv::Bool(_), Value::Bool(_))
+            | (Conv::Big(_), Value::Big(_))
+            | (Conv::Str(_), Value::Str(_))
+            | (Conv::Array(..), Value::Legacy(_))
+            | (Conv::Interval(_), Value::Interval(_))
+            | (Conv::Object(_), Value::Object(_) | Value::Instance(_))
+            | (Conv::Function(_), Value::Function(_) | Value::Class(_))
+            | (Conv::ClassValue(_), Value::Class(_)) => true,
+            (
+                Conv::Int(nullable)
+                | Conv::Real(nullable)
+                | Conv::Bool(nullable)
+                | Conv::Big(nullable),
+                Value::Null,
+            ) => *nullable,
+            (_, Value::Null) => true,
+            (Conv::Array(..), Value::Array(_))
+            | (Conv::Map(..), Value::Map(_))
+            | (Conv::Set(..), Value::Set(_)) => !self.s.ctx.v(5),
+            (Conv::Instance(_, c), Value::Instance(i)) => {
+                i.class.is_subclass_of(&self.s.classes[*c])
+            }
+            _ => false,
+        }
     }
 
     /// `STACKOVERFLOW` (under a reflective call the reference's JVM error escapes its
