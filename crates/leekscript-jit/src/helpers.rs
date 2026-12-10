@@ -9,6 +9,7 @@
 //! `1` after recording the error in the body (shims answering a question return `0`/`1` and
 //! `2` for an error).
 
+use leekscript_host::FnId;
 use leekscript_runtime::{RuntimeError, operators};
 use leekscript_vm::ir::{Callee, Conv, Expr, Place, Stmt};
 use leekscript_vm::{Body, NO_TEMP, Operand, Step, TAG_BOOL, TAG_INT, TAG_REAL};
@@ -466,12 +467,9 @@ pub(crate) extern "C" fn h_call_system(b: *mut u8, callee: i64, t0: i64, n: i64,
 }
 
 /// `f(…)` of a host function by name (`callee` a `Callee::Host`).
-pub(crate) extern "C" fn h_call_host(b: *mut u8, callee: i64, t0: i64, n: i64, dst: i64) -> i32 {
+pub(crate) extern "C" fn h_call_host(b: *mut u8, id: i64, t0: i64, n: i64, dst: i64) -> i32 {
     with_body(b, |b| {
-        let r = match node::<Callee>(callee) {
-            Callee::Host(id) => b.call_host(*id, temp(t0), n as u32, temp(dst)),
-            _ => Ok(()),
-        };
+        let r = b.call_host(FnId(id as u32), temp(t0), n as u32, temp(dst));
         tagged(b, r)
     })
 }
