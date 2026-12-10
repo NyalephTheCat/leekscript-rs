@@ -161,6 +161,28 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
         self.temps.as_mut_ptr()
     }
 
+    /// The address of the first global (valid for the run: the globals are never resized).
+    pub fn globals_ptr(&mut self) -> *mut Value {
+        self.vm.s.globals.as_mut_ptr()
+    }
+
+    /// The address of the first class value, by user class index (valid for the run: the
+    /// classes are all built before any code runs).
+    pub fn classes_ptr(&self) -> *const Rc<ClassDef> {
+        self.vm.s.classes.as_ptr()
+    }
+
+    /// The declaring class and index of static field `name` of class `c` when a read
+    /// `C.name` from the running code finds it (it exists and is visible); nothing is
+    /// charged or logged.
+    pub fn static_slot(&mut self, c: ClassIdx, name: &str) -> Option<(ClassIdx, usize)> {
+        let (dc, j) = self.vm.static_field(c, name)?;
+        let vis = self.vm.prog.classes[dc].static_fields[j].visibility;
+        self.vm
+            .visible(dc, vis, self.frame.class)
+            .then_some((dc, j))
+    }
+
     /// The address of `this` in the activation record (valid until the body ends).
     pub fn this_ptr(&self) -> *const Value {
         std::ptr::from_ref(&self.frame.this)
@@ -273,8 +295,17 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
     }
 
     /// Moves temporary `t` back into frame slot `slot` (at the end of the body, so that the
-    /// value is dropped with the frame as in the interpreter).
+    /// value is dropped with the frame as in the interpreter). A scalar or null is left where
+    /// it is: dropping it does nothing, and the frame slot of a value the backend keeps is
+    /// not used otherwise.
     pub fn restore_slot(&mut self, slot: usize, t: u32) {
+        if self
+            .temps
+            .get(t as usize)
+            .is_none_or(|v| v.tag() < Value::TAG_BIG)
+        {
+            return;
+        }
         let v = self.take(t);
         match std::mem::replace(&mut self.frame.slots[slot], Slot::Val(v)) {
             Slot::Val(old) => discard(old),
@@ -685,8 +716,9 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
         dst: u32,
     ) -> Result<(), RuntimeError> {
         // Calls by name take their arguments in place (no argument buffer): library and host
-        // functions read them, user functions move them into their frame; what is left is
-        // dropped after the call, last first, as the interpreter drops its buffer.
+        // functions read them, user functions and methods of `this` move them into their
+        // frame; what is left is dropped after the call, last first, as the interpreter drops
+        // its buffer.
         let range = t0 as usize..(t0 + n) as usize;
         let r = match callee {
             Callee::System(def) | Callee::Namespace(def) if range.end <= self.temps.len() => {
@@ -696,6 +728,25 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
             }
             Callee::Host(id) if range.end <= self.temps.len() => {
                 let r = self.vm.call_host(*id, &self.temps[range.clone()]);
+                self.drop_args(range);
+                r
+            }
+            Callee::ThisMethod(c, name) if range.end <= self.temps.len() => {
+                let target = self.vm.this_method(&self.frame.this, *c, name, n as usize);
+                let r = match target {
+                    Some((func, this, dc)) => {
+                        let env = self.vm.s.no_env.clone();
+                        self.vm.invoke_from(
+                            func,
+                            &mut self.temps[range.clone()],
+                            this,
+                            Some(dc),
+                            env,
+                            true,
+                        )
+                    }
+                    None => Ok(Value::Null),
+                };
                 self.drop_args(range);
                 r
             }
