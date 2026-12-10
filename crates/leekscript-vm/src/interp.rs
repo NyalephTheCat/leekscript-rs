@@ -4616,7 +4616,11 @@ impl<'p, 'h> Vm<'p, 'h> {
         }
         for (pi, p) in func.params.iter().enumerate() {
             let v = std::mem::take(&mut args[pi]);
-            let v = if direct {
+            // A value the conversion keeps as it is skips it.
+            let accept = lay.param_accept[pi];
+            let v = if accept == backend::ACCEPT_ANY || accept == v.tag() {
+                v
+            } else if direct {
                 self.convert_at(v, &p.conv, pi as i64)?
             } else {
                 self.cast_arg(v, &p.conv, pi as i64)?
@@ -4654,6 +4658,11 @@ impl<'p, 'h> Vm<'p, 'h> {
         self.s.depth -= 1;
         let out = match r {
             Err(e) => Err(e),
+            Ok(Flow::Return(v))
+                if lay.ret_accept == backend::ACCEPT_ANY || lay.ret_accept == v.tag() =>
+            {
+                Ok(v)
+            }
             Ok(Flow::Return(v)) => self.convert(v, &func.ret),
             Ok(_) => {
                 let d = func.ret_default.clone();

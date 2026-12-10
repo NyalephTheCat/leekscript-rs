@@ -61,6 +61,25 @@ pub trait Backend {
     fn run(&self, func: FuncIdx, body: &mut Body<'_, '_, '_>) -> Result<Exit, RuntimeError>;
 }
 
+/// [`BodyLayout`]: a conversion keeps any value.
+pub(crate) const ACCEPT_ANY: u8 = 0xFF;
+/// [`BodyLayout`]: no tag is known to be kept as it is by a conversion.
+pub(crate) const ACCEPT_NONE: u8 = 0xFE;
+
+/// The tag of the values `conv` keeps as they are, without deciding anything else
+/// ([`Vm::convert_at`]'s inline cases).
+fn accepted_tag(conv: &Conv) -> u8 {
+    match conv {
+        Conv::None => ACCEPT_ANY,
+        Conv::Int(_) => Value::TAG_INT,
+        Conv::Real(_) => Value::TAG_REAL,
+        Conv::Bool(_) => Value::TAG_BOOL,
+        Conv::Str(_) => Value::TAG_STR,
+        Conv::Function(_) => Value::TAG_FUNCTION,
+        _ => ACCEPT_NONE,
+    }
+}
+
 /// What the interpreter needs to know to call a compiled body: its value temporaries and
 /// `for … in` walks, where it reads its parameters, which of its locals it keeps in
 /// temporaries and how much of the frame it uses.
@@ -75,6 +94,11 @@ pub struct BodyLayout {
     iters: u32,
     /// Per parameter, the temporary the body reads it from ([`NO_TEMP`]: its frame slot).
     pub(crate) param_temps: Vec<u32>,
+    /// Per parameter, the tag of the values its conversion keeps as they are ([`ACCEPT_ANY`]:
+    /// any value, [`ACCEPT_NONE`]: to be decided by the conversion).
+    pub(crate) param_accept: Vec<u8>,
+    /// The same for the conversion of the returned value.
+    pub(crate) ret_accept: u8,
     /// The dynamic slots held by the first `keep` temporaries.
     pub(crate) keep: u32,
     /// The other dynamic slots and their temporaries (moved into the frame at the end).
@@ -120,6 +144,8 @@ impl BodyLayout {
         BodyLayout {
             temps,
             iters,
+            param_accept: func.params.iter().map(|p| accepted_tag(&p.conv)).collect(),
+            ret_accept: accepted_tag(&func.ret),
             param_temps,
             keep: keep as u32,
             restore,
