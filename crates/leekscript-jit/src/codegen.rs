@@ -1542,6 +1542,8 @@ impl<'a, 'b> Gen<'a, 'b> {
             let yes = g.b.create_block();
             let no = g.b.create_block();
             let merge = g.b.create_block();
+            // Freeing is the rare case: out of the straight-line code.
+            g.b.set_cold_block(yes);
             g.b.ins().brif(last, yes, &[], no, &[]);
             g.enter(yes);
             g.call_vals(H::Drop, &[t]);
