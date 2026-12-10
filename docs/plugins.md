@@ -168,6 +168,13 @@ plugin takes **0.6 ms** where compiling the source takes 4.7 ms and compiling it
 194 ms more (building the plugin: 219 ms, once); fights run at the JIT's speed (20 fights:
 interpreter 92.7 s, JIT 37.8 s, plugin 38.1 s).
 
+Compiled code spends most of its time in the runtime it calls (calls, member and element
+reads, conversions, copies and drops of values), so the interpreter's costs are the plugin's
+too. Cutting them (2026-12-10: no allocation per call, inline scalar copies, drops and
+conversions, cached field and static lookups) made 8-fight sets 1.10–1.13× faster with verdant
+and 1.27× with sprout in JIT and plugin modes, 1.24–1.28× in the interpreter; details in the
+fight generator's `docs/performance.md`.
+
 ## Platforms
 
 | Platform | Status |
