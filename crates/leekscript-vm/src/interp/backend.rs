@@ -181,6 +181,10 @@ pub struct Body<'a, 'p, 'h> {
     error: Option<RuntimeError>,
 }
 
+/// The offset of the returned value in a [`Body`]: compiled code stores the value of a
+/// `return` there in place when none is stored yet.
+pub const BODY_RET_OFFSET: usize = std::mem::offset_of!(Body<'static, 'static, 'static>, ret);
+
 impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
     /// A body on `frame` with the buffers `temps` (`used` of them in use, null) and `iters`.
     pub(crate) fn with(
@@ -236,17 +240,20 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
     /// The address of the first value temporary (after [`Body::reserve`], valid until the
     /// body ends: the temporaries are not reallocated meanwhile). Compiled code reads and
     /// writes temporaries in place through it ([`Value`]'s layout is fixed).
+    #[inline]
     pub fn temps_ptr(&mut self) -> *mut Value {
         self.temps.as_mut_ptr()
     }
 
     /// The address of the first global (valid for the run: the globals are never resized).
+    #[inline]
     pub fn globals_ptr(&mut self) -> *mut Value {
         self.vm.s.globals.as_mut_ptr()
     }
 
     /// The address of the first class value, by user class index (valid for the run: the
     /// classes are all built before any code runs).
+    #[inline]
     pub fn classes_ptr(&self) -> *const Rc<ClassDef> {
         self.vm.s.classes.as_ptr()
     }
@@ -265,16 +272,19 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
     /// The address of the statement positions of the running frames (file, line), the last
     /// one being the running body's ([`Body::line`] sets it): valid for the run, its buffer
     /// may move when a call pushes a position.
+    #[inline]
     pub fn lines_ptr(&mut self) -> *mut Vec<(u32, u32)> {
         &raw mut self.vm.s.lines
     }
 
     /// The address of `this` in the activation record (valid until the body ends).
+    #[inline]
     pub fn this_ptr(&self) -> *const Value {
         std::ptr::from_ref(&self.frame.this)
     }
 
     /// The class the running code belongs to (the reading class of member accesses).
+    #[inline]
     pub fn class(&self) -> Option<ClassIdx> {
         self.frame.class
     }
@@ -307,6 +317,7 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
     }
 
     /// The operation counter (for its [`leekscript_runtime::Ops::raw_parts`]).
+    #[inline]
     pub fn ops(&self) -> &leekscript_runtime::Ops {
         &self.vm.s.ctx.ops
     }

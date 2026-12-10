@@ -75,8 +75,8 @@ mod lower;
 
 pub use host::{HostFunctions, HostVm, NoHost, arg, array, array_v4, int_arg, map, string};
 pub use interp::backend::{
-    Backend, Body, BodyLayout, Exit, MemberCache, NO_TEMP, Operand, Step, TAG_BOOL, TAG_INT,
-    TAG_NULL, TAG_REAL, TAG_REF,
+    BODY_RET_OFFSET, Backend, Body, BodyLayout, Exit, MemberCache, NO_TEMP, Operand, Step,
+    TAG_BOOL, TAG_INT, TAG_NULL, TAG_REAL, TAG_REF,
 };
 
 use interp::{Vm, VmState};

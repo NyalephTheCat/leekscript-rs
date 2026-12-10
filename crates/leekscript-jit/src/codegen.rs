@@ -1594,6 +1594,47 @@ impl<'a, 'b> Gen<'a, 'b> {
         self.b.ins().store(flags, w2, da, native::PAYLOAD + 8);
     }
 
+    /// Stores the returned value, moved from temporary `t`: in place when the body holds
+    /// none yet (it is null), else through the helper.
+    fn n_ret(&mut self, t: u32) {
+        if self.lay.is_none() {
+            self.call(H::Ret, &[i64::from(t)]);
+            return;
+        }
+        let flags = MemFlagsData::trusted();
+        let ra = self.ctx_word(native::CTX_RET);
+        let rt = self.tag_at(ra);
+        let empty = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, rt, i64::from(LsValue::TAG_NULL));
+        let fast = self.b.create_block();
+        let slow = self.b.create_block();
+        let merge = self.b.create_block();
+        self.b.ins().brif(empty, fast, &[], slow, &[]);
+        let dirty = self.line_dirty;
+        self.enter(fast);
+        let sa = self.temp_addr_of(t);
+        let w0 = self.b.ins().load(types::I64, flags, sa, 0);
+        let w1 = self.b.ins().load(types::I64, flags, sa, native::PAYLOAD);
+        let w2 = self
+            .b
+            .ins()
+            .load(types::I64, flags, sa, native::PAYLOAD + 8);
+        let z = self.b.ins().iconst(types::I8, 0);
+        self.b.ins().store(flags, z, sa, 0);
+        self.b.ins().store(flags, w0, ra, 0);
+        self.b.ins().store(flags, w1, ra, native::PAYLOAD);
+        self.b.ins().store(flags, w2, ra, native::PAYLOAD + 8);
+        self.jump(merge);
+        self.enter(slow);
+        self.line_dirty = dirty;
+        self.call(H::Ret, &[i64::from(t)]);
+        self.jump(merge);
+        self.enter(merge);
+        self.line_dirty |= dirty;
+    }
+
     /// Copies temporary `src` into `dst` (what `dst` held dropped).
     fn n_clone(&mut self, src: u32, dst: u32) {
         let Some(lay) = self.lay else {
@@ -2163,7 +2204,7 @@ impl<'a, 'b> Gen<'a, 'b> {
                 if *cost > 0 {
                     self.charge(*cost);
                 }
-                self.call(H::Ret, &[i64::from(t)]);
+                self.n_ret(t);
                 self.jump(self.ret_block);
                 self.dead();
             }
@@ -2233,7 +2274,7 @@ impl<'a, 'b> Gen<'a, 'b> {
                 if let Some(e) = e {
                     let t = self.alloc(1);
                     self.value(e, t);
-                    self.call(H::Ret, &[i64::from(t)]);
+                    self.n_ret(t);
                 }
                 self.jump(self.ret_block);
                 self.dead();
@@ -2255,7 +2296,7 @@ impl<'a, 'b> Gen<'a, 'b> {
                         let no = self.b.create_block();
                         self.b.ins().brif(c, yes, &[], no, &[]);
                         self.enter(yes);
-                        self.call(H::Ret, &[i64::from(t)]);
+                        self.n_ret(t);
                         self.jump(self.ret_block);
                         self.enter(no);
                         self.n_drop(t);

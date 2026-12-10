@@ -273,10 +273,13 @@ pub struct NativeCtx {
     pub classes: *const Rc<ClassDef>,
     /// [`leekscript_vm::Body::lines_ptr`].
     pub lines: *mut Vec<(u32, u32)>,
+    /// The body's returned value ([`leekscript_vm::BODY_RET_OFFSET`]).
+    pub ret: *mut Value,
 }
 
 impl NativeCtx {
     /// The context of `body` (after its temporaries were reserved).
+    #[inline]
     pub fn of(body: &mut leekscript_vm::Body<'_, '_, '_>) -> NativeCtx {
         NativeCtx {
             temps: body.temps_ptr(),
@@ -285,6 +288,10 @@ impl NativeCtx {
             globals: body.globals_ptr(),
             classes: body.classes_ptr(),
             lines: body.lines_ptr(),
+            ret: std::ptr::from_mut(body)
+                .cast::<u8>()
+                .wrapping_add(leekscript_vm::BODY_RET_OFFSET)
+                .cast::<Value>(),
         }
     }
 }
@@ -296,6 +303,7 @@ pub(crate) const CTX_CLASS: i32 = 16;
 pub(crate) const CTX_GLOBALS: i32 = 24;
 pub(crate) const CTX_CLASSES: i32 = 32;
 pub(crate) const CTX_LINES: i32 = 40;
+pub(crate) const CTX_RET: i32 = 48;
 
 /// The inline cache of a field read (`o.name`, or `name` alone for a field of `this`): the
 /// class of the last instance read (the word its `Rc` holds, kept alive by `keep` so that the
