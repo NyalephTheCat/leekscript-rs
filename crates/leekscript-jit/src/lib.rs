@@ -5,7 +5,10 @@
 //! The JIT compiles the lowered [`ir`](leekscript_vm::ir) of each function body to native code
 //! and plugs into an [`Ai`] as its [`Backend`]: the interpreter keeps performing calls (entry
 //! charges, argument conversions, call depth and `STACKOVERFLOW`, traces) and the backend runs
-//! the bodies. Within a body:
+//! the bodies. A call into a compiled body takes a short path: each body's [`BodyLayout`]
+//! tells the interpreter where it reads its parameters (bound straight into its temporaries,
+//! conversions skipped for values they keep as they are), how many frame slots it uses and
+//! which locals it keeps itself (dropped with the frame). Within a body:
 //!
 //! * native: control flow, the static operation charges (inline add and limit check where the
 //!   interpreter checks), statement positions, locals proven to always hold an integer, a real
@@ -15,16 +18,18 @@
 //! * in place, on the runtime's values (their layout measured once and checked; reference
 //!   counts updated as clones and drops would, the last reference always dropped by a
 //!   helper): the value temporaries (storing scalars, moves, copies, drops, parameters,
-//!   results of helpers), instance field reads through a per-site inline cache (`o.name` and
-//!   fields of `this`), array element reads with an integer key in range, global, static
-//!   field and `this` reads, walks of arrays in `for … in`, and the recorded statement
-//!   position; their other cases go through the helpers;
+//!   results of helpers, the returned value), instance field reads and writes through a
+//!   per-site inline cache (`o.name` and fields of `this`), array element reads with an
+//!   integer key in range, global, static field and `this` reads, walks of arrays in
+//!   `for … in`, the recorded statement position, and the library's `abs`, `min` and `max` on
+//!   numbers and `count` on an array; their other cases go through the helpers;
 //! * through runtime helpers, one IR node at a time: everything else (other member and
 //!   element accesses, calls, conversions, literals, stores into the frame, globals and
 //!   objects, other `for … in` walks, non-numeric operators): the interpreter's own
 //!   operations on value temporaries that drop their values exactly when the interpreter
 //!   does, so results, charges and RAM accounting are the same; calls by name of library,
-//!   host and user functions and of methods take their arguments in place;
+//!   host and user functions and of methods take their arguments in place, through one
+//!   helper per kind of callee, methods through a per-site cache of the method found;
 //! * handed whole to the interpreter: the few constructs not compiled (`switch`, `match`,
 //!   closure creation, string templates, slices, set and interval literals, `??=`, captured
 //!   declarations).

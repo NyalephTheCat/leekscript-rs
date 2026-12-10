@@ -199,7 +199,10 @@ conversions, cached field and static lookups) made 8-fight sets 1.10–1.13× fa
 and 1.27× with sprout in JIT and plugin modes, 1.24–1.28× in the interpreter. Then the code
 itself took over the common cases in place (values in place, above): 28–38 % fewer
 instructions and 1.29–1.72× fewer cycles on the same sets (sprout's deployed version),
-plugins gaining the most; details in the fight generator's `docs/performance.md`.
+plugins gaining the most. Then the calls (2026-12-10: parameters bound in place into compiled
+bodies, one helper per kind of callee, method caches per call site, returned values, field
+writes and `abs` / `min` / `max` / `count` in place): 13–21 % fewer instructions, 1.13–1.29×
+fewer cycles; details in the fight generator's `docs/performance.md`.
 
 ## Platforms
 

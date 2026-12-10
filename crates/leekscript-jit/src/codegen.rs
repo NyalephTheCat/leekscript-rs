@@ -18,8 +18,9 @@
 //! Native: control flow, the static charges (inline add to the counter and limit check where
 //! the interpreter checks), the statement position, scalar and dynamic slots, the integer,
 //! real and boolean operators and comparisons whenever the operands' tags are scalar,
-//! truthiness, `null` tests; with the runtime layout ([`crate::native`]), the value
-//! temporaries and the common cases of field, element, global, static and `this` reads and of
+//! truthiness, `null` tests, `abs` / `min` / `max` on numbers; with the runtime layout
+//! ([`crate::native`]), the value temporaries, the returned value, `count` on arrays and the
+//! common cases of field writes, of field, element, global, static and `this` reads and of
 //! array walks, in place. Through helpers, one node at a time: everything else (the
 //! interpreter's own operations on value temporaries). Handed whole to the interpreter: the
 //! nodes of [`crate::analysis::expr_fallback`] and [`crate::analysis::stmt_fallback`].
@@ -452,7 +453,7 @@ pub(crate) struct Layout {
     pub(crate) iters: u32,
     /// Dynamic slots and the temporary holding each one's non-scalar value.
     pub(crate) dyn_slots: Vec<(usize, u32)>,
-    /// Parameters moved from the frame into temporaries before the body runs.
+    /// Parameters the body reads from temporaries (bound there by the call).
     pub(crate) params: Vec<(usize, u32)>,
     /// Frame slots the code (and the nodes it hands to the interpreter) uses: the first ones.
     pub(crate) frame_slots: usize,

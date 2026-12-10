@@ -263,7 +263,7 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
         })
     }
 
-    /// The address of the first value temporary (after [`Body::reserve`], valid until the
+    /// The address of the first value temporary (reserved for the body's [`BodyLayout`], valid until the
     /// body ends: the temporaries are not reallocated meanwhile). Compiled code reads and
     /// writes temporaries in place through it ([`Value`]'s layout is fixed).
     #[inline]
@@ -344,7 +344,7 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
 
     /// For a write `o.name = v` (`Place::Member`, the object in temporary `to`) or
     /// `name = v` (`Place::ThisField`): the instance's class, the field's layout index and
-    /// the tag of the values its conversion keeps as they are ([`ACCEPT_ANY`]: any), when
+    /// the tag of the values its conversion keeps as they are (`0xFF`: any), when
     /// the write is a plain store (a field found, and for `o.name` writable from the running
     /// code: not final, visible). The object is left in place; nothing is charged or logged.
     pub fn field_write_slot(&mut self, p: &Place, to: u32) -> Option<(Rc<ClassDef>, usize, u8)> {
@@ -964,7 +964,7 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
     }
 
     /// `m(…)` inside class `c` (method of `this` or static method), as [`Body::call_user`].
-    /// `site` is the call site's cache ([`Vm::this_method_at`]).
+    /// `site` is the call site's cache (the class of `this` and the method found).
     pub fn call_this_method(
         &mut self,
         c: ClassIdx,
