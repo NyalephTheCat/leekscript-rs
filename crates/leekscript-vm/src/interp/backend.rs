@@ -266,8 +266,8 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
                 *w = (ForIter::Done, Value::Null);
             }
         }
-        if error.is_some() {
-            drop(error);
+        if let Some(e) = error {
+            drop(e);
         }
         ret
     }
@@ -432,6 +432,8 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
         if let Some(slot) = self.temps.get_mut(dst as usize) {
             // Temporaries are null when free: only drop when that does not hold.
             discard(std::mem::replace(slot, v));
+        } else {
+            discard(v);
         }
     }
 

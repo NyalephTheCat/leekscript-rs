@@ -299,16 +299,15 @@ fn member_name<'a>(p: &'a Place, k: &Value) -> std::borrow::Cow<'a, str> {
 
 /// Drops `v`, without a call for a scalar (null, boolean, integer, real: nothing to drop).
 /// The values of the hot paths are mostly scalars, and the out-of-line drop of a `Value`
-/// (a jump on its kind) is then pure overhead.
+/// (a jump on its kind) is then pure overhead; an instance or an array only has its count
+/// decremented inline (freed out of line).
 #[inline(always)]
 pub(crate) fn discard(v: Value) {
-    if matches!(
-        v,
-        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Real(_)
-    ) {
-        std::mem::forget(v);
-    } else {
-        drop(v);
+    match v {
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Real(_) => std::mem::forget(v),
+        Value::Instance(i) => drop(i),
+        Value::Array(a) => drop(a),
+        _ => drop(v),
     }
 }
 
@@ -468,11 +467,22 @@ impl<'p, 'h> Vm<'p, 'h> {
     /// Drops a frame as dropping it would (its slots, then its environment and `this`),
     /// keeping its slot buffer for the next frames.
     #[inline]
-    fn free_frame(&mut self, mut frame: Frame) {
-        clear_slots(&mut frame.slots);
-        if frame.slots.capacity() != 0 && self.s.slot_pool.len() < POOL_MAX {
-            self.s.slot_pool.push(std::mem::take(&mut frame.slots));
+    fn free_frame(&mut self, frame: Frame) {
+        let Frame {
+            mut slots,
+            env,
+            this,
+            ..
+        } = frame;
+        clear_slots(&mut slots);
+        if slots.capacity() == 0 {
+            // Nothing allocated: nothing to free.
+            std::mem::forget(slots);
+        } else if self.s.slot_pool.len() < POOL_MAX {
+            self.s.slot_pool.push(slots);
         }
+        drop(env);
+        discard(this);
     }
 
     /// An empty argument buffer for `n` arguments, taken from the pool.
@@ -4792,7 +4802,10 @@ impl<'p, 'h> Vm<'p, 'h> {
                 } else {
                     self.convert_param(fi, pi, v, direct)?
                 };
-                temps[lay.param_temps[pi] as usize] = v;
+                discard(std::mem::replace(
+                    &mut temps[lay.param_temps[pi] as usize],
+                    v,
+                ));
             }
         } else {
             self.bind_params(fi, lay, args, &mut frame, &mut temps, direct)?;
@@ -4840,8 +4853,8 @@ impl<'p, 'h> Vm<'p, 'h> {
                 slots, env, this, ..
             } = frame;
             std::mem::forget(slots);
-            discard(this);
             drop(env);
+            discard(this);
         } else {
             self.free_frame(frame);
         }
