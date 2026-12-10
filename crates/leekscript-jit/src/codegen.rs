@@ -2421,11 +2421,29 @@ impl<'a, 'b> Gen<'a, 'b> {
     ) {
         let t = self.alloc(1);
         self.value(iterable, t);
+        // An array is walked in place (live: its length is read at each step, as the
+        // interpreter's walk does); the walk the helper started keeps it alive.
+        let array = self.lay.map(|lay| {
+            let ta = self.temp_addr_of(t);
+            let d = self.tag_at(ta);
+            let is = self
+                .b
+                .ins()
+                .icmp_imm_s(IntCC::Equal, d, i64::from(LsValue::TAG_ARRAY));
+            let p = self
+                .b
+                .ins()
+                .load(types::I64, MemFlagsData::trusted(), ta, native::PAYLOAD);
+            (lay, is, p)
+        });
         let it = self.iters;
         self.iters += 1;
         let go = self.answer(H::IterStart, &[addr(s), i64::from(t), i64::from(it)]);
         let head = self.b.create_block();
         let after = self.b.create_block();
+        let index = self.b.declare_var(types::I64);
+        let zero = self.iconst(0);
+        self.b.def_var(index, zero);
         self.b.ins().brif(go, head, &[], after, &[]);
         let tk = if key.is_some() {
             self.alloc(1)
@@ -2433,17 +2451,68 @@ impl<'a, 'b> Gen<'a, 'b> {
             NO_TEMP
         };
         let tv = self.alloc(1);
+        let vtag_v = self.b.declare_var(types::I32);
+        let vbits_v = self.b.declare_var(types::I64);
+        let ktag_v = self.b.declare_var(types::I32);
+        let kbits_v = self.b.declare_var(types::I64);
         self.join(head);
-        let has = self.answer(H::IterNext, &[i64::from(it), i64::from(tk), i64::from(tv)]);
         let body_blk = self.b.create_block();
         let exit = self.b.create_block();
-        self.b.ins().brif(has, body_blk, &[], exit, &[]);
-        self.enter(body_blk);
+        let helper = self.b.create_block();
+        let dirty = self.line_dirty;
+        if let Some((lay, is, p)) = array {
+            self.cov.native += 1;
+            let nat = self.b.create_block();
+            self.b.ins().brif(is, nat, &[], helper, &[]);
+            self.enter(nat);
+            let flags = MemFlagsData::trusted();
+            let vec = lay.rc_value + lay.array_items;
+            let len = self.b.ins().load(types::I64, flags, p, vec + lay.vec_len);
+            let i = self.b.use_var(index);
+            let has = self.b.ins().icmp(IntCC::SignedLessThan, i, len);
+            let next = self.b.create_block();
+            self.b.ins().brif(has, next, &[], exit, &[]);
+            self.enter(next);
+            let buf = self.b.ins().load(types::I64, flags, p, vec + lay.vec_ptr);
+            let off = self.b.ins().imul_imm_s(i, native::VALUE_SIZE);
+            let src = self.b.ins().iadd(buf, off);
+            let (vt, vb) = self.copy_into(lay, src, tv);
+            let kt = self.tag_const(TAG_INT);
+            if tk != NO_TEMP {
+                self.n_box(tk, kt, i);
+            }
+            let i1 = self.b.ins().iadd_imm_s(i, 1);
+            self.b.def_var(index, i1);
+            self.b.def_var(vtag_v, vt);
+            self.b.def_var(vbits_v, vb);
+            self.b.def_var(ktag_v, kt);
+            self.b.def_var(kbits_v, i);
+            self.jump(body_blk);
+        } else {
+            self.jump(helper);
+        }
+        self.enter(helper);
+        self.line_dirty = dirty;
+        let has = self.answer(H::IterNext, &[i64::from(it), i64::from(tk), i64::from(tv)]);
+        let got = self.b.create_block();
+        self.b.ins().brif(has, got, &[], exit, &[]);
+        self.enter(got);
+        let vt = self.call_out_tag(0);
+        let vb = self.out_load(1);
+        let kt = self.call_out_tag(2);
+        let kb = self.out_load(3);
+        self.b.def_var(vtag_v, vt);
+        self.b.def_var(vbits_v, vb);
+        self.b.def_var(ktag_v, kt);
+        self.b.def_var(kbits_v, kb);
+        self.jump(body_blk);
+        self.b.seal_block(body_blk);
+        self.join(body_blk);
         self.charge(elem_cost);
-        let vtag = self.call_out_tag(0);
-        let vbits = self.out_load(1);
-        let ktag = self.call_out_tag(2);
-        let kbits = self.out_load(3);
+        let vtag = self.b.use_var(vtag_v);
+        let vbits = self.b.use_var(vbits_v);
+        let ktag = self.b.use_var(ktag_v);
+        let kbits = self.b.use_var(kbits_v);
         if let Some(k) = key {
             let cv = CV::D {
                 tag: ktag,
