@@ -199,8 +199,9 @@ pub(crate) struct VmState {
     method_cache: Vec<Option<MethodEntry>>,
 }
 
-/// An entry of [`VmState::method_cache`].
-type MethodEntry = (ClassIdx, usize, bool, ClassIdx, usize);
+/// An entry of [`VmState::method_cache`]: class, argument count, static, declaring class,
+/// the method's index there, and the address and length of the name searched.
+type MethodEntry = (ClassIdx, usize, bool, ClassIdx, usize, usize, usize);
 
 /// Entries of [`VmState::method_cache`].
 const METHOD_CACHE: usize = 256;
@@ -562,6 +563,19 @@ impl<'p, 'h> Vm<'p, 'h> {
         n: usize,
         is_static: bool,
     ) -> Option<(ClassIdx, &'p MethodDef)> {
+        self.find_method_in(class, name, n, is_static, false)
+    }
+
+    /// [`Vm::find_method`]; `stable`: `name` is a string of the program (a call site's),
+    /// alive and unchanged for the whole run, so that the cache can recognise it by address.
+    fn find_method_in(
+        &mut self,
+        class: ClassIdx,
+        name: &str,
+        n: usize,
+        is_static: bool,
+        stable: bool,
+    ) -> Option<(ClassIdx, &'p MethodDef)> {
         let prog: &'p Program = self.prog;
         let list = |c: ClassIdx| -> &'p [MethodDef] {
             if is_static {
@@ -570,19 +584,25 @@ impl<'p, 'h> Vm<'p, 'h> {
                 &prog.classes[c].methods
             }
         };
-        // A small cache by class, name, count and kind: an entry is used only when the
-        // method it found has this name (the search would find it again).
+        // A small cache by class, name, count and kind: an entry is used only for the same
+        // name (compared, or for a string of the program the same string: an entry records
+        // the address of the name only when it is one), whose search would find the method
+        // again.
         let at = ((name.as_ptr() as usize >> 3)
             ^ name.len().wrapping_mul(0x9E37)
             ^ class.wrapping_mul(0x85EB)
             ^ n.wrapping_mul(0xC2B2)
             ^ usize::from(is_static))
             % METHOD_CACHE;
-        if let Some((cc, cn, cs, c, i)) = self.s.method_cache[at]
+        if let Some((cc, cn, cs, c, i, np, nl)) = self.s.method_cache[at]
             && cc == class
             && cn == n
             && cs == is_static
-            && list(c)[i].name == name
+            && if stable {
+                np == name.as_ptr() as usize && nl == name.len()
+            } else {
+                list(c)[i].name == name
+            }
         {
             return Some((c, &list(c)[i]));
         }
@@ -591,7 +611,15 @@ impl<'p, 'h> Vm<'p, 'h> {
                 .iter()
                 .position(|m| m.name == name && m.min <= n && n <= m.max)
             {
-                self.s.method_cache[at] = Some((class, n, is_static, c, i));
+                self.s.method_cache[at] = Some((
+                    class,
+                    n,
+                    is_static,
+                    c,
+                    i,
+                    if stable { name.as_ptr() as usize } else { 0 },
+                    name.len(),
+                ));
                 return Some((c, &list(c)[i]));
             }
         }
@@ -3861,7 +3889,7 @@ impl<'p, 'h> Vm<'p, 'h> {
             return None;
         };
         let ci = Self::class_idx(&inst.class)?;
-        let (dc, m) = self.find_method(ci, name, args.len(), false)?;
+        let (dc, m) = self.find_method_in(ci, name, args.len(), false, true)?;
         self.s.static_method = resolved;
         self.s.reflective += usize::from(dynamic);
         let r = if self.visible(dc, m.visibility, from) {
@@ -3900,14 +3928,14 @@ impl<'p, 'h> Vm<'p, 'h> {
     ) -> Option<(FuncIdx, Value, ClassIdx)> {
         if let Value::Instance(inst) = this
             && let Some(ci) = Self::class_idx(&inst.class)
-            && let Some((dc, m)) = self.find_method(ci, name, n, false)
+            && let Some((dc, m)) = self.find_method_in(ci, name, n, false, true)
         {
             return Some((m.func, this.clone(), dc));
         }
-        if let Some((dc, m)) = self.find_method(c, name, n, true) {
+        if let Some((dc, m)) = self.find_method_in(c, name, n, true, true) {
             return Some((m.func, Value::Null, dc));
         }
-        if let Some((dc, m)) = self.find_method(c, name, n, false) {
+        if let Some((dc, m)) = self.find_method_in(c, name, n, false, true) {
             return Some((m.func, this.clone(), dc));
         }
         None
