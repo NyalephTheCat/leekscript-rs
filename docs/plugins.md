@@ -194,8 +194,10 @@ Compiled code spends most of its time in the runtime it calls (calls, member and
 reads, conversions, copies and drops of values), so the interpreter's costs are the plugin's
 too. Cutting them (2026-12-10: no allocation per call, inline scalar copies, drops and
 conversions, cached field and static lookups) made 8-fight sets 1.10–1.13× faster with verdant
-and 1.27× with sprout in JIT and plugin modes, 1.24–1.28× in the interpreter; details in the
-fight generator's `docs/performance.md`.
+and 1.27× with sprout in JIT and plugin modes, 1.24–1.28× in the interpreter. Then the code
+itself took over the common cases in place (values in place, above): 28–38 % fewer
+instructions and 1.29–1.72× fewer cycles on the same sets (sprout's deployed version),
+plugins gaining the most; details in the fight generator's `docs/performance.md`.
 
 ## Platforms
 

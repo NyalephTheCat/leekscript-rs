@@ -12,14 +12,19 @@
 //!   or a boolean (in registers), other plain locals as a run-time tag and 64 bits (only
 //!   non-scalar values live in a value temporary), and the arithmetic, comparisons, `null`
 //!   tests and truthiness whenever the operands' tags are scalar;
-//! * in place, on the runtime's values (layout measured once): instance field
-//!   reads through a per-site inline cache, array element reads with an integer key in range;
-//!   their other cases go through the helpers;
-//! * through runtime helpers, one IR node at a time: everything else (other member and element
-//!   accesses, calls, conversions, literals,
-//!   stores into the frame, globals and objects, `for … in` walks, non-numeric operators): the
-//!   interpreter's own operations on value temporaries that drop their values exactly when the
-//!   interpreter does, so results, charges and RAM accounting are the same;
+//! * in place, on the runtime's values (their layout measured once and checked; reference
+//!   counts updated as clones and drops would, the last reference always dropped by a
+//!   helper): the value temporaries (storing scalars, moves, copies, drops, parameters,
+//!   results of helpers), instance field reads through a per-site inline cache (`o.name` and
+//!   fields of `this`), array element reads with an integer key in range, global, static
+//!   field and `this` reads, walks of arrays in `for … in`, and the recorded statement
+//!   position; their other cases go through the helpers;
+//! * through runtime helpers, one IR node at a time: everything else (other member and
+//!   element accesses, calls, conversions, literals, stores into the frame, globals and
+//!   objects, other `for … in` walks, non-numeric operators): the interpreter's own
+//!   operations on value temporaries that drop their values exactly when the interpreter
+//!   does, so results, charges and RAM accounting are the same; calls by name of library,
+//!   host and user functions and of methods take their arguments in place;
 //! * handed whole to the interpreter: the few constructs not compiled (`switch`, `match`,
 //!   closure creation, string templates, slices, set and interval literals, `??=`, captured
 //!   declarations).

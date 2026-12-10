@@ -18,7 +18,9 @@
 //! Native: control flow, the static charges (inline add to the counter and limit check where
 //! the interpreter checks), the statement position, scalar and dynamic slots, the integer,
 //! real and boolean operators and comparisons whenever the operands' tags are scalar,
-//! truthiness, `null` tests. Through helpers, one node at a time: everything else (the
+//! truthiness, `null` tests; with the runtime layout ([`crate::native`]), the value
+//! temporaries and the common cases of field, element, global, static and `this` reads and of
+//! array walks, in place. Through helpers, one node at a time: everything else (the
 //! interpreter's own operations on value temporaries). Handed whole to the interpreter: the
 //! nodes of [`crate::analysis::expr_fallback`] and [`crate::analysis::stmt_fallback`].
 
