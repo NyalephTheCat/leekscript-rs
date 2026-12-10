@@ -919,6 +919,27 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
             Callee::User(func) if range.end <= self.temps.len() => {
                 return self.call_user(*func, t0, n, dst);
             }
+            Callee::Static(c, name)
+                if range.end <= self.temps.len()
+                    && let Some((func, dc)) =
+                        self.vm
+                            .static_method(*c, name, n as usize, self.frame.class) =>
+            {
+                let env = self.vm.s.no_env.clone();
+                let r = self.vm.invoke_from(
+                    func,
+                    &mut self.temps[range.clone()],
+                    Value::Null,
+                    Some(dc),
+                    env,
+                    true,
+                );
+                // A call that returns moved or dropped every argument.
+                if r.is_err() {
+                    self.drop_args(range);
+                }
+                r
+            }
             _ => {
                 let a = self.take(pre);
                 let b = self.take(pre2);

@@ -4165,6 +4165,20 @@ impl<'p, 'h> Vm<'p, 'h> {
         r
     }
 
+    /// The static method `C.name(…)` (`Callee::Static`) with `n` arguments calls from code of
+    /// class `from` when it is visible there, and its declaring class: what
+    /// [`Vm::call_static`] invokes (`None`: anything else, which it does in full).
+    pub(crate) fn static_method(
+        &mut self,
+        c: ClassIdx,
+        name: &str,
+        n: usize,
+        from: Option<ClassIdx>,
+    ) -> Option<(FuncIdx, ClassIdx)> {
+        let (dc, m) = self.find_method_in(c, name, n, true, true)?;
+        self.visible(dc, m.visibility, from).then_some((m.func, dc))
+    }
+
     fn call_static(
         &mut self,
         c: ClassIdx,
