@@ -851,10 +851,13 @@ impl<'p, 'h> Vm<'p, 'h> {
         }
         match (v, conv) {
             (Value::Array(a), Conv::Array(_, e)) if !e.is_none() => {
-                let items = a.to_vec();
-                self.s.ctx.charge(items.len() as i64)?;
-                for x in &items {
-                    self.check_element(x, e)?;
+                // Element by element, without a copy of the array: checking elements only
+                // charges, nothing changes the array meanwhile.
+                let n = a.len();
+                self.s.ctx.charge(n as i64)?;
+                for i in 0..n {
+                    let x = a.get(i).unwrap_or_default();
+                    self.check_element(&x, e)?;
                 }
             }
             (Value::Set(st), Conv::Set(_, e)) if !e.is_none() => {
