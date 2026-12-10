@@ -183,6 +183,13 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
             .then_some((dc, j))
     }
 
+    /// The address of the statement positions of the running frames (file, line), the last
+    /// one being the running body's ([`Body::line`] sets it): valid for the run, its buffer
+    /// may move when a call pushes a position.
+    pub fn lines_ptr(&mut self) -> *mut Vec<(u32, u32)> {
+        &raw mut self.vm.s.lines
+    }
+
     /// The address of `this` in the activation record (valid until the body ends).
     pub fn this_ptr(&self) -> *const Value {
         std::ptr::from_ref(&self.frame.this)
@@ -730,6 +737,38 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
                 let r = self.vm.call_host(*id, &self.temps[range.clone()]);
                 self.drop_args(range);
                 r
+            }
+            Callee::Method(_, name, resolved, _, dynamic)
+                if range.end <= self.temps.len()
+                    && matches!(self.temps.get(pre as usize), Some(Value::Instance(_))) =>
+            {
+                let o = self.take(pre);
+                let from = self.frame.class;
+                let found = self.vm.instance_method_from(
+                    &o,
+                    name,
+                    *resolved,
+                    *dynamic,
+                    &mut self.temps[range.clone()],
+                    from,
+                );
+                match found {
+                    Some(r) => {
+                        self.drop_args(range);
+                        discard(o);
+                        discard(self.take(pre2));
+                        r
+                    }
+                    None => {
+                        let b = self.take(pre2);
+                        let mut args = self.vm.arg_buffer(n as usize);
+                        for t in t0..t0 + n {
+                            let v = self.take(t);
+                            args.push(v);
+                        }
+                        self.vm.call_dispatch(callee, o, b, args, self.frame)
+                    }
+                }
             }
             Callee::ThisMethod(c, name) if range.end <= self.temps.len() => {
                 let target = self.vm.this_method(&self.frame.this, *c, name, n as usize);

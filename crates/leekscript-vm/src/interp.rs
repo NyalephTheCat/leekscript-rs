@@ -3731,6 +3731,50 @@ impl<'p, 'h> Vm<'p, 'h> {
         }
     }
 
+    /// `o.name(args)` (`Callee::Method`, `resolved` and `dynamic` its flags) when `o` is an
+    /// instance of a user class with a method `name` for that many arguments, the arguments
+    /// in a slice (as [`Vm::invoke_from`]): what dispatching the call and
+    /// [`Vm::call_method`] do; `None` (nothing done) for any other call.
+    pub(crate) fn instance_method_from(
+        &mut self,
+        o: &Value,
+        name: &str,
+        resolved: bool,
+        dynamic: bool,
+        args: &mut [Value],
+        from: Option<ClassIdx>,
+    ) -> Option<R<Value>> {
+        let Value::Instance(inst) = o else {
+            return None;
+        };
+        let ci = Self::class_idx(&inst.class)?;
+        let (dc, m) = self.find_method(ci, name, args.len(), false)?;
+        self.s.static_method = resolved;
+        self.s.reflective += usize::from(dynamic);
+        let r = if self.visible(dc, m.visibility, from) {
+            let env = self.s.no_env.clone();
+            match self.invoke_from(m.func, args, o.clone(), Some(dc), env, true) {
+                Err(e) if dynamic && e.host_exception => {
+                    let params: Vec<Value> =
+                        e.params.iter().map(|p| Value::from(p.as_str())).collect();
+                    log_error(self, e.code, &params).map(|()| Value::Null)
+                }
+                r => r,
+            }
+        } else {
+            let code = if m.visibility == Visibility::Private {
+                ErrorCode::PrivateMethod
+            } else {
+                ErrorCode::ProtectedMethod
+            };
+            // Oracle: the receiver's class, not the declaring one.
+            let cname = Value::from(&*inst.class.name);
+            log_error(self, code, &[cname, Value::from(name)]).map(|()| Value::Null)
+        };
+        self.s.reflective -= usize::from(dynamic);
+        Some(r)
+    }
+
     /// The target of `m(…)` inside class `c` (`Callee::ThisMethod`) with `n` arguments: an
     /// instance method of `this` (virtual), else a static method of the class, else one of
     /// its instance methods; with the `this` it runs with and its declaring class.
