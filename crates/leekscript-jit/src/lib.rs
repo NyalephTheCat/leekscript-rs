@@ -51,8 +51,8 @@ use leekscript_host::HostManifest;
 use leekscript_runtime::RuntimeError;
 use leekscript_vm::ir::{FuncIdx, Program};
 use leekscript_vm::{
-    Ai, AiOptions, Backend, Body, Compiled, Exit, HostFunctions, NoHost, NotCompiled, RunOptions,
-    RunOutcome,
+    Ai, AiOptions, Backend, Body, BodyLayout, Compiled, Exit, HostFunctions, NoHost, NotCompiled,
+    RunOptions, RunOutcome,
 };
 
 mod analysis;
@@ -92,12 +92,7 @@ type Entry = extern "C" fn(*mut u8, *mut i64, *mut i64, *const NativeCtx) -> i32
 /// A compiled body.
 struct CompiledFn {
     entry: *const u8,
-    temps: u32,
-    iters: u32,
-    /// Dynamic slots and their temporaries (moved back to the frame at the end).
-    dyn_slots: Vec<(usize, u32)>,
-    /// Parameters moved from the frame into temporaries before the body runs.
-    params: Vec<(usize, u32)>,
+    layout: BodyLayout,
     /// Inline caches the code refers to (kept alive with it; boxed: their addresses are
     /// baked into the code).
     #[allow(clippy::vec_box)]
@@ -168,13 +163,18 @@ impl JitProgram {
         c.module.finalize_definitions().map_err(codegen::err)?;
         let funcs: Vec<Option<CompiledFn>> = layouts
             .into_iter()
-            .map(|l| {
+            .enumerate()
+            .map(|(fi, l)| {
                 Some(CompiledFn {
                     entry: c.module.get_finalized_function(l.id),
-                    temps: l.temps,
-                    iters: l.iters,
-                    dyn_slots: l.dyn_slots,
-                    params: l.params,
+                    layout: BodyLayout::new(
+                        &program.funcs[fi],
+                        l.temps,
+                        l.iters,
+                        &l.params,
+                        &l.dyn_slots,
+                        l.frame_slots,
+                    ),
                     _caches: l.caches,
                 })
             })
@@ -218,8 +218,11 @@ impl Drop for JitProgram {
 }
 
 impl Backend for JitProgram {
-    fn compiled(&self, func: FuncIdx) -> bool {
-        matches!(self.funcs.get(func), Some(Some(_)))
+    fn layout(&self, func: FuncIdx) -> Option<&BodyLayout> {
+        match self.funcs.get(func) {
+            Some(Some(f)) => Some(&f.layout),
+            _ => None,
+        }
     }
 
     #[allow(unsafe_code)]
@@ -227,10 +230,6 @@ impl Backend for JitProgram {
         let Some(Some(f)) = self.funcs.get(func) else {
             return Err(body.take_error());
         };
-        body.reserve(f.temps as usize, f.iters as usize);
-        for &(slot, t) in &f.params {
-            body.load_slot(slot, t);
-        }
         let (counter, limit) = body.ops().raw_parts();
         let ctx = NativeCtx::of(body);
         let p = std::ptr::from_mut(body).cast::<u8>();
@@ -240,18 +239,15 @@ impl Backend for JitProgram {
         // call (handed back to the helpers only), `counter` and `limit` point into the
         // shared cells of the AI's operation counter, which outlive the run and are only
         // accessed through `Cell` operations meanwhile; `ctx` is on this stack frame and
-        // points to the body's temporaries (reserved above, not reallocated while the body
-        // runs), its frame's `this` and the AI's globals (never resized), all alive for the
-        // call. The code reads and writes them in place only where no Rust reference to them
-        // is live (between helper calls), with the layout `native::layout` measured.
+        // points to the body's temporaries (reserved by the interpreter for `f.layout`, not
+        // reallocated while the body runs), its frame's `this` and the AI's globals (never
+        // resized), all alive for the call. The code reads and writes them in place only
+        // where no Rust reference to them is live (between helper calls), with the layout
+        // `native::layout` measured.
         let code = unsafe {
             let entry = std::mem::transmute::<*const u8, Entry>(f.entry);
             entry(p, counter, limit, &raw const ctx)
         };
-        // Values the body kept itself go back to the frame, to be dropped with it.
-        for &(slot, t) in &f.dyn_slots {
-            body.restore_slot(slot, t);
-        }
         match code {
             0 => Ok(Exit::End),
             3 => Ok(Exit::Return),

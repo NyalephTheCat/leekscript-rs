@@ -149,6 +149,7 @@ fn program_entry(
                     w.us(s);
                     w.u32(t);
                 }
+                w.us(b.frame_slots);
             }
         }
     }

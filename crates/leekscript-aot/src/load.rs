@@ -12,7 +12,7 @@ use leekscript_jit::{FieldCache, NativeCtx};
 use leekscript_runtime::RuntimeError;
 use leekscript_syntax::Version;
 use leekscript_vm::ir::{FuncIdx, Program};
-use leekscript_vm::{Ai, AiOptions, Backend, Body, Exit};
+use leekscript_vm::{Ai, AiOptions, Backend, Body, BodyLayout, Exit};
 
 use crate::abi::{self, Header};
 use crate::build::CACHE_REF;
@@ -124,37 +124,30 @@ struct PluginBackend {
 
 struct LoadedBody {
     entry: AotEntry,
-    temps: u32,
-    iters: u32,
-    dyn_slots: Vec<(usize, u32)>,
-    params: Vec<(usize, u32)>,
+    layout: BodyLayout,
 }
 
 impl Backend for PluginBackend {
-    fn compiled(&self, func: FuncIdx) -> bool {
-        matches!(self.bodies.get(func), Some(Some(_)))
+    fn layout(&self, func: FuncIdx) -> Option<&BodyLayout> {
+        match self.bodies.get(func) {
+            Some(Some(b)) => Some(&b.layout),
+            _ => None,
+        }
     }
 
     fn run(&self, func: FuncIdx, body: &mut Body<'_, '_, '_>) -> Result<Exit, RuntimeError> {
         let Some(Some(f)) = self.bodies.get(func) else {
             return Err(body.take_error());
         };
-        body.reserve(f.temps as usize, f.iters as usize);
-        for &(slot, t) in &f.params {
-            body.load_slot(slot, t);
-        }
         let (counter, limit) = body.ops().raw_parts();
         let ctx = NativeCtx::of(body);
         let p = std::ptr::from_mut(body).cast::<u8>();
         // The entry's contract (asserted when it was resolved, `resolve`): `p` is the
         // exclusive body lent for the call, `counter` and `limit` the operation counter's
         // cells (alive for the run), `ctx` the body's context (on this stack frame, pointing
-        // to its reserved temporaries and its `this`), `table` this program's table (owned
-        // by `self`).
+        // to its temporaries, reserved by the interpreter for `f.layout`, and its `this`),
+        // `table` this program's table (owned by `self`).
         let code = (f.entry)(p, counter, limit, &raw const ctx, self.table.as_ptr());
-        for &(slot, t) in &f.dyn_slots {
-            body.restore_slot(slot, t);
-        }
         match code {
             0 => Ok(Exit::End),
             3 => Ok(Exit::Return),
@@ -180,6 +173,7 @@ struct BodyEntry {
     iters: u32,
     dyn_slots: Vec<(usize, u32)>,
     params: Vec<(usize, u32)>,
+    frame_slots: usize,
 }
 
 /// What the file says, checked.
@@ -340,11 +334,13 @@ fn program_entry(r: &mut Reader<'_>) -> Result<ProgramEntry, crate::codec::Codec
             for _ in 0..k {
                 params.push((r.us()?, r.u32()?));
             }
+            let frame_slots = r.us()?;
             Some(BodyEntry {
                 temps,
                 iters,
                 dyn_slots,
                 params,
+                frame_slots,
             })
         } else {
             None
@@ -542,13 +538,21 @@ fn load_program(
                 iters,
                 dyn_slots,
                 params,
-            }) => Some(LoadedBody {
-                entry: resolve(library, &abi::body_symbol(pi, fi))?,
-                temps,
-                iters,
-                dyn_slots,
-                params,
-            }),
+                frame_slots,
+            }) => {
+                let func = &program.funcs[fi];
+                let slots = func.slots.max(1);
+                let fits = |l: &[(usize, u32)]| l.iter().all(|&(s, t)| s < slots && t < temps);
+                if !fits(&dyn_slots) || !fits(&params) || frame_slots > slots {
+                    return Err(AotError::Corrupt(format!(
+                        "body {fi}: a slot or temporary out of range"
+                    )));
+                }
+                Some(LoadedBody {
+                    entry: resolve(library, &abi::body_symbol(pi, fi))?,
+                    layout: BodyLayout::new(func, temps, iters, &params, &dyn_slots, frame_slots),
+                })
+            }
         });
     }
     let backend = Rc::new(PluginBackend {

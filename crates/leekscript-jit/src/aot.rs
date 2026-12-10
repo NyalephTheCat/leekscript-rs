@@ -506,8 +506,10 @@ pub struct BodyCode {
     /// Dynamic slots and the temporary holding each one's non-scalar value (moved back to
     /// the frame when the body ends).
     pub dyn_slots: Vec<(usize, u32)>,
-    /// Parameters (frame slot, temporary) moved into temporaries before the body runs.
+    /// Parameters (frame slot, temporary) the body reads from temporaries.
     pub params: Vec<(usize, u32)>,
+    /// Frame slots the body uses (the first ones).
+    pub frame_slots: usize,
 }
 
 /// The code of a program compiled ahead of time.
@@ -582,6 +584,7 @@ impl ObjectCompiler {
                 iters: layout.iters,
                 dyn_slots: layout.dyn_slots,
                 params: layout.params,
+                frame_slots: layout.frame_slots,
             });
         }
         code.refs = refs.refs;

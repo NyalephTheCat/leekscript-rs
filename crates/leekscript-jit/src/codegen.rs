@@ -416,6 +416,8 @@ pub(crate) struct Layout {
     pub(crate) dyn_slots: Vec<(usize, u32)>,
     /// Parameters moved from the frame into temporaries before the body runs.
     pub(crate) params: Vec<(usize, u32)>,
+    /// Frame slots the code (and the nodes it hands to the interpreter) uses: the first ones.
+    pub(crate) frame_slots: usize,
     pub(crate) coverage: Coverage,
     /// Inline caches the code refers to (boxed: their addresses are baked into the code).
     #[allow(clippy::vec_box)]
@@ -576,6 +578,7 @@ impl<M: Module> Compiler<M> {
                 iters: g.iters,
                 dyn_slots: g.dyn_slots(),
                 params: std::mem::take(&mut g.params),
+                frame_slots: g.frame_slots(),
                 coverage: g.cov,
                 caches: std::mem::take(&mut g.caches),
             };
@@ -742,6 +745,18 @@ impl<'a, 'b> Gen<'a, 'b> {
             lay: native::layout().copied(),
             params: Vec::new(),
         }
+    }
+
+    /// The frame slots the code uses: up to the last one it leaves in the frame (all of them
+    /// without the runtime layout: parameters and dynamic slots then go through the frame).
+    fn frame_slots(&self) -> usize {
+        if self.lay.is_none() {
+            return self.reps.len();
+        }
+        self.reps
+            .iter()
+            .rposition(|r| matches!(r, Rep::Frame))
+            .map_or(0, |i| i + 1)
     }
 
     fn dyn_slots(&self) -> Vec<(usize, u32)> {

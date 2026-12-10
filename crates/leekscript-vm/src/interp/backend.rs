@@ -48,11 +48,99 @@ pub const TAG_REF: i32 = 4;
 
 /// A compiling backend attached to an [`crate::Ai`].
 pub trait Backend {
-    /// Whether the body of function `func` is compiled (else it is interpreted).
-    fn compiled(&self, func: FuncIdx) -> bool;
+    /// The layout of the compiled body of function `func` (`None`: it is interpreted).
+    fn layout(&self, func: FuncIdx) -> Option<&BodyLayout>;
 
-    /// Runs the compiled body of `func` on `body` (the frame holds the parameters).
+    /// Whether the body of function `func` is compiled (else it is interpreted).
+    fn compiled(&self, func: FuncIdx) -> bool {
+        self.layout(func).is_some()
+    }
+
+    /// Runs the compiled body of `func` on `body`: its temporaries are reserved
+    /// ([`BodyLayout`]) and its parameters bound, in their temporaries or in the frame.
     fn run(&self, func: FuncIdx, body: &mut Body<'_, '_, '_>) -> Result<Exit, RuntimeError>;
+}
+
+/// What the interpreter needs to know to call a compiled body: its value temporaries and
+/// `for … in` walks, where it reads its parameters, which of its locals it keeps in
+/// temporaries and how much of the frame it uses.
+///
+/// A call binds the parameters the body reads from temporaries straight into them (the
+/// others into the frame), and keeps the values of the body's own locals (*dynamic slots*)
+/// in their temporaries until the frame is freed, as the interpreter drops its locals with
+/// its frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BodyLayout {
+    temps: u32,
+    iters: u32,
+    /// Per parameter, the temporary the body reads it from ([`NO_TEMP`]: its frame slot).
+    pub(crate) param_temps: Vec<u32>,
+    /// The dynamic slots held by the first `keep` temporaries.
+    pub(crate) keep: u32,
+    /// The other dynamic slots and their temporaries (moved into the frame at the end).
+    pub(crate) restore: Vec<(usize, u32)>,
+    /// Frame slots the body uses (the first ones).
+    frame_slots: usize,
+}
+
+impl BodyLayout {
+    /// The layout of a compiled body of `func` with `temps` value temporaries and `iters`
+    /// walks, reading parameters from temporaries (`params`: frame slot, temporary), keeping
+    /// `dyn_slots` (frame slot, temporary) and using the frame slots below `frame_slots` (raised
+    /// to cover every parameter left in the frame and every dynamic slot moved back to it).
+    pub fn new(
+        func: &Func,
+        temps: u32,
+        iters: u32,
+        params: &[(usize, u32)],
+        dyn_slots: &[(usize, u32)],
+        frame_slots: usize,
+    ) -> BodyLayout {
+        let mut frame_slots = frame_slots;
+        let param_temps: Vec<u32> = func
+            .params
+            .iter()
+            .map(|p| match params.iter().find(|&&(s, _)| s == p.slot) {
+                Some(&(_, t)) if !p.boxed && t < temps => t,
+                _ => {
+                    frame_slots = frame_slots.max(p.slot + 1);
+                    NO_TEMP
+                }
+            })
+            .collect();
+        let keep = dyn_slots
+            .iter()
+            .enumerate()
+            .take_while(|&(i, &(_, t))| t as usize == i && t < temps)
+            .count();
+        let restore: Vec<(usize, u32)> = dyn_slots[keep..].to_vec();
+        for &(s, _) in &restore {
+            frame_slots = frame_slots.max(s + 1);
+        }
+        BodyLayout {
+            temps,
+            iters,
+            param_temps,
+            keep: keep as u32,
+            restore,
+            frame_slots: frame_slots.min(func.slots.max(1)),
+        }
+    }
+
+    /// Value temporaries.
+    pub fn temps(&self) -> u32 {
+        self.temps
+    }
+
+    /// `for … in` walks.
+    pub fn iters(&self) -> u32 {
+        self.iters
+    }
+
+    /// Frame slots the body uses.
+    pub fn frame_slots(&self) -> usize {
+        self.frame_slots
+    }
 }
 
 /// How a compiled body ended.
@@ -84,45 +172,47 @@ pub struct Body<'a, 'p, 'h> {
     vm: &'a mut Vm<'p, 'h>,
     frame: &'a mut Frame,
     /// Value temporaries (all null between uses; only the first `used` are in use).
-    temps: Vec<Value>,
+    temps: &'a mut Vec<Value>,
     used: usize,
     /// Walks in progress, with the key of the current element when the loop has no key
     /// variable (the interpreter keeps it alive for the whole iteration).
-    iters: Vec<(ForIter, Value)>,
+    iters: &'a mut Vec<(ForIter, Value)>,
     ret: Value,
     error: Option<RuntimeError>,
 }
 
 impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
-    pub(crate) fn new(vm: &'a mut Vm<'p, 'h>, frame: &'a mut Frame) -> Self {
-        let (temps, iters) = vm.s.temp_pool.pop().unwrap_or_default();
+    /// A body on `frame` with the buffers `temps` (`used` of them in use, null) and `iters`.
+    pub(crate) fn with(
+        vm: &'a mut Vm<'p, 'h>,
+        frame: &'a mut Frame,
+        temps: &'a mut Vec<Value>,
+        iters: &'a mut Vec<(ForIter, Value)>,
+        used: usize,
+    ) -> Self {
         Body {
             vm,
             frame,
             temps,
-            used: 0,
+            used,
             iters,
             ret: Value::Null,
             error: None,
         }
     }
 
-    /// Drops the temporaries and the walks (in that order), then returns the returned value.
-    pub(crate) fn finish(mut self) -> Value {
-        for t in &mut self.temps[..self.used] {
+    /// Drops the temporaries from `keep` on and the walks (in that order); returns the
+    /// returned value (the first `keep` temporaries still hold their values).
+    pub(crate) fn finish(&mut self, keep: usize) -> Value {
+        for t in self.temps.iter_mut().take(self.used).skip(keep) {
             if !t.is_null() {
                 *t = Value::Null;
             }
         }
-        for w in &mut self.iters {
+        for w in self.iters.iter_mut() {
             if !matches!(w.0, ForIter::Done) || !w.1.is_null() {
                 *w = (ForIter::Done, Value::Null);
             }
-        }
-        let temps = std::mem::take(&mut self.temps);
-        let iters = std::mem::take(&mut self.iters);
-        if self.vm.s.temp_pool.len() < 64 {
-            self.vm.s.temp_pool.push((temps, iters));
         }
         std::mem::take(&mut self.ret)
     }
@@ -130,19 +220,8 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
     // -----------------------------------------------------------------------------------------
     // Bookkeeping
 
-    /// Makes room for `temps` value temporaries and `iters` `for … in` walks.
-    pub fn reserve(&mut self, temps: usize, iters: usize) {
-        self.used = temps;
-        if self.temps.len() < temps {
-            self.temps.resize(temps, Value::Null);
-        }
-        if self.iters.len() < iters {
-            self.iters
-                .resize_with(iters, || (ForIter::Done, Value::Null));
-        }
-    }
-
     /// Records the error that ends the body (taken by [`Body::take_error`]).
+    #[inline]
     pub fn set_error(&mut self, e: RuntimeError) {
         self.error = Some(e);
     }

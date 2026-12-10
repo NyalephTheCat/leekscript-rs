@@ -58,7 +58,7 @@ All integers little-endian; `leekscript_aot::abi::Header` is the `#[repr(C)]` de
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 8 | magic `LSAIPLUG` |
-| 8 | 4 | ABI version (`abi::ABI_VERSION`, currently 2) |
+| 8 | 4 | ABI version (`abi::ABI_VERSION`, currently 3) |
 | 12 | 4 | header size (80) |
 | 16 | 32 | toolchain, NUL-padded (`leekscript-aot <version>`) |
 | 48 | 4 | number of runtime helpers at the start of the table |
@@ -87,10 +87,12 @@ program  := name:str  version:u32  strict:bool  manifest-hash:(0 | 1 u128-le)
   literals are interned: string identity decides some equality charges; big integers;
   host-function values) are one object again after decoding. Library functions are stored as
   their index in the library registry of the toolchain build.
-* **bodies**: per function, whether it is compiled and the layout its backend needs (value
-  temporaries, `for … in` walks, dynamic slots handed back to the frame at the end,
-  parameters moved from the frame into temporaries before the body runs). Version 1
-  programs have no compiled body (cell model: interpreted, like the JIT).
+* **bodies**: per function, whether it is compiled and the layout a call needs
+  (`leekscript_vm::BodyLayout`: value temporaries, `for … in` walks, dynamic slots — the
+  locals the body keeps in temporaries, dropped with the frame —, parameters the body reads
+  from temporaries, bound straight into them by the call, and the number of frame slots
+  the body uses). Version 1 programs have no compiled body (cell model: interpreted, like
+  the JIT).
 * **references**: the table entries after the helpers — an IR node (kind: 0 expression,
   1 statement, 2 place, 3 conversion, 4 callee, 5 member name; ordinal in the depth-first
   order of `leekscript_jit::aot::NodeTable`) or `255`, a fresh inline cache of a field read

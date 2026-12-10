@@ -179,7 +179,9 @@ pub(crate) struct VmState {
     pub(crate) backend: Option<Rc<dyn backend::Backend>>,
     /// Value-temporary and walk buffers of compiled bodies, reused between calls.
     #[allow(clippy::type_complexity)]
-    temp_pool: Vec<(Vec<Value>, Vec<(ForIter, Value)>)>,
+    temp_pool: Vec<Vec<Value>>,
+    /// Walk buffers of compiled bodies, reused between calls.
+    iter_pool: Vec<Vec<(ForIter, Value)>>,
     /// The environment of functions that capture nothing, shared (no allocation per call).
     no_env: Rc<Vec<Cell>>,
     /// Slot buffers of finished frames, reused by the next calls.
@@ -244,6 +246,7 @@ impl VmState {
             error_trace: None,
             backend: None,
             temp_pool: Vec::new(),
+            iter_pool: Vec::new(),
             no_env: Rc::new(Vec::new()),
             slot_pool: Vec::new(),
             arg_pool: Vec::new(),
@@ -379,12 +382,35 @@ impl<'p, 'h> Vm<'p, 'h> {
         }
     }
 
+    /// A frame of `slots` null slots for a compiled body (none: no buffer).
+    #[inline]
+    fn compiled_frame(
+        &mut self,
+        slots: usize,
+        env: Rc<Vec<Cell>>,
+        this: Value,
+        class: Option<ClassIdx>,
+    ) -> Frame {
+        let mut buf = if slots == 0 {
+            Vec::new()
+        } else {
+            self.s.slot_pool.pop().unwrap_or_default()
+        };
+        buf.extend(std::iter::repeat_with(|| Slot::Val(Value::Null)).take(slots));
+        Frame {
+            slots: buf,
+            env,
+            this,
+            class,
+        }
+    }
+
     /// Drops a frame as dropping it would (its slots, then its environment and `this`),
     /// keeping its slot buffer for the next frames.
     #[inline]
     fn free_frame(&mut self, mut frame: Frame) {
         clear_slots(&mut frame.slots);
-        if self.s.slot_pool.len() < POOL_MAX {
+        if frame.slots.capacity() != 0 && self.s.slot_pool.len() < POOL_MAX {
             self.s.slot_pool.push(std::mem::take(&mut frame.slots));
         }
     }
@@ -1026,30 +1052,114 @@ impl<'p, 'h> Vm<'p, 'h> {
         let main = &self.prog.funcs[0];
         let mut frame = Frame::new(main.slots, self.s.no_env.clone(), Value::Null, None);
         self.s.lines.push((0, 0));
-        let r = self.run_body(0, &mut frame);
+        let (r, kept) = self.run_any(0, &mut frame);
         self.leave_frame(r.is_err());
+        if let Some((temps, iters, keep)) = kept {
+            self.give_temps(temps, iters, keep);
+        }
         match r? {
             Flow::Return(v) => Ok(v),
             _ => Ok(Value::Null),
         }
     }
 
-    /// Runs the body of function `fi` in `frame`: through the backend when it compiled it,
-    /// else by interpretation.
+    /// Interprets the body of function `fi` in `frame`.
     fn run_body(&mut self, fi: FuncIdx, frame: &mut Frame) -> R<Flow> {
-        if let Some(b) = self.s.backend.clone()
-            && b.compiled(fi)
-        {
-            let mut body = backend::Body::new(self, frame);
-            let r = b.run(fi, &mut body);
-            let ret = body.finish();
-            return r.map(|exit| match exit {
-                backend::Exit::End => Flow::Normal,
-                backend::Exit::Return => Flow::Return(ret),
-            });
-        }
         let prog = self.prog;
         self.exec_block(&prog.funcs[fi].body, frame)
+    }
+
+    /// Runs the body of function `fi` in `frame`, its parameters bound in the frame: through
+    /// the backend when it compiled it (then with its buffers, the locals it kept still in
+    /// them, and how many), else by interpretation.
+    #[allow(clippy::type_complexity)]
+    fn run_any(
+        &mut self,
+        fi: FuncIdx,
+        frame: &mut Frame,
+    ) -> (R<Flow>, Option<(Vec<Value>, Vec<(ForIter, Value)>, u32)>) {
+        let backend = self.s.backend.clone();
+        let Some((b, lay)) = backend.as_deref().and_then(|b| Some((b, b.layout(fi)?))) else {
+            return (self.run_body(fi, frame), None);
+        };
+        let (mut temps, mut iters) = self.take_temps(lay);
+        let prog = self.prog;
+        for (p, &t) in prog.funcs[fi].params.iter().zip(&lay.param_temps) {
+            if t != backend::NO_TEMP {
+                temps[t as usize] =
+                    match std::mem::replace(&mut frame.slots[p.slot], Slot::Val(Value::Null)) {
+                        Slot::Val(v) => v,
+                        other => other.get(),
+                    };
+            }
+        }
+        let r = self.run_compiled(fi, b, lay, frame, &mut temps, &mut iters);
+        (r, Some((temps, iters, lay.keep)))
+    }
+
+    /// Buffers for a compiled body of layout `lay` (from the pools), its temporaries null.
+    #[inline]
+    fn take_temps(&mut self, lay: &backend::BodyLayout) -> (Vec<Value>, Vec<(ForIter, Value)>) {
+        let mut temps = self.s.temp_pool.pop().unwrap_or_default();
+        let n = lay.temps() as usize;
+        if temps.len() < n {
+            temps.resize(n, Value::Null);
+        }
+        let k = lay.iters() as usize;
+        let iters = if k == 0 {
+            Vec::new()
+        } else {
+            let mut iters = self.s.iter_pool.pop().unwrap_or_default();
+            if iters.len() < k {
+                iters.resize_with(k, || (ForIter::Done, Value::Null));
+            }
+            iters
+        };
+        (temps, iters)
+    }
+
+    /// Drops the first `keep` temporaries of a finished compiled body (its locals, dropped
+    /// with its frame) and keeps the buffers for the next calls.
+    #[inline]
+    fn give_temps(&mut self, mut temps: Vec<Value>, iters: Vec<(ForIter, Value)>, keep: u32) {
+        for t in temps.iter_mut().take(keep as usize) {
+            if !t.is_null() {
+                discard(std::mem::take(t));
+            }
+        }
+        if self.s.temp_pool.len() < POOL_MAX {
+            self.s.temp_pool.push(temps);
+        }
+        if iters.capacity() != 0 && self.s.iter_pool.len() < POOL_MAX {
+            self.s.iter_pool.push(iters);
+        }
+    }
+
+    /// Runs the compiled body of `fi` (layout `lay`, parameters bound) in `frame` with the
+    /// buffers `temps` and `iters`; the locals it kept in its first temporaries are still
+    /// there.
+    fn run_compiled(
+        &mut self,
+        fi: FuncIdx,
+        b: &dyn backend::Backend,
+        lay: &backend::BodyLayout,
+        frame: &mut Frame,
+        temps: &mut Vec<Value>,
+        iters: &mut Vec<(ForIter, Value)>,
+    ) -> R<Flow> {
+        let mut body = backend::Body::with(self, frame, temps, iters, lay.temps() as usize);
+        let r = b.run(fi, &mut body);
+        // Values the body kept itself in other temporaries go back to the frame, to be
+        // dropped with it.
+        for &(slot, t) in &lay.restore {
+            body.restore_slot(slot, t);
+        }
+        let ret = body.finish(lay.keep as usize);
+        match r {
+            Ok(backend::Exit::End) => Ok(Flow::Normal),
+            Ok(backend::Exit::Return) => Ok(Flow::Return(ret)),
+            Err(e) => Err(e),
+        }
     }
 
     fn exec_block(&mut self, stmts: &[Stmt], f: &mut Frame) -> R<Flow> {
@@ -4301,6 +4411,14 @@ impl<'p, 'h> Vm<'p, 'h> {
     ) -> R<Value> {
         let prog = self.prog;
         let func = &prog.funcs[fi];
+        // A compiled body called with all its arguments (no default evaluated in the frame).
+        if args.len() >= func.params.len()
+            && !self.s.v1
+            && let Some(b) = self.s.backend.clone()
+            && let Some(lay) = b.layout(fi)
+        {
+            return self.invoke_compiled(fi, &*b, lay, args, this, class, env, direct);
+        }
         if self.s.depth >= self.s.max_depth {
             // Under a reflective call the reference's JVM error escapes its handlers.
             if self.s.reflective > 0 {
@@ -4399,9 +4517,8 @@ impl<'p, 'h> Vm<'p, 'h> {
         // Deep LeekScript recursion: grow the native stack on demand (bounded by the
         // `max_depth` limit, after which STACKOVERFLOW is raised).
         self.s.lines.push((0, 0));
-        let r = stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
-            self.run_body(fi, &mut frame)
-        });
+        let (r, kept) =
+            stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || self.run_any(fi, &mut frame));
         self.leave_frame(r.is_err());
         self.s.in_ctor = saved_ctor;
         self.s.depth -= 1;
@@ -4429,6 +4546,106 @@ impl<'p, 'h> Vm<'p, 'h> {
             }
         }
         drop(refs);
+        if let Some((temps, iters, keep)) = kept {
+            self.give_temps(temps, iters, keep);
+        }
+        self.free_frame(frame);
+        out
+    }
+
+    /// [`Vm::invoke_from`] of a compiled body (layout `lay`) with an argument for every
+    /// parameter: the same steps, charges and drops, but the parameters the body reads from
+    /// temporaries are bound straight into them, the frame only has the slots the body uses,
+    /// and the body's own locals stay in its temporaries until the frame is freed.
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_compiled(
+        &mut self,
+        fi: FuncIdx,
+        b: &dyn backend::Backend,
+        lay: &backend::BodyLayout,
+        args: &mut [Value],
+        this: Value,
+        class: Option<ClassIdx>,
+        env: Rc<Vec<Cell>>,
+        direct: bool,
+    ) -> R<Value> {
+        let prog = self.prog;
+        let func = &prog.funcs[fi];
+        if self.s.depth >= self.s.max_depth {
+            // Under a reflective call the reference's JVM error escapes its handlers.
+            if self.s.reflective > 0 {
+                return Err(RuntimeError::with_params(
+                    ErrorCode::UnknownError,
+                    vec!["java.lang.StackOverflowError".to_owned()],
+                ));
+            }
+            return Err(RuntimeError::new(ErrorCode::Stackoverflow));
+        }
+        let mut frame = self.compiled_frame(lay.frame_slots(), env, this, class);
+        let (mut temps, mut iters) = self.take_temps(lay);
+        if self.s.legacy {
+            self.legacy_array_params(func, args)?;
+        }
+        for (pi, p) in func.params.iter().enumerate() {
+            let v = std::mem::take(&mut args[pi]);
+            let v = if direct {
+                self.convert_at(v, &p.conv, pi as i64)?
+            } else {
+                self.cast_arg(v, &p.conv, pi as i64)?
+            };
+            let v = if p.copy {
+                // `@p`: shallow copy of the argument (semantics §2.10.3).
+                self.charge(1)?;
+                operators::clone_value(&mut self.s.ctx, &v, 1)?
+            } else {
+                v
+            };
+            if p.boxed {
+                self.charge(1)?;
+                frame.slots[p.slot] = Slot::Cell(Rc::new(RefCell::new(v)));
+            } else {
+                match lay.param_temps[pi] {
+                    backend::NO_TEMP => set_slot(&mut frame.slots[p.slot], Slot::Val(v)),
+                    // The body's temporaries are null before it runs.
+                    t => temps[t as usize] = v,
+                }
+            }
+        }
+        if matches!(func.kind, FuncKind::Named | FuncKind::Lambda) {
+            self.charge(1)?;
+        }
+        self.s.depth += 1;
+        let ctor = std::mem::take(&mut self.s.pending_ctor);
+        let saved_ctor = std::mem::replace(&mut self.s.in_ctor, ctor);
+        self.s.lines.push((0, 0));
+        let r = stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
+            self.run_compiled(fi, b, lay, &mut frame, &mut temps, &mut iters)
+        });
+        self.leave_frame(r.is_err());
+        self.s.in_ctor = saved_ctor;
+        self.s.depth -= 1;
+        let out = match r {
+            Err(e) => Err(e),
+            Ok(Flow::Return(v)) => self.convert(v, &func.ret),
+            Ok(_) => {
+                let d = func.ret_default.clone();
+                match &func.ret {
+                    Conv::Array(false, _) | Conv::Map(false, ..) | Conv::Set(false, _) => {
+                        let conv = func.ret.clone();
+                        self.type_default(&conv, false)
+                    }
+                    _ => Ok(d),
+                }
+            }
+        };
+        // Dropped as at the end of the call: the extra arguments, then the frame (the locals
+        // the body kept in its temporaries, then its slots).
+        for v in args.iter_mut().rev() {
+            if !v.is_null() {
+                discard(std::mem::take(v));
+            }
+        }
+        self.give_temps(temps, iters, lay.keep);
         self.free_frame(frame);
         out
     }
