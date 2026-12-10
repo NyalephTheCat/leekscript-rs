@@ -236,7 +236,9 @@ impl Backend for JitProgram {
         // shared cells of the AI's operation counter, which outlive the run and are only
         // accessed through `Cell` operations meanwhile; `ctx` is on this stack frame and
         // points to the body's temporaries (reserved above, not reallocated while the body
-        // runs) and its frame's `this`, both alive for the call.
+        // runs), its frame's `this` and the AI's globals (never resized), all alive for the
+        // call. The code reads and writes them in place only where no Rust reference to them
+        // is live (between helper calls), with the layout `native::layout` measured.
         let code = unsafe {
             let entry = std::mem::transmute::<*const u8, Entry>(f.entry);
             entry(p, counter, limit, &raw const ctx)

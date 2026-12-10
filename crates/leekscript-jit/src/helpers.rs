@@ -108,17 +108,11 @@ fn write_out(out: i64, i: usize, v: i64) {
 /// Tag returned for an error.
 const ERR: i32 = 5;
 
-/// Reports the value in temporary `dst`: its tag, its bits at `out[0]`.
-fn report(b: &mut Body<'_, '_, '_>, dst: i64, out: i64) -> i32 {
-    let (tag, bits) = b.peek(temp(dst));
-    write_out(out, 0, bits);
-    tag
-}
-
-/// A value-producing operation: the tag of its result, or [`ERR`].
-fn tagged(b: &mut Body<'_, '_, '_>, r: Result<(), RuntimeError>, dst: i64, out: i64) -> i32 {
+/// A value-producing operation (result in its destination temporary, which the compiled code
+/// reads in place, or through [`h_peek`]): 0, or [`ERR`].
+fn tagged(b: &mut Body<'_, '_, '_>, r: Result<(), RuntimeError>) -> i32 {
     match r {
-        Ok(()) => report(b, dst, out),
+        Ok(()) => 0,
         Err(e) => {
             b.set_error(e);
             ERR
@@ -126,10 +120,20 @@ fn tagged(b: &mut Body<'_, '_, '_>, r: Result<(), RuntimeError>, dst: i64, out: 
     }
 }
 
-pub(crate) extern "C" fn h_eval(b: *mut u8, e: i64, dst: i64, out: i64) -> i32 {
+/// The kind of the value in temporary `t` (`TAG_*`), its bits at `out[0]` (code generated
+/// without the runtime layout reads results this way).
+pub(crate) extern "C" fn h_peek(b: *mut u8, t: i64, out: i64) -> i32 {
+    with_body(b, |b| {
+        let (tag, bits) = b.peek(temp(t));
+        write_out(out, 0, bits);
+        tag
+    })
+}
+
+pub(crate) extern "C" fn h_eval(b: *mut u8, e: i64, dst: i64) -> i32 {
     with_body(b, |b| {
         let r = b.eval(node::<Expr>(e), temp(dst));
-        tagged(b, r, dst, out)
+        tagged(b, r)
     })
 }
 
@@ -147,24 +151,24 @@ pub(crate) extern "C" fn h_exec(b: *mut u8, s: i64) -> i32 {
     })
 }
 
-pub(crate) extern "C" fn h_local(b: *mut u8, slot: i64, dst: i64, out: i64) -> i32 {
+pub(crate) extern "C" fn h_local(b: *mut u8, slot: i64, dst: i64) -> i32 {
     with_body(b, |b| {
         b.local(slot as usize, temp(dst));
-        report(b, dst, out)
+        0
     })
 }
 
-pub(crate) extern "C" fn h_global(b: *mut u8, g: i64, dst: i64, out: i64) -> i32 {
+pub(crate) extern "C" fn h_global(b: *mut u8, g: i64, dst: i64) -> i32 {
     with_body(b, |b| {
         b.global(g as usize, temp(dst));
-        report(b, dst, out)
+        0
     })
 }
 
-pub(crate) extern "C" fn h_load_slot(b: *mut u8, slot: i64, dst: i64, out: i64) -> i32 {
+pub(crate) extern "C" fn h_load_slot(b: *mut u8, slot: i64, dst: i64) -> i32 {
     with_body(b, |b| {
         b.load_slot(slot as usize, temp(dst));
-        report(b, dst, out)
+        0
     })
 }
 
@@ -234,34 +238,34 @@ pub(crate) extern "C" fn h_ret(b: *mut u8, t: i64) {
     with_body(b, |b| b.ret(temp(t)));
 }
 
-pub(crate) extern "C" fn h_default(b: *mut u8, conv: i64, dst: i64, out: i64) -> i32 {
+pub(crate) extern "C" fn h_default(b: *mut u8, conv: i64, dst: i64) -> i32 {
     with_body(b, |b| {
         let r = b.default_value(node::<Conv>(conv), temp(dst));
-        tagged(b, r, dst, out)
+        tagged(b, r)
     })
 }
 
-pub(crate) extern "C" fn h_post1(b: *mut u8, e: i64, t: i64, dst: i64, out: i64) -> i32 {
+pub(crate) extern "C" fn h_post1(b: *mut u8, e: i64, t: i64, dst: i64) -> i32 {
     with_body(b, |b| {
         let r = b.post1(node::<Expr>(e), temp(t), temp(dst));
-        tagged(b, r, dst, out)
+        tagged(b, r)
     })
 }
 
-pub(crate) extern "C" fn h_convert(b: *mut u8, conv: i64, t: i64, dst: i64, out: i64) -> i32 {
+pub(crate) extern "C" fn h_convert(b: *mut u8, conv: i64, t: i64, dst: i64) -> i32 {
     with_body(b, |b| {
         let r = b.convert(temp(t), node::<Conv>(conv), temp(dst));
-        tagged(b, r, dst, out)
+        tagged(b, r)
     })
 }
 
-pub(crate) extern "C" fn h_binary(b: *mut u8, e: i64, ta: i64, tb: i64, dst: i64, out: i64) -> i32 {
+pub(crate) extern "C" fn h_binary(b: *mut u8, e: i64, ta: i64, tb: i64, dst: i64) -> i32 {
     with_body(b, |b| {
         let Expr::Binary(op, ..) = node::<Expr>(e) else {
             return ERR;
         };
         let r = b.binary(*op, temp(ta), temp(tb), temp(dst));
-        tagged(b, r, dst, out)
+        tagged(b, r)
     })
 }
 
@@ -297,7 +301,6 @@ pub(crate) extern "C" fn h_member(
     idx: i64,
     dst: i64,
     cache: i64,
-    out: i64,
 ) -> i32 {
     with_body(b, |b| {
         let e = node::<Expr>(e);
@@ -313,13 +316,33 @@ pub(crate) extern "C" fn h_member(
         {
             cache.fill(class, from_word(b), k);
         }
-        tagged(b, r, dst, out)
+        tagged(b, r)
+    })
+}
+
+/// `C.name`, a static field (the slow path of [`Expr::Static`]): evaluated by the
+/// interpreter; fills the cache when the read finds the field.
+pub(crate) extern "C" fn h_static(b: *mut u8, e: i64, dst: i64, cache: i64) -> i32 {
+    with_body(b, |b| {
+        let e = node::<Expr>(e);
+        let cache = node::<FieldCache>(cache);
+        let slot = match e {
+            Expr::Static(c, name) if native::layout().is_some() => b.static_slot(*c, name),
+            _ => None,
+        };
+        let r = b.eval(e, temp(dst));
+        if r.is_ok()
+            && let Some((dc, j)) = slot
+        {
+            cache.fill_static(dc, from_word(b), j);
+        }
+        tagged(b, r)
     })
 }
 
 /// `name` alone, a field of `this` (the slow path of [`Expr::ThisField`]): evaluated by the
 /// interpreter; fills the cache when `this` is an instance with that field.
-pub(crate) extern "C" fn h_this_field(b: *mut u8, e: i64, dst: i64, cache: i64, out: i64) -> i32 {
+pub(crate) extern "C" fn h_this_field(b: *mut u8, e: i64, dst: i64, cache: i64) -> i32 {
     with_body(b, |b| {
         let e = node::<Expr>(e);
         let cache = node::<FieldCache>(cache);
@@ -335,7 +358,7 @@ pub(crate) extern "C" fn h_this_field(b: *mut u8, e: i64, dst: i64, cache: i64, 
         {
             cache.fill(class, from_word(b), k);
         }
-        tagged(b, r, dst, out)
+        tagged(b, r)
     })
 }
 
@@ -349,7 +372,6 @@ pub(crate) extern "C" fn h_index_of(
     has_int: i64,
     key: i64,
     dst: i64,
-    out: i64,
 ) -> i32 {
     with_body(b, |b| {
         let int_key = (has_int != 0).then_some(key);
@@ -360,7 +382,7 @@ pub(crate) extern "C" fn h_index_of(
             int_key,
             temp(dst),
         );
-        tagged(b, r, dst, out)
+        tagged(b, r)
     })
 }
 
@@ -415,7 +437,6 @@ pub(crate) extern "C" fn h_call(
     t0: i64,
     n: i64,
     dst: i64,
-    out: i64,
 ) -> i32 {
     with_body(b, |b| {
         let r = b.call(
@@ -426,14 +447,14 @@ pub(crate) extern "C" fn h_call(
             n as u32,
             temp(dst),
         );
-        tagged(b, r, dst, out)
+        tagged(b, r)
     })
 }
 
-pub(crate) extern "C" fn h_write(b: *mut u8, p: i64, t: i64, dst: i64, out: i64) -> i32 {
+pub(crate) extern "C" fn h_write(b: *mut u8, p: i64, t: i64, dst: i64) -> i32 {
     with_body(b, |b| {
         let r = b.write(node::<Place>(p), temp(t), temp(dst));
-        tagged(b, r, dst, out)
+        tagged(b, r)
     })
 }
 
@@ -444,11 +465,10 @@ pub(crate) extern "C" fn h_write_obj(
     tk: i64,
     tv: i64,
     dst: i64,
-    out: i64,
 ) -> i32 {
     with_body(b, |b| {
         let r = b.write_obj(node::<Place>(p), temp(to), temp(tk), temp(tv), temp(dst));
-        tagged(b, r, dst, out)
+        tagged(b, r)
     })
 }
 
@@ -459,13 +479,13 @@ fn compound_parts<'a>(e: i64) -> Option<(leekscript_vm::ir::AssignOp, &'a Place)
     }
 }
 
-pub(crate) extern "C" fn h_compound_old(b: *mut u8, e: i64, dst: i64, out: i64) -> i32 {
+pub(crate) extern "C" fn h_compound_old(b: *mut u8, e: i64, dst: i64) -> i32 {
     with_body(b, |b| {
         let Some((op, p)) = compound_parts(e) else {
             return ERR;
         };
         let r = b.compound_old(op, p, temp(dst));
-        tagged(b, r, dst, out)
+        tagged(b, r)
     })
 }
 
@@ -475,14 +495,13 @@ pub(crate) extern "C" fn h_compound_finish(
     told: i64,
     tv: i64,
     dst: i64,
-    out: i64,
 ) -> i32 {
     with_body(b, |b| {
         let Some((op, p)) = compound_parts(e) else {
             return ERR;
         };
         let r = b.compound_finish(op, p, temp(told), temp(tv), temp(dst));
-        tagged(b, r, dst, out)
+        tagged(b, r)
     })
 }
 
@@ -493,45 +512,30 @@ pub(crate) extern "C" fn h_compound_obj(
     tk: i64,
     tv: i64,
     dst: i64,
-    out: i64,
 ) -> i32 {
     with_body(b, |b| {
         let Some((op, p)) = compound_parts(e) else {
             return ERR;
         };
         let r = b.compound_obj(op, p, temp(to), temp(tk), temp(tv), temp(dst));
-        tagged(b, r, dst, out)
+        tagged(b, r)
     })
 }
 
-pub(crate) extern "C" fn h_compound_dyn(
-    b: *mut u8,
-    e: i64,
-    told: i64,
-    tv: i64,
-    dst: i64,
-    out: i64,
-) -> i32 {
+pub(crate) extern "C" fn h_compound_dyn(b: *mut u8, e: i64, told: i64, tv: i64, dst: i64) -> i32 {
     with_body(b, |b| {
         let Some((op, _)) = compound_parts(e) else {
             return ERR;
         };
         let r = b.compound_value(op, temp(told), temp(tv), temp(dst));
-        tagged(b, r, dst, out)
+        tagged(b, r)
     })
 }
 
-pub(crate) extern "C" fn h_incdec_obj(
-    b: *mut u8,
-    e: i64,
-    to: i64,
-    tk: i64,
-    dst: i64,
-    out: i64,
-) -> i32 {
+pub(crate) extern "C" fn h_incdec_obj(b: *mut u8, e: i64, to: i64, tk: i64, dst: i64) -> i32 {
     with_body(b, |b| {
         let r = b.incdec_obj(node::<Expr>(e), temp(to), temp(tk), temp(dst));
-        tagged(b, r, dst, out)
+        tagged(b, r)
     })
 }
 

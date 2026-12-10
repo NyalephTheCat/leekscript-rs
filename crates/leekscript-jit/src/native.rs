@@ -35,6 +35,8 @@ pub(crate) struct RtLayout {
     pub(crate) inst_fields: i32,
     /// From an [`Array`] to its element vector.
     pub(crate) array_items: i32,
+    /// From a [`ClassDef`] to its static field vector.
+    pub(crate) class_statics: i32,
     /// From a `Vec<Value>` to its buffer pointer.
     pub(crate) vec_ptr: i32,
     /// From a `Vec<Value>` to its length.
@@ -94,6 +96,7 @@ fn measure() -> Option<RtLayout> {
             is_final: false,
         }],
     ));
+    *class.statics.borrow_mut() = vec![Value::Int(9)];
     let inst = Instance::new(&ram, class.clone(), vec![Value::Int(7), Value::Real(2.5)]).ok()?;
     let array = Array::from_vec(&ram, vec![Value::Int(1), Value::Null, Value::Bool(true)]).ok()?;
     array.push(Value::Int(4)).ok()?;
@@ -205,7 +208,13 @@ fn measure() -> Option<RtLayout> {
     };
     let fields_vec = inst.fields_ptr() as usize;
     let fields_buf = word(fields_vec + vec_ptr as usize);
-    let fields_ok = word(fields_vec + vec_len as usize) == 2
+    // Classes: static field vector.
+    let class_statics =
+        (class.statics.as_ptr() as usize).wrapping_sub(Rc::as_ptr(&class) as usize) as i32;
+    let statics_buf = word(class.statics.as_ptr() as usize + vec_ptr as usize);
+    let statics_ok = byte(statics_buf) == Value::TAG_INT && word(statics_buf + 8) == 9;
+    let fields_ok = statics_ok
+        && word(fields_vec + vec_len as usize) == 2
         && byte(fields_buf) == Value::TAG_INT
         && word(fields_buf + 8) == 7
         && word(fields_buf + VALUE_SIZE as usize + 8) as u64 == 2.5f64.to_bits();
@@ -219,13 +228,14 @@ fn measure() -> Option<RtLayout> {
         inst_class,
         inst_fields,
         array_items,
+        class_statics,
         vec_ptr,
         vec_len,
     })
 }
 
 /// The context of a running compiled body (its fourth argument): the address of its value
-/// temporaries, of `this`, and the reading class (`-1` for none).
+/// temporaries, of `this`, the reading class (`-1` for none) and the address of the globals.
 #[repr(C)]
 #[derive(Debug)]
 pub struct NativeCtx {
@@ -235,6 +245,10 @@ pub struct NativeCtx {
     pub this: *const Value,
     /// [`leekscript_vm::Body::class`], `-1` for none.
     pub class: i64,
+    /// [`leekscript_vm::Body::globals_ptr`].
+    pub globals: *const Value,
+    /// [`leekscript_vm::Body::classes_ptr`].
+    pub classes: *const Rc<ClassDef>,
 }
 
 impl NativeCtx {
@@ -244,6 +258,8 @@ impl NativeCtx {
             temps: body.temps_ptr(),
             this: body.this_ptr(),
             class: body.class().map_or(-1, |c| c as i64),
+            globals: body.globals_ptr(),
+            classes: body.classes_ptr(),
         }
     }
 }
@@ -252,6 +268,8 @@ impl NativeCtx {
 pub(crate) const CTX_TEMPS: i32 = 0;
 pub(crate) const CTX_THIS: i32 = 8;
 pub(crate) const CTX_CLASS: i32 = 16;
+pub(crate) const CTX_GLOBALS: i32 = 24;
+pub(crate) const CTX_CLASSES: i32 = 32;
 
 /// The inline cache of a field read (`o.name`, or `name` alone for a field of `this`): the
 /// class of the last instance read (the word its `Rc` holds, kept alive by `keep` so that the
@@ -289,6 +307,14 @@ impl FieldCache {
             keep: RefCell::new(None),
             vm: MemberCache::new(None),
         }
+    }
+
+    /// Records a static field read from `from` that finds it: static `index` of class
+    /// `class` (stored plus one: an empty cache matches nothing).
+    pub(crate) fn fill_static(&self, class: usize, from: i64, index: usize) {
+        self.class.set(class + 1);
+        self.from.set(from);
+        self.index.set(index);
     }
 
     /// Records a hit: instances of `class` read from `from` find the field at `index`.

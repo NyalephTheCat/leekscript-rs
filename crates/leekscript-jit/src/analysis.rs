@@ -53,9 +53,7 @@ pub(crate) fn expr_fallback(e: &Expr) -> bool {
         e,
         Expr::BigLit(_)
             | Expr::Capture(_)
-            | Expr::This
             | Expr::SuperThis
-            | Expr::Static(..)
             | Expr::FuncValue(_)
             | Expr::SystemValue(_)
             | Expr::HostValue(_)

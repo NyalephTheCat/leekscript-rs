@@ -97,6 +97,8 @@ enum H {
     BinaryBool,
     Member,
     ThisField,
+    Static,
+    Peek,
     IndexOf,
     Array,
     LegacyMap,
@@ -155,6 +157,8 @@ const ALL: [H; HELPER_COUNT] = [
     H::BinaryBool,
     H::Member,
     H::ThisField,
+    H::Static,
+    H::Peek,
     H::IndexOf,
     H::Array,
     H::LegacyMap,
@@ -190,11 +194,11 @@ impl H {
             H::Line => ("ls_line", h::h_line as *const u8, "PI", ""),
             H::GetLine => ("ls_get_line", h::h_get_line as *const u8, "P", "I"),
             H::Fail => ("ls_fail", h::h_fail as *const u8, "PII", ""),
-            H::Eval => ("ls_eval", h::h_eval as *const u8, "PIIO", "W"),
+            H::Eval => ("ls_eval", h::h_eval as *const u8, "PII", "W"),
             H::Exec => ("ls_exec", h::h_exec as *const u8, "PI", "W"),
-            H::Local => ("ls_local", h::h_local as *const u8, "PIIO", "W"),
-            H::Global => ("ls_global", h::h_global as *const u8, "PIIO", "W"),
-            H::LoadSlot => ("ls_load_slot", h::h_load_slot as *const u8, "PIIO", "W"),
+            H::Local => ("ls_local", h::h_local as *const u8, "PII", "W"),
+            H::Global => ("ls_global", h::h_global as *const u8, "PII", "W"),
+            H::LoadSlot => ("ls_load_slot", h::h_load_slot as *const u8, "PII", "W"),
             H::StoreSlot => ("ls_store_slot", h::h_store_slot as *const u8, "PIIW", ""),
             H::Clone => ("ls_clone", h::h_clone as *const u8, "PII", ""),
             H::BoxInt => ("ls_box_int", h::h_box_int as *const u8, "PII", ""),
@@ -208,48 +212,50 @@ impl H {
             H::Drop => ("ls_drop", h::h_drop as *const u8, "PI", ""),
             H::Mov => ("ls_mov", h::h_mov as *const u8, "PII", ""),
             H::Ret => ("ls_ret", h::h_ret as *const u8, "PI", ""),
-            H::Post1 => ("ls_post1", h::h_post1 as *const u8, "PIIIO", "W"),
-            H::Default => ("ls_default", h::h_default as *const u8, "PIIO", "W"),
-            H::Convert => ("ls_convert", h::h_convert as *const u8, "PIIIO", "W"),
-            H::Binary => ("ls_binary", h::h_binary as *const u8, "PIIIIO", "W"),
+            H::Post1 => ("ls_post1", h::h_post1 as *const u8, "PIII", "W"),
+            H::Default => ("ls_default", h::h_default as *const u8, "PII", "W"),
+            H::Convert => ("ls_convert", h::h_convert as *const u8, "PIII", "W"),
+            H::Binary => ("ls_binary", h::h_binary as *const u8, "PIIII", "W"),
             H::BinaryBool => ("ls_binary_bool", h::h_binary_bool as *const u8, "PIII", "W"),
-            H::Member => ("ls_member", h::h_member as *const u8, "PIIIIIO", "W"),
-            H::ThisField => ("ls_this_field", h::h_this_field as *const u8, "PIIIO", "W"),
-            H::IndexOf => ("ls_index_of", h::h_index_of as *const u8, "PIIIIIIIO", "W"),
+            H::Member => ("ls_member", h::h_member as *const u8, "PIIIII", "W"),
+            H::ThisField => ("ls_this_field", h::h_this_field as *const u8, "PIII", "W"),
+            H::Static => ("ls_static", h::h_static as *const u8, "PIII", "W"),
+            H::Peek => ("ls_peek", h::h_peek as *const u8, "PIO", "W"),
+            H::IndexOf => ("ls_index_of", h::h_index_of as *const u8, "PIIIIIII", "W"),
             H::Array => ("ls_array", h::h_array as *const u8, "PIIII", "W"),
             H::LegacyMap => ("ls_legacy_map", h::h_legacy_map as *const u8, "PIII", "W"),
             H::MapNew => ("ls_map_new", h::h_map_new as *const u8, "PI", "W"),
             H::MapInsert => ("ls_map_insert", h::h_map_insert as *const u8, "PIII", "W"),
             H::ObjectNew => ("ls_object_new", h::h_object_new as *const u8, "PI", "W"),
             H::ObjectSet => ("ls_object_set", h::h_object_set as *const u8, "PIII", "W"),
-            H::Call => ("ls_call", h::h_call as *const u8, "PIIIIIIO", "W"),
-            H::Write => ("ls_write", h::h_write as *const u8, "PIIIO", "W"),
-            H::WriteObj => ("ls_write_obj", h::h_write_obj as *const u8, "PIIIIIO", "W"),
+            H::Call => ("ls_call", h::h_call as *const u8, "PIIIIII", "W"),
+            H::Write => ("ls_write", h::h_write as *const u8, "PIII", "W"),
+            H::WriteObj => ("ls_write_obj", h::h_write_obj as *const u8, "PIIIII", "W"),
             H::CompoundOld => (
                 "ls_compound_old",
                 h::h_compound_old as *const u8,
-                "PIIO",
+                "PII",
                 "W",
             ),
             H::CompoundFinish => (
                 "ls_compound_finish",
                 h::h_compound_finish as *const u8,
-                "PIIIIO",
+                "PIIII",
                 "W",
             ),
             H::CompoundObj => (
                 "ls_compound_obj",
                 h::h_compound_obj as *const u8,
-                "PIIIIIO",
+                "PIIIII",
                 "W",
             ),
             H::CompoundDyn => (
                 "ls_compound_dyn",
                 h::h_compound_dyn as *const u8,
-                "PIIIIO",
+                "PIIII",
                 "W",
             ),
-            H::IncDecObj => ("ls_incdec_obj", h::h_incdec_obj as *const u8, "PIIIIO", "W"),
+            H::IncDecObj => ("ls_incdec_obj", h::h_incdec_obj as *const u8, "PIIII", "W"),
             H::IncDecDyn => ("ls_incdec_dyn", h::h_incdec_dyn as *const u8, "PIIIO", "W"),
             H::Decl => ("ls_decl", h::h_decl as *const u8, "PII", "W"),
             H::GlobalBegin => ("ls_global_begin", h::h_global_begin as *const u8, "PI", "W"),
@@ -278,6 +284,7 @@ impl H {
             | H::BinaryBool
             | H::Member
             | H::ThisField
+            | H::Static
             | H::IndexOf
             | H::IncDecObj
             | H::IncDecDyn
@@ -305,6 +312,7 @@ impl H {
                 | H::Local
                 | H::Global
                 | H::LoadSlot
+                | H::Peek
                 | H::StoreSlot
                 | H::Clone
                 | H::BoxInt
@@ -907,10 +915,17 @@ impl<'a, 'b> Gen<'a, 'b> {
     /// A helper producing a value into temporary `dst`: its tag and bits.
     fn tagged(&mut self, hlp: H, args: &[i64], dst: u32) -> CV {
         self.cov.helper += 1;
-        let tag = self.call(hlp, args).expect("tag");
-        let err = self.b.ins().icmp_imm_s(IntCC::Equal, tag, TAG_ERR);
+        let status = self.call(hlp, args).expect("status");
+        self.tagged_result(status, dst)
+    }
+
+    /// The value a helper producing a value into temporary `dst` stored there, once its
+    /// status is checked: read in place (`TAG_NULL` for no temporary), else through
+    /// [`H::Peek`].
+    fn tagged_result(&mut self, status: Value, dst: u32) -> CV {
+        let err = self.b.ins().icmp_imm_s(IntCC::Equal, status, TAG_ERR);
         self.check(err);
-        let bits = self.out_load(0);
+        let (tag, bits) = self.peek_temp(dst);
         CV::D {
             tag,
             bits,
@@ -919,17 +934,23 @@ impl<'a, 'b> Gen<'a, 'b> {
         }
     }
 
-    /// The value a tagged helper call returned.
-    fn tagged_result(&mut self, tag: Value, dst: u32) -> CV {
-        let err = self.b.ins().icmp_imm_s(IntCC::Equal, tag, TAG_ERR);
-        self.check(err);
-        let bits = self.out_load(0);
-        CV::D {
-            tag,
-            bits,
-            temp: dst,
-            full: true,
+    /// The tag and bits of the value in temporary `t`.
+    fn peek_temp(&mut self, t: u32) -> (Value, Value) {
+        if t == NO_TEMP {
+            let tag = self.tag_const(TAG_NULL);
+            return (tag, self.iconst(0));
         }
+        if self.lay.is_some() {
+            let ta = self.temp_addr_of(t);
+            let d = self.tag_at(ta);
+            let w = self
+                .b
+                .ins()
+                .load(types::I64, MemFlagsData::trusted(), ta, native::PAYLOAD);
+            return self.tag_bits(d, w);
+        }
+        let tag = self.call(H::Peek, &[i64::from(t)]).expect("tag");
+        (tag, self.out_load(0))
     }
 
     /// The object operand of a member or element read: `this` and non-scalar values of
@@ -1622,6 +1643,83 @@ impl<'a, 'b> Gen<'a, 'b> {
         }
     }
 
+    /// `C.name`, a static field: read in place when its cache holds the reading class (the
+    /// field exists and is visible from it), else through the helper, which fills it.
+    fn static_read(&mut self, e: &Expr, dst: u32) -> CV {
+        let cache = self.cache_value();
+        let ev = self.node_value(NodeKind::Expr, addr(e));
+        let slow = |g: &mut Self| -> CV {
+            let dv = g.iconst(i64::from(dst));
+            let status = g.call_vals(H::Static, &[ev, dv, cache]).expect("status");
+            g.tagged_result(status, dst)
+        };
+        let lay = match self.lay {
+            Some(l) if dst != NO_TEMP => l,
+            _ => {
+                self.cov.helper += 1;
+                return slow(self);
+            }
+        };
+        self.cov.native += 1;
+        let tag_v = self.b.declare_var(types::I32);
+        let bits_v = self.b.declare_var(types::I64);
+        let flags = MemFlagsData::trusted();
+        let cc = self
+            .b
+            .ins()
+            .load(types::I64, flags, cache, native::CACHE_CLASS);
+        let from = self.ctx_word(native::CTX_CLASS);
+        let cf = self
+            .b
+            .ins()
+            .load(types::I64, flags, cache, native::CACHE_FROM);
+        let filled = self.b.ins().icmp_imm_s(IntCC::NotEqual, cc, 0);
+        let same_from = self.b.ins().icmp(IntCC::Equal, from, cf);
+        let ok = self.b.ins().band(filled, same_from);
+        let fast = self.b.create_block();
+        let slow_blk = self.b.create_block();
+        let merge = self.b.create_block();
+        self.b.ins().brif(ok, fast, &[], slow_blk, &[]);
+        let dirty = self.line_dirty;
+        self.enter(fast);
+        let classes = self.ctx_word(native::CTX_CLASSES);
+        let off = self.b.ins().imul_imm_s(cc, 8);
+        let at = self.b.ins().iadd(classes, off);
+        // The cache holds the declaring class plus one.
+        let rc = self.b.ins().load(types::I64, flags, at, -8);
+        let buf = self.b.ins().load(
+            types::I64,
+            flags,
+            rc,
+            lay.rc_value + lay.class_statics + lay.vec_ptr,
+        );
+        let j = self
+            .b
+            .ins()
+            .load(types::I64, flags, cache, native::CACHE_INDEX);
+        let off = self.b.ins().imul_imm_s(j, native::VALUE_SIZE);
+        let src = self.b.ins().iadd(buf, off);
+        let (tag, bits) = self.copy_into(lay, src, dst);
+        self.b.def_var(tag_v, tag);
+        self.b.def_var(bits_v, bits);
+        self.jump(merge);
+        self.enter(slow_blk);
+        self.line_dirty = dirty;
+        if let CV::D { tag, bits, .. } = slow(self) {
+            self.b.def_var(tag_v, tag);
+            self.b.def_var(bits_v, bits);
+        }
+        self.jump(merge);
+        self.b.seal_block(merge);
+        self.join(merge);
+        CV::D {
+            tag: self.b.use_var(tag_v),
+            bits: self.b.use_var(bits_v),
+            temp: dst,
+            full: true,
+        }
+    }
+
     /// `o[k]` on the operand (`code`, `idx`): in place when it is an array and the key an
     /// integer in range (the element having the kind the read checks, if any), else through
     /// the helper.
@@ -1838,8 +1936,8 @@ impl<'a, 'b> Gen<'a, 'b> {
                     }
                 }
                 Rep::Dyn(tag, bits, t) => {
-                    let tg = self.call(H::LoadSlot, &[slot, i64::from(t)]).expect("tag");
-                    let bt = self.out_load(0);
+                    self.call(H::LoadSlot, &[slot, i64::from(t)]);
+                    let (tg, bt) = self.peek_temp(t);
                     self.b.def_var(tag, tg);
                     self.b.def_var(bits, bt);
                 }
@@ -3126,6 +3224,21 @@ impl<'a, 'b> Gen<'a, 'b> {
                 if dst == NO_TEMP {
                     return self.null_cv(dst);
                 }
+                if let Some(lay) = self.lay {
+                    self.cov.native += 1;
+                    let base = self.ctx_word(native::CTX_GLOBALS);
+                    let src = self
+                        .b
+                        .ins()
+                        .iadd_imm_s(base, *g as i64 * native::VALUE_SIZE);
+                    let (tag, bits) = self.copy_into(lay, src, dst);
+                    return CV::D {
+                        tag,
+                        bits,
+                        temp: dst,
+                        full: true,
+                    };
+                }
                 self.tagged(H::Global, &[*g as i64, d], dst)
             }
             Expr::Unary(op @ (UnOp::Neg | UnOp::BitNot), x) => {
@@ -3142,6 +3255,21 @@ impl<'a, 'b> Gen<'a, 'b> {
                 let idx = self.iconst(0);
                 self.field_read(e, code, idx, dst, true)
             }
+            Expr::Static(..) => self.static_read(e, dst),
+            Expr::This => match self.lay {
+                Some(lay) if dst != NO_TEMP => {
+                    self.cov.native += 1;
+                    let this = self.ctx_word(native::CTX_THIS);
+                    let (tag, bits) = self.copy_into(lay, this, dst);
+                    CV::D {
+                        tag,
+                        bits,
+                        temp: dst,
+                        full: true,
+                    }
+                }
+                _ => self.fallback(e, dst),
+            },
             Expr::Unary(_, x)
             | Expr::Required(x)
             | Expr::Cast(x, _)

@@ -102,11 +102,11 @@ program  := name:str  version:u32  strict:bool  manifest-hash:(0 | 1 u128-le)
 int32_t lsai_body_P_F(void *body, int64_t *ops_counter, int64_t *ops_limit,
                       const struct native_ctx *ctx, const uintptr_t *table);
 // 0: end of body, 3: `return` (value stored in the body), 4: error (recorded in the body)
-struct native_ctx { void *temps; const void *this_value; int64_t class; };
+struct native_ctx { void *temps; const void *this_value; int64_t class; const void *globals; };
 ```
 
-`ctx` (`leekscript_jit::NativeCtx`) gives the body's value temporaries, `this` and the reading
-class: the code reads instance fields and array elements in place (below).
+`ctx` (`leekscript_jit::NativeCtx`) gives the body's value temporaries, `this`, the reading
+class and the globals: the code reads and writes values in place (below).
 
 `table[0 .. helpers)` are the helpers of the loading process (`extern "C"` shims over the
 interpreter's `Body` operations, the same functions the JIT calls directly), followed by the

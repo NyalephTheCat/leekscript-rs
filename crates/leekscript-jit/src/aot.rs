@@ -67,6 +67,7 @@ pub fn helper_fingerprint() -> u64 {
                 l.inst_class,
                 l.inst_fields,
                 l.array_items,
+                l.class_statics,
                 l.vec_ptr,
                 l.vec_len,
             ] {
