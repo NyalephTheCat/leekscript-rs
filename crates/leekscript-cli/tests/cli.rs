@@ -126,3 +126,53 @@ fn manifest_validate() {
     );
     std::fs::remove_dir_all(&dir).expect("clean");
 }
+
+/// One LSP message with its header.
+fn frame(body: &str) -> String {
+    format!("Content-Length: {}\r\n\r\n{body}", body.len())
+}
+
+#[test]
+fn lsp_accepts_client_transport_flags() {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    let dir = folder("lsp");
+    // vscode-languageclient starts executables as `lsc lsp --stdio` (and may add the client's
+    // process id).
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lsc"))
+        .args(["lsp", "--stdio", "--clientProcessId=4242"])
+        .current_dir(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("lsc runs");
+    let mut stdin = child.stdin.take().unwrap();
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#;
+    let initialized = r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#;
+    let shutdown = r#"{"jsonrpc":"2.0","id":2,"method":"shutdown"}"#;
+    let exit = r#"{"jsonrpc":"2.0","method":"exit"}"#;
+    for m in [init, initialized, shutdown, exit] {
+        stdin.write_all(frame(m).as_bytes()).unwrap();
+    }
+    drop(stdin);
+    let mut out = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut out)
+        .unwrap();
+    let status = child.wait().unwrap();
+    assert!(status.success(), "{status:?}");
+    assert!(
+        out.contains(r#""id":1"#) && out.contains("capabilities"),
+        "{out}"
+    );
+    assert!(out.contains(r#""id":2"#), "{out}");
+
+    // Transports other than stdio are refused with a message.
+    let o = lsc(&dir, &["lsp", "--socket=5000"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("only speaks over stdio"));
+}
