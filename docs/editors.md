@@ -74,6 +74,8 @@ snapshot when one is available (otherwise they stay `arg0`, `arg1`, ...).
 - Diagnostics with the official error codes, aware of `include`d files.
 - Hover, with the declaration's documentation comment (below).
 - Go to definition and find references.
+- Navigation: workspace symbols, go to type definition, go to implementation, call hierarchy,
+  document highlights, include links, folding and selection ranges (below).
 - Completion and signature help.
 - Document symbols.
 - Semantic tokens.
@@ -81,6 +83,26 @@ snapshot when one is available (otherwise they stay `arg0`, `arg1`, ...).
 - Formatting (the same formatter as `lsc fmt`, configured by `[format]`).
 - Inlay hints (below).
 - Code actions: quick fixes and refactorings (below).
+
+### Navigation
+
+- **Workspace symbols** (`Ctrl+T`): functions, classes, their members and globals of every
+  source in the workspace folders and open files, matched fuzzily (the query's letters in
+  order, case aside).
+- **Go to type definition**: the class of a variable, field, parameter or call result (each
+  class of a union).
+- **Go to implementation**: on a method, its overrides in subclasses; on a class, its
+  subclasses.
+- **Call hierarchy**: incoming calls (the functions and methods that call it, with each call
+  site) and outgoing calls, for functions, methods and constructors (`new C()` calls the
+  constructor).
+- **Document highlights**: the other occurrences of the symbol under the cursor in the file;
+  declarations and assignments are writes.
+- **Document links**: the path of each `include("…")` opens the included file.
+- **Folding ranges**: blocks, argument lists and literals spanning lines, block comments and
+  runs of line comments, runs of `include`s, and `// region` … `// endregion` markers.
+- **Selection ranges** (expand / shrink selection): word, expression, enclosing expressions,
+  statement, block, declaration.
 
 ### Inlay hints
 
