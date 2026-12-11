@@ -6,9 +6,13 @@
 
 use std::collections::HashMap;
 
-use leekscript_analysis::{Analysis, Binding, ClassId, ClassRef, GlobalId, Type, VarId, VarKind};
+use leekscript_analysis::{
+    Analysis, Binding, ClassId, ClassRef, FuncId, GlobalId, Type, VarId, VarKind,
+};
 use leekscript_syntax::Span;
 use leekscript_syntax::ast::*;
+
+use crate::doxygen::Doc;
 
 /// What a name designates.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -69,6 +73,17 @@ pub struct Local {
     pub kind: VarKind,
 }
 
+/// A declaration that a documentation comment can document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DocTarget {
+    /// Key: start of the declared name (of the member, for constructors).
+    pub key: u32,
+    /// Range of the declaration (its statement or member).
+    pub item: Span,
+    /// The function it declares.
+    pub func: Option<FuncId>,
+}
+
 /// The index of one program.
 #[derive(Debug, Clone, Default)]
 pub struct Index {
@@ -84,6 +99,12 @@ pub struct Index {
     pub classes: Vec<(Span, ClassId)>,
     /// Static members (keyed by declaring class and name).
     pub statics: HashMap<(ClassId, String), bool>,
+    /// Declarations that can be documented.
+    pub targets: Vec<DocTarget>,
+    /// Documentation comments by declaration key (see [`DocTarget::key`]).
+    pub docs: HashMap<u32, Doc>,
+    /// Declaration key of user functions, methods and constructors.
+    pub func_keys: HashMap<FuncId, u32>,
 }
 
 impl Index {
@@ -93,6 +114,7 @@ impl Index {
             a: analysis,
             out: Index::default(),
             blocks: vec![program.span],
+            outer: None,
         };
         for s in &program.statements {
             ix.stmt(s);
@@ -118,6 +140,21 @@ impl Index {
     /// Declarations of a symbol.
     pub fn decls(&self, sym: &Sym) -> impl Iterator<Item = &Occ> {
         self.occs.iter().filter(move |o| o.decl && &o.sym == sym)
+    }
+
+    /// The documentation of a declaration (by the span of its name).
+    pub fn doc_at(&self, name: Span) -> Option<&Doc> {
+        self.docs.get(&name.start)
+    }
+
+    /// The documentation of a user function, method or constructor.
+    pub fn func_doc(&self, f: FuncId) -> Option<&Doc> {
+        self.docs.get(self.func_keys.get(&f)?)
+    }
+
+    /// The documentation of a symbol: that of its first documented declaration.
+    pub fn sym_doc(&self, sym: &Sym) -> Option<&Doc> {
+        self.decls(sym).find_map(|d| self.doc_at(d.span))
     }
 
     /// Every occurrence of a symbol.
@@ -153,6 +190,8 @@ struct Indexer<'a> {
     out: Index,
     /// Enclosing visibility ranges (blocks, bodies), innermost last.
     blocks: Vec<Span>,
+    /// Range of an `export` statement around the declaration being indexed.
+    outer: Option<Span>,
 }
 
 impl Indexer<'_> {
@@ -163,6 +202,14 @@ impl Indexer<'_> {
             decl,
             ty,
         });
+    }
+
+    fn target(&mut self, key: u32, item: Span, func: Option<FuncId>) {
+        let item = self.outer.take().unwrap_or(item);
+        self.out.targets.push(DocTarget { key, item, func });
+        if let Some(f) = func {
+            self.out.func_keys.entry(f).or_insert(key);
+        }
     }
 
     fn scope_end(&self) -> u32 {
@@ -310,7 +357,10 @@ impl Indexer<'_> {
                 if let DeclKind::Typed(t) = &v.kind {
                     self.ty(t);
                 }
+                let outer = self.outer.take();
                 for item in &v.items {
+                    self.outer = outer;
+                    self.target(item.name.span.start, s.span, None);
                     let init_ty = item.init.as_ref().map(|i| {
                         self.expr(i);
                         self.a.type_of(i)
@@ -334,7 +384,10 @@ impl Indexer<'_> {
                 if let Some(t) = &g.ty {
                     self.ty(t);
                 }
+                let outer = self.outer.take();
                 for item in &g.items {
+                    self.outer = outer;
+                    self.target(item.name.span.start, s.span, None);
                     let init_ty = item.init.as_ref().map(|i| {
                         self.expr(i);
                         self.a.type_of(i)
@@ -403,6 +456,7 @@ impl Indexer<'_> {
             }
             StmtKind::Block(b) => self.block(b),
             StmtKind::Function(f) => {
+                self.target(f.name.span.start, s.span, self.a.func_of(&**f));
                 self.occ(f.name.span, Sym::Function(f.name.name.clone()), true, None);
                 self.params(&f.params, f.body.span);
                 match &f.ret {
@@ -413,7 +467,11 @@ impl Indexer<'_> {
                 self.block(&f.body);
             }
             StmtKind::Class(c) => self.class(c, s.span),
-            StmtKind::Export(ExportDecl::Decl(inner)) => self.stmt(inner),
+            StmtKind::Export(ExportDecl::Decl(inner)) => {
+                self.outer = Some(s.span);
+                self.stmt(inner);
+                self.outer = None;
+            }
             StmtKind::Include(_)
             | StmtKind::Import(_)
             | StmtKind::Export(_)
@@ -450,6 +508,7 @@ impl Indexer<'_> {
             return;
         };
         self.out.classes.push((span, cid));
+        self.target(c.name.span.start, span, None);
         self.occ(c.name.span, Sym::Class(cid), true, None);
         if let Some(p) = &c.extends {
             if let Some(&pc) = self.a.class_names.get(&p.name) {
@@ -462,6 +521,7 @@ impl Indexer<'_> {
             let is_static = m.static_span.is_some();
             match &m.kind {
                 MemberKind::Field { ty, name, init } => {
+                    self.target(name.span.start, m.span, None);
                     if let Some(t) = ty {
                         self.ty(t);
                     }
@@ -490,12 +550,14 @@ impl Indexer<'_> {
                     if let Some((_, t)) = guard {
                         self.ty(t);
                     }
+                    self.target(name.span.start, m.span, self.a.func_of(m));
                     self.out.statics.insert((cid, name.name.clone()), is_static);
                     self.occ(name.span, Sym::Member(cid, name.name.clone()), true, None);
                     self.params(params, body.span);
                     self.block(body);
                 }
                 MemberKind::Constructor { params, body } => {
+                    self.target(m.span.start, m.span, self.a.func_of(m));
                     self.params(params, body.span);
                     self.block(body);
                 }

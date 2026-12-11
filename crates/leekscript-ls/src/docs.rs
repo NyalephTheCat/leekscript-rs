@@ -7,8 +7,10 @@ use leekscript_host::{ConstValue, HostFunction, HostManifest};
 use leekscript_runtime::stdlib::{FUNCTIONS, FnDef};
 use leekscript_runtime::value::Value;
 
-use crate::index::Sym;
+use crate::doxygen::Doc;
+use crate::index::{Sym, declares, member_class};
 use crate::program::Analysed;
+use crate::uri::path_to_uri;
 
 /// A callable's signature.
 #[derive(Debug, Clone, PartialEq)]
@@ -23,6 +25,8 @@ pub struct Signature {
     pub min: usize,
     /// Result type.
     pub ret: String,
+    /// The user function it is the signature of.
+    pub func: Option<FuncId>,
 }
 
 impl Signature {
@@ -68,6 +72,7 @@ pub fn stdlib_signatures(def: &FnDef) -> Vec<Signature> {
             names,
             min: def.min_args,
             ret: "any".into(),
+            func: None,
         }];
     }
     sigs.iter()
@@ -79,6 +84,7 @@ pub fn stdlib_signatures(def: &FnDef) -> Vec<Signature> {
                 min: def.min_args.min(params.len()),
                 params,
                 ret: s.ret.display(&h),
+                func: None,
             }
         })
         .collect()
@@ -111,6 +117,7 @@ pub fn host_signature(f: &HostFunction) -> Signature {
         names: f.params.iter().map(|p| p.name.clone()).collect(),
         min: f.min(),
         ret: f.ret.to_string(),
+        func: None,
     }
 }
 
@@ -137,6 +144,7 @@ pub fn user_signature(a: &Analysis, f: FuncId, name: &str) -> Signature {
         } else {
             "any".into()
         },
+        func: Some(f),
     }
 }
 
@@ -221,8 +229,91 @@ pub fn constant_value(name: &str, version: u8) -> Option<String> {
     })
 }
 
-/// Hover text (Markdown) of a symbol occurrence.
+/// The symbol a documentation reference names: `name`, `Class.member`, `Class::member` or
+/// `Class#member` (a trailing `()` is ignored).
+pub fn resolve_reference(p: &Analysed, name: &str) -> Option<Sym> {
+    let a = &p.analysis;
+    let name = name.trim_end_matches("()");
+    let split = name
+        .split_once("::")
+        .or_else(|| name.split_once('.'))
+        .or_else(|| name.split_once('#'));
+    if let Some((class, member)) = split {
+        let c = *a.class_names.get(class)?;
+        return member_class(a, c, member).map(|k| Sym::Member(k, member.to_string()));
+    }
+    if let Some(&c) = a.class_names.get(name) {
+        return Some(Sym::Class(c));
+    }
+    if a.function_names.contains_key(name) {
+        return Some(Sym::Function(name.to_string()));
+    }
+    a.globals
+        .iter()
+        .position(|g| g.name == name)
+        .map(Sym::Global)
+}
+
+/// A `file:` link (with `#Lline,column`) to the first declaration of a symbol.
+pub fn declaration_link(p: &Analysed, sym: &Sym) -> Option<String> {
+    let d = p.index.decls(sym).next()?;
+    let (file, range) = p.span_range(d.span);
+    Some(format!(
+        "{}#L{},{}",
+        path_to_uri(&p.files[file].path).as_str(),
+        range.start.line + 1,
+        range.start.character + 1
+    ))
+}
+
+/// Links documentation references to their declarations.
+pub fn linker(p: &Analysed) -> impl Fn(&str) -> Option<String> + '_ {
+    move |name| declaration_link(p, &resolve_reference(p, name)?)
+}
+
+/// The documentation comment of a symbol: its own, else (members) that of the member it
+/// overrides; for a parameter, its `@param` paragraph in the function's comment.
+pub fn sym_doc(p: &Analysed, sym: &Sym) -> Option<Doc> {
+    let a = &p.analysis;
+    match sym {
+        Sym::Local(v) => {
+            let info = &a.vars[*v];
+            if info.kind == leekscript_analysis::VarKind::Param {
+                let d = p.index.func_doc(info.func)?.param(&info.name)?;
+                return Some(Doc {
+                    brief: d.text.clone(),
+                    ..Doc::default()
+                });
+            }
+            p.index.sym_doc(sym).cloned()
+        }
+        Sym::Member(c, name) => p.index.sym_doc(sym).cloned().or_else(|| {
+            a.class_chain(*c)
+                .into_iter()
+                .skip(1)
+                .filter(|&k| declares(a, k, name))
+                .find_map(|k| p.index.sym_doc(&Sym::Member(k, name.clone())).cloned())
+        }),
+        _ => p.index.sym_doc(sym).cloned(),
+    }
+}
+
+/// Hover text (Markdown) of a symbol occurrence: its signature or type, what it is, then its
+/// documentation comment.
 pub fn hover(
+    p: &Analysed,
+    manifest: Option<&HostManifest>,
+    sym: &Sym,
+    ty: Option<&Type>,
+) -> Option<String> {
+    let head = hover_head(p, manifest, sym, ty)?;
+    Some(match sym_doc(p, sym) {
+        Some(d) => format!("{head}\n\n---\n\n{}", d.render(&linker(p))),
+        None => head,
+    })
+}
+
+fn hover_head(
     p: &Analysed,
     manifest: Option<&HostManifest>,
     sym: &Sym,

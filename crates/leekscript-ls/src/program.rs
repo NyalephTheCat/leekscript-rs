@@ -1,5 +1,6 @@
 //! An analysed program: a root file, the files it includes, its diagnostics and its index.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use leekscript_analysis::Analysis;
@@ -9,6 +10,7 @@ use leekscript_syntax::{
     Diagnostic, ParseOptions, Severity, Span, Version, parse_with_includes, resolve_relative,
 };
 
+use crate::doxygen::{self, Doc};
 use crate::index::Index;
 use crate::lines::LineMap;
 
@@ -166,7 +168,86 @@ impl Analysed {
         let parsed = parsed.parsed;
         out.ast = parsed.program;
         out.analysis = analysis;
+        out.attach_docs();
         Some(out)
+    }
+
+    /// Finds the documentation comment of every documentable declaration.
+    fn attach_docs(&mut self) {
+        let mut comments: Vec<Span> = self.ast.comments.iter().map(|c| c.span).collect();
+        comments.sort_by_key(|c| c.start);
+        let mut docs = HashMap::new();
+        for t in &self.index.targets {
+            if docs.contains_key(&t.key) {
+                continue;
+            }
+            let raw = self
+                .doc_before(&comments, t.item)
+                .or_else(|| self.doc_after(&comments, t.item));
+            if let Some(raw) = raw {
+                let d = Doc::parse(&raw);
+                if !d.is_empty() {
+                    docs.insert(t.key, d);
+                }
+            }
+        }
+        self.index.docs = docs;
+    }
+
+    /// Whether a combined span lies in one file and holds only characters accepted by `ok`.
+    fn gap_is(&self, start: u32, end: u32, ok: impl Fn(char) -> bool) -> bool {
+        start <= end
+            && self.locate(start as usize).0 == self.locate(end as usize).0
+            && self.text_of(Span { start, end }).chars().all(ok)
+    }
+
+    /// The documentation comment(s) right before a declaration.
+    fn doc_before(&self, comments: &[Span], item: Span) -> Option<String> {
+        let i = comments.partition_point(|c| c.end <= item.start);
+        let last = *comments[..i].last()?;
+        if !self.gap_is(last.end, item.start, char::is_whitespace) {
+            return None;
+        }
+        let text = self.text_of(last);
+        if !doxygen::is_leading_doc(text) || doxygen::is_file_doc(text) {
+            return None;
+        }
+        if !doxygen::is_line_doc(text) {
+            return Some(text.to_string());
+        }
+        // A run of `///` lines, one per line.
+        let mut lines = vec![text];
+        let mut next = last;
+        for c in comments[..i - 1].iter().rev() {
+            let t = self.text_of(*c);
+            let newlines = self.text_of(Span {
+                start: c.end,
+                end: next.start,
+            });
+            if !doxygen::is_line_doc(t)
+                || !self.gap_is(c.end, next.start, char::is_whitespace)
+                || newlines.matches('\n').count() != 1
+            {
+                break;
+            }
+            lines.push(t);
+            next = *c;
+        }
+        lines.reverse();
+        let raw = lines.join("\n");
+        (!doxygen::is_file_doc(&raw)).then_some(raw)
+    }
+
+    /// A `///<` (or `/**<`) comment after a declaration, on the line where it ends.
+    fn doc_after(&self, comments: &[Span], item: Span) -> Option<String> {
+        let i = comments.partition_point(|c| c.start < item.end);
+        let c = *comments.get(i)?;
+        let text = self.text_of(c);
+        (doxygen::is_trailing_doc(text)
+            && self.gap_is(item.end, c.start, |ch| {
+                ch == ' ' || ch == '\t' || ch == ';' || ch == ','
+            }))
+        .then(|| text.to_string())
     }
 
     /// The file containing a combined offset and the offset inside it.

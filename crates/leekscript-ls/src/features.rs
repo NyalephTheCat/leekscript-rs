@@ -16,6 +16,7 @@ use lsp_types::{
 };
 
 use crate::docs::{self, Signature};
+use crate::doxygen::Doc;
 use crate::index::{Sym, class_of_type};
 use crate::program::Analysed;
 use crate::uri::path_to_uri;
@@ -38,13 +39,17 @@ pub const TOKEN_TYPES: [SemanticTokenType; 12] = [
 ];
 
 /// Semantic token modifiers, in legend order (bit `i` is modifier `i`).
-pub const TOKEN_MODIFIERS: [SemanticTokenModifier; 5] = [
+pub const TOKEN_MODIFIERS: [SemanticTokenModifier; 6] = [
     SemanticTokenModifier::DECLARATION,
     SemanticTokenModifier::READONLY,
     SemanticTokenModifier::STATIC,
     SemanticTokenModifier::DEFAULT_LIBRARY,
     SemanticTokenModifier::DEPRECATED,
+    SemanticTokenModifier::DOCUMENTATION,
 ];
+
+/// Modifier bit of [`SemanticTokenModifier::DOCUMENTATION`].
+const DOC_MOD: u32 = 1 << 5;
 
 /// Keywords offered by completion, with the first version where they exist.
 const KEYWORDS: &[(&str, u32)] = &[
@@ -336,21 +341,63 @@ pub fn format(ws: &mut Workspace, path: &Path) -> Result<Vec<TextEdit>, String> 
     }])
 }
 
-fn sig_info(s: &Signature, active: usize) -> SignatureInformation {
+fn markdown(value: String) -> lsp::Documentation {
+    lsp::Documentation::MarkupContent(MarkupContent {
+        kind: MarkupKind::Markdown,
+        value,
+    })
+}
+
+/// A signature with its documentation comment: the summary for the function, the `@param`
+/// paragraph for each parameter.
+fn sig_info(p: &Analysed, s: &Signature, active: usize) -> SignatureInformation {
+    let doc = s.func.and_then(|f| {
+        p.index.func_doc(f).cloned().or_else(|| {
+            // A method without a comment: that of the method it overrides.
+            let a = &p.analysis;
+            let class = match a.funcs[f].kind {
+                leekscript_analysis::FuncKind::Method(c)
+                | leekscript_analysis::FuncKind::StaticMethod(c) => c,
+                _ => return None,
+            };
+            docs::sym_doc(p, &Sym::Member(class, s.name.clone()))
+        })
+    });
+    let link = docs::linker(p);
     SignatureInformation {
         label: s.label(),
-        documentation: None,
+        documentation: doc
+            .as_ref()
+            .map(|d| d.summary_markdown(&link))
+            .filter(|t| !t.is_empty())
+            .map(markdown),
         parameters: Some(
             s.params
                 .iter()
-                .map(|p| ParameterInformation {
-                    label: ParameterLabel::Simple(p.clone()),
-                    documentation: None,
+                .enumerate()
+                .map(|(i, label)| ParameterInformation {
+                    label: ParameterLabel::Simple(label.clone()),
+                    documentation: doc
+                        .as_ref()
+                        .zip(s.names.get(i))
+                        .and_then(|(d, n)| d.param(n))
+                        .filter(|pd| !pd.text.is_empty())
+                        .map(|pd| markdown(crate::doxygen::inline(&pd.text, &link))),
                 })
                 .collect(),
         ),
         active_parameter: Some(active as u32),
     }
+}
+
+/// A completion item with the brief description of a documentation comment.
+fn with_doc(mut it: CompletionItem, p: &Analysed, doc: Option<Doc>) -> CompletionItem {
+    if let Some(d) = doc
+        && !d.brief.is_empty()
+    {
+        it.documentation = Some(markdown(d.brief_markdown(&docs::linker(p))));
+    }
+    it
 }
 
 /// The class and static-ness of a receiver written before a `.` ending at `dot` (a file
@@ -520,7 +567,7 @@ pub fn signature_help(ws: &mut Workspace, path: &Path, pos: Position) -> Option<
         .position(|s| s.params.len() > commas)
         .unwrap_or(0);
     Some(SignatureHelp {
-        signatures: sigs.iter().map(|s| sig_info(s, commas)).collect(),
+        signatures: sigs.iter().map(|s| sig_info(p, s, commas)).collect(),
         active_signature: Some(active_sig as u32),
         active_parameter: Some(commas as u32),
     })
@@ -587,7 +634,8 @@ fn fn_item(s: &Signature, kind: CompletionItemKind, sort: &str) -> CompletionIte
 }
 
 fn member_items(e: &Entry, c: ClassId, statics: bool, out: &mut Vec<CompletionItem>) {
-    let a = &e.prog.analysis;
+    let p = &e.prog;
+    let a = &p.analysis;
     let mut seen = HashSet::new();
     for k in a.class_chain(c) {
         let class = &a.classes[k];
@@ -599,13 +647,23 @@ fn member_items(e: &Entry, c: ClassId, statics: bool, out: &mut Vec<CompletionIt
         for f in fields {
             if seen.insert(f.name.clone()) {
                 let t = f.declared.as_ref().map(|t| t.display(a));
-                out.push(item(&f.name, CompletionItemKind::FIELD, t));
+                let doc = docs::sym_doc(p, &Sym::Member(k, f.name.clone()));
+                out.push(with_doc(
+                    item(&f.name, CompletionItemKind::FIELD, t),
+                    p,
+                    doc,
+                ));
             }
         }
         for m in methods {
             if seen.insert(m.name.clone()) {
                 let s = docs::user_signature(a, m.func, &m.name);
-                out.push(fn_item(&s, CompletionItemKind::METHOD, "0"));
+                let doc = docs::sym_doc(p, &Sym::Member(k, m.name.clone()));
+                out.push(with_doc(
+                    fn_item(&s, CompletionItemKind::METHOD, "0"),
+                    p,
+                    doc,
+                ));
             }
         }
     }
@@ -667,7 +725,7 @@ pub fn completion(ws: &mut Workspace, path: &Path, pos: Position) -> Vec<Complet
             let t = p.index.var_types.get(&l.var).map(|t| t.display(a));
             let mut it = item(&l.name, CompletionItemKind::VARIABLE, t);
             it.sort_text = Some(format!("0{}", l.name));
-            out.push(it);
+            out.push(with_doc(it, p, docs::sym_doc(p, &Sym::Local(l.var))));
         }
     }
     if v < 5
@@ -681,23 +739,29 @@ pub fn completion(ws: &mut Workspace, path: &Path, pos: Position) -> Vec<Complet
             let t = p.index.global_types.get(&gid).map(|t| t.display(a));
             let mut it = item(&gl.name, CompletionItemKind::VARIABLE, t);
             it.sort_text = Some(format!("1{}", gl.name));
-            out.push(it);
+            out.push(with_doc(it, p, docs::sym_doc(p, &Sym::Global(gid))));
         }
     }
     for (name, &f) in &a.function_names {
         if seen.insert(name.clone()) {
-            out.push(fn_item(
+            let it = fn_item(
                 &docs::user_signature(a, f, name),
                 CompletionItemKind::FUNCTION,
                 "1",
-            ));
+            );
+            let doc = p
+                .index
+                .func_doc(f)
+                .cloned()
+                .or_else(|| docs::sym_doc(p, &Sym::Function(name.clone())));
+            out.push(with_doc(it, p, doc));
         }
     }
-    for c in &a.classes {
+    for (cid, c) in a.classes.iter().enumerate() {
         if seen.insert(c.name.clone()) {
             let mut it = item(&c.name, CompletionItemKind::CLASS, None);
             it.sort_text = Some(format!("1{}", c.name));
-            out.push(it);
+            out.push(with_doc(it, p, docs::sym_doc(p, &Sym::Class(cid))));
         }
     }
     if let Some(m) = e.manifest.as_deref() {
@@ -888,9 +952,13 @@ fn fix_ranges(d: &mut DocumentSymbol) {
 }
 
 /// Lexical tokens of a file (keywords, word operators, strings, numbers, comments) as
-/// `(start, end, type)` with file offsets: editors without a grammar (Neovim) highlight with
-/// them.
-fn lexical_tokens(text: &str, version: leekscript_syntax::Version) -> Vec<(usize, usize, u32)> {
+/// `(start, end, type, modifiers)` with file offsets: editors without a grammar (Neovim)
+/// highlight with them. In documentation comments, Doxygen commands are keywords and the
+/// names they document parameters, both with the `documentation` modifier.
+fn lexical_tokens(
+    text: &str,
+    version: leekscript_syntax::Version,
+) -> Vec<(usize, usize, u32, u32)> {
     use leekscript_syntax::token::TokenKind as K;
     let lexed = leekscript_syntax::lexer::lex(text, version);
     let mut out = Vec::new();
@@ -918,14 +986,27 @@ fn lexical_tokens(text: &str, version: leekscript_syntax::Version) -> Vec<(usize
             }
             _ => continue,
         };
-        out.push((s, e, ty));
+        out.push((s, e, ty, 0));
     }
-    out.extend(
-        lexed
-            .comments
-            .iter()
-            .map(|c| (c.span.start as usize, c.span.end as usize, 10)),
-    );
+    for c in &lexed.comments {
+        let (s, e) = (c.span.start as usize, c.span.end as usize);
+        let body = &text[s..e];
+        if !crate::doxygen::is_doc(body) {
+            out.push((s, e, 10, 0));
+            continue;
+        }
+        let mut at = s;
+        for (hs, he, command) in crate::doxygen::highlights(body) {
+            if s + hs > at {
+                out.push((at, s + hs, 10, DOC_MOD));
+            }
+            out.push((s + hs, s + he, if command { 7 } else { 4 }, DOC_MOD));
+            at = s + he;
+        }
+        if e > at {
+            out.push((at, e, 10, DOC_MOD));
+        }
+    }
     out
 }
 
@@ -982,11 +1063,7 @@ pub fn semantic_tokens(ws: &mut Workspace, path: &Path) -> Vec<SemanticToken> {
         }
         spans.push((s - f.start, t - f.start, ty, mods));
     }
-    spans.extend(
-        lexical_tokens(&f.text, p.version)
-            .into_iter()
-            .map(|(s, t, ty)| (s, t, ty, 0)),
-    );
+    spans.extend(lexical_tokens(&f.text, p.version));
     spans.sort_by_key(|x| (x.0, x.1));
     let mut out = Vec::new();
     let (mut line, mut col) = (0u32, 0u32);
