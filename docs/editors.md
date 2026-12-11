@@ -72,13 +72,53 @@ snapshot when one is available (otherwise they stay `arg0`, `arg1`, ...).
 ## Language server features
 
 - Diagnostics with the official error codes, aware of `include`d files.
-- Hover.
+- Hover, with the declaration's documentation comment (below).
 - Go to definition and find references.
 - Completion and signature help.
 - Document symbols.
 - Semantic tokens.
 - Rename.
 - Formatting (the same formatter as `lsc fmt`, configured by `[format]`).
+
+### Documentation comments
+
+Declarations (functions, classes, methods, constructors, fields, globals, variables) are
+documented with [Doxygen](https://www.doxygen.nl/manual/commands.html) comments: `/** … */` or
+`/*! … */` before the declaration, a run of `///` lines before it, or `///<` / `/**<` after it on
+the same line. A comment with `@file`, `@defgroup`, `@addtogroup`, `@mainpage` or `@page`
+documents a file or a group, not the declaration after it. Commands start with `@` or `\`.
+
+```leekscript
+/**
+ * @brief Cells reachable from `start`.
+ * @param start the mover's cell
+ * @param mp movement points
+ * @return the reached cells, nearest first
+ * @warning Overwrites Geo.dist.
+ * @see Geo.dist
+ */
+static Array<integer> reach(integer start, integer mp) { … }
+static integer mark = 0;   ///< Stamp of the last reach().
+```
+
+Hover shows the comment as Markdown under the signature: the brief description (`@brief`, or
+the first paragraph), the details, the parameters (`@param`, `@tparam`), the result (`@return`,
+`@retval`, `@throws`), the contracts (`@pre`, `@post`, `@invariant`), the callouts (`@note`,
+`@warning`, `@attention`, `@deprecated`, `@todo`, `@bug`) as quotes, `@see` references as links
+to their declarations (`name`, `Class.member`, `Class::member`; a trailing `()` is ignored),
+`@code … @endcode` blocks as code, and any other command (`@pure`, `@tune 3`) as a tag. Inline
+commands are converted: `@c`/`@p` to code, `@e`/`@em`/`@a` to emphasis, `@b` to bold, `@ref` to a
+link. Hovering a parameter shows its `@param` paragraph; an overriding method without a comment
+shows the comment of the method it overrides.
+
+Signature help shows the function's comment (without the parameter list) and the `@param`
+paragraph of the active parameter; completion items carry the brief description.
+
+In semantic tokens, the commands of documentation comments are `keyword` tokens and the names
+after `@param`, `@tparam`, `@retval`, `@throws`, `@p` and `@a` are `parameter` tokens, both with
+the `documentation` modifier; the rest of the comment is a `comment` token with that modifier.
+The VS Code grammar highlights the same commands, and `@code` blocks, `@see` targets and group
+names.
 
 ## VS Code
 
