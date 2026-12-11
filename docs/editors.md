@@ -92,7 +92,10 @@ snapshot when one is available (otherwise they stay `arg0`, `arg1`, ...).
 - Document symbols.
 - Semantic tokens.
 - Rename.
-- Formatting (the same formatter as `lsc fmt`, configured by `[format]`).
+- Formatting (the same formatter as `lsc fmt`, configured by `[format]`), of the whole file or
+  of a selection (the statements, or class members, it touches), and on save (below).
+- Editing: type hierarchy, include paths updated when files or folders are renamed or moved,
+  linked editing of a local's occurrences (below).
 - Inlay hints and code lenses (below).
 - Code actions: quick fixes and refactorings (below).
 
@@ -137,6 +140,22 @@ several programs only when every one of them leaves the declaration unused.
   runs of line comments, runs of `include`s, and `// region` … `// endregion` markers.
 - **Selection ranges** (expand / shrink selection): word, expression, enclosing expressions,
   statement, block, declaration.
+
+### Editing
+
+- **Type hierarchy** (VS Code: *Show Type Hierarchy*): on a class, a variable or an
+  expression of a class type; supertypes are the parent class, subtypes the direct
+  subclasses.
+- **Renaming or moving files and folders** in the editor (`workspace/willRenameFiles`):
+  every `include("…")` that names a moved file is rewritten, keeping its style (relative,
+  `/`-rooted, with or without extension), and the relative includes inside moved files are
+  fixed too. The editor shows the changes before applying them.
+- **Linked editing** (VS Code: `editor.linkedEditing`): typing over a local variable or
+  parameter renames its other occurrences in the file as you type.
+- **Format selection**: formats the top-level statements the selection touches (inside a
+  class, its members), the rest of the file untouched.
+- **Format on save**: in VS Code, `"[leekscript]": { "editor.formatOnSave": true }` in the
+  settings; in Neovim, call `vim.lsp.buf.format()` from a `BufWritePre` autocommand.
 
 ### Code lenses
 
