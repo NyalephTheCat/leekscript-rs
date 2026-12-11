@@ -32,6 +32,7 @@ pub mod docs;
 pub mod doxygen;
 pub mod edit;
 pub mod features;
+pub mod gamedata;
 pub mod index;
 pub mod inlay;
 pub mod lens;

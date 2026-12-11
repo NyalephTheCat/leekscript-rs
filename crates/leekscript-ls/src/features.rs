@@ -17,6 +17,7 @@ use lsp_types::{
 
 use crate::docs::{self, Signature};
 use crate::doxygen::Doc;
+use crate::gamedata::GameData;
 use crate::index::{Sym, class_of_type};
 use crate::program::Analysed;
 use crate::uri::path_to_uri;
@@ -243,12 +244,23 @@ pub fn message(d: &leekscript_syntax::Diagnostic) -> String {
 
 /// `textDocument/hover`.
 pub fn hover(ws: &mut Workspace, path: &Path, pos: Position) -> Option<Hover> {
+    let game = ws.game_data();
     for (e, fi) in ws.programs_of(path) {
         let g = global_offset(e, fi, pos);
         let Some(o) = e.prog.index.occ_at(g) else {
+            if let Some(h) = game.as_deref().and_then(|gd| id_hover(e, fi, pos, gd)) {
+                return Some(h);
+            }
             continue;
         };
-        let text = docs::hover(&e.prog, e.manifest.as_deref(), &o.sym, o.ty.as_ref())?;
+        let mut text = docs::hover(&e.prog, e.manifest.as_deref(), &o.sym, o.ty.as_ref())?;
+        // Game constants: what they stand for.
+        if let (Sym::Constant(name), Some(gd)) = (&o.sym, game.as_deref())
+            && let Some(d) = gd.constant_doc(name)
+        {
+            text.push_str("\n\n---\n\n");
+            text.push_str(&d);
+        }
         return Some(Hover {
             contents: HoverContents::Markup(MarkupContent {
                 kind: MarkupKind::Markdown,
@@ -258,6 +270,58 @@ pub fn hover(ws: &mut Workspace, path: &Path, pos: Position) -> Option<Hover> {
         });
     }
     None
+}
+
+/// Hover on a number given to a host function's `weapon` / `chip` / `item` parameter: the
+/// item it stands for.
+fn id_hover(e: &Entry, fi: usize, pos: Position, gd: &GameData) -> Option<Hover> {
+    let f = &e.prog.files[fi];
+    let text = &f.text;
+    let at = f.lines.offset(text, pos).min(text.len());
+    let b = text.as_bytes();
+    let mut s = at;
+    while s > 0 && b[s - 1].is_ascii_digit() {
+        s -= 1;
+    }
+    let mut end = at;
+    while end < b.len() && b[end].is_ascii_digit() {
+        end += 1;
+    }
+    if s == end
+        || (s > 0 && (is_ident_char(b[s - 1] as char) || b[s - 1] == b'.'))
+        || (end < b.len() && (is_ident_char(b[end] as char) || b[end] == b'.'))
+    {
+        return None;
+    }
+    let id: i64 = text[s..end].parse().ok()?;
+    let (open, commas) = open_call(&text[..s])?;
+    let head = text[..open].trim_end();
+    let name_start = head
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| is_ident_char(*c))
+        .last()
+        .map(|(i, _)| i)?;
+    if head[..name_start].trim_end().ends_with('.') {
+        return None;
+    }
+    let name = &head[name_start..];
+    let m = e.manifest.as_deref()?;
+    let param = &m
+        .functions
+        .iter()
+        .find(|h| h.name == name)?
+        .params
+        .get(commas)?
+        .name;
+    let doc = gd.id_doc(param, id)?;
+    Some(Hover {
+        contents: HoverContents::Markup(MarkupContent {
+            kind: MarkupKind::Markdown,
+            value: doc,
+        }),
+        range: Some(f.lines.range(text, s, end)),
+    })
 }
 
 /// `textDocument/definition`.
@@ -726,6 +790,7 @@ fn member_items(e: &Entry, c: ClassId, statics: bool, out: &mut Vec<CompletionIt
 
 /// `textDocument/completion`.
 pub fn completion(ws: &mut Workspace, path: &Path, pos: Position) -> Vec<CompletionItem> {
+    let game = ws.game_data();
     let text = ws.read(path).unwrap_or_default();
     let lines = crate::lines::LineMap::new(&text);
     let cursor = lines.offset(&text, pos);
@@ -847,8 +912,14 @@ pub fn completion(ws: &mut Workspace, path: &Path, pos: Position) -> Vec<Complet
                     leekscript_host::ConstValue::Real(r) => r.to_string(),
                     leekscript_host::ConstValue::String(s) => format!("{s:?}"),
                 };
-                let mut it = item(&c.name, CompletionItemKind::CONSTANT, Some(value));
+                let mut it = item(&c.name, CompletionItemKind::CONSTANT, Some(value.clone()));
                 it.sort_text = Some(format!("3{}", c.name));
+                if let Some(gd) = game.as_deref() {
+                    if let Some(t) = gd.tool_of_constant(&c.name) {
+                        it.detail = Some(format!("{value} · {}", gd.tool_detail(t)));
+                    }
+                    it.documentation = gd.constant_doc(&c.name).map(markdown);
+                }
                 out.push(it);
             }
         }

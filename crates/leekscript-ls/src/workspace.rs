@@ -11,6 +11,7 @@ use leekscript_host::HostManifest;
 use leekscript_syntax::token::{Keyword, TokenKind};
 use leekscript_syntax::{Version, resolve_relative};
 
+use crate::gamedata::GameData;
 use crate::program::{Analysed, Options, name_of};
 use crate::project::{ProjectConfig, load_manifest, resolve_manifest};
 
@@ -78,6 +79,8 @@ pub struct Settings {
     pub extra_diagnostics: bool,
     /// Code lenses ([`crate::lens`]).
     pub code_lens: bool,
+    /// Game data file (`data/get-all`); default: [`GameData::default_path`].
+    pub game_data_path: Option<PathBuf>,
     /// Flow narrowing in the analysis (diagnostics, hover, completion); off: the reference
     /// compiler's narrowing, as `lsc check`.
     pub narrowing: bool,
@@ -93,13 +96,14 @@ impl Default for Settings {
             extra_diagnostics: true,
             code_lens: true,
             narrowing: true,
+            game_data_path: None,
         }
     }
 }
 
 impl Settings {
     /// Applies a settings object `{ manifestPath, version, strict, inlayHints, extraDiagnostics,
-    /// codeLens, narrowing }` (unknown or missing keys keep their value; a relative manifest path is
+    /// codeLens, narrowing, gameDataPath }` (unknown or missing keys keep their value; a relative manifest path is
     /// resolved against `base`).
     pub fn apply(&mut self, value: &serde_json::Value, base: Option<&Path>) {
         if let Some(m) = value.get("manifestPath") {
@@ -132,6 +136,15 @@ impl Settings {
         }
         if let Some(x) = value.get("narrowing").and_then(serde_json::Value::as_bool) {
             self.narrowing = x;
+        }
+        if let Some(m) = value.get("gameDataPath") {
+            self.game_data_path = m.as_str().filter(|s| !s.is_empty()).map(|s| {
+                let p = PathBuf::from(s);
+                match base {
+                    Some(b) if p.is_relative() => b.join(p),
+                    _ => p,
+                }
+            });
         }
         if let Some(h) = value.get("inlayHints") {
             self.inlay.apply(h);
@@ -179,6 +192,8 @@ pub struct Workspace {
     /// Include lists by file: text hash and include targets.
     includes: HashMap<PathBuf, (u64, Vec<PathBuf>)>,
     manifests: ManifestCache,
+    /// Game data: its file, modification time and contents.
+    game: Option<(PathBuf, Option<SystemTime>, Option<Rc<GameData>>)>,
     /// Messages to show to the user (manifest or configuration problems), drained by the
     /// server.
     pub messages: Vec<String>,
@@ -244,6 +259,30 @@ impl Workspace {
             config: ProjectConfig::default(),
             config_error: None,
         }
+    }
+
+    /// The game data (reloaded when its file changes; `None` when there is none). An
+    /// explicit file that cannot be read is reported.
+    pub fn game_data(&mut self) -> Option<Rc<GameData>> {
+        let explicit = self.settings.game_data_path.clone();
+        let path = explicit.clone().or_else(GameData::default_path)?;
+        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let fresh = matches!(&self.game, Some((p, t, _)) if *p == path && *t == mtime);
+        if !fresh {
+            let loaded = if mtime.is_none() && explicit.is_none() {
+                None
+            } else {
+                match GameData::load(&path) {
+                    Ok(g) => Some(Rc::new(g)),
+                    Err(e) => {
+                        self.report(format!("LeekScript: cannot load the game data: {e}"));
+                        None
+                    }
+                }
+            };
+            self.game = Some((path, mtime, loaded));
+        }
+        self.game.as_ref().and_then(|(_, _, g)| g.clone())
     }
 
     /// The manifest of a project (cached; reloaded when the file changes).
