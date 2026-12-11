@@ -29,6 +29,7 @@ Without it the extension still highlights syntax but reports that the server cou
 | `leekscript.version` | `4` | Language version (1 to 5) for files without a `// @version:N` pragma. |
 | `leekscript.strict` | `false` | Strict mode for files without a `// @strict` pragma. |
 | `leekscript.gameDataPath` | `null` | Leek Wars game data (the site's `data/get-all` JSON): weapon and chip statistics and constant meanings in hovers and completion. Default: `~/.local/share/leekscript/leekwars-data.json`. |
+| `leekscript.opCosts` | `true` | Operation cost lenses on functions and methods: estimates, or measured once a profile is loaded. |
 | `leekscript.narrowing` | `true` | Types narrowed by checks (`if (x)`, `typeOf`, `instanceof`, guards, assignments, loops) in diagnostics, hover and completion; off: the official compiler's diagnostics. |
 | `leekscript.codeLens` | `true` | Reference counts, `overrides` / `overridden by` and subclasses above declarations. |
 | `leekscript.extraDiagnostics` | `true` | Also report unused declarations and includes (faded), unreachable code, hidden names, `@param`s that do not match, circular includes. |
@@ -40,6 +41,12 @@ Without it the extension still highlights syntax but reports that the server cou
 
 The command **LeekScript: Restart Language Server** restarts the server, for example after
 rebuilding `lsc`.
+
+**LeekScript: Profile Operations (lsc run)** runs the active file with `lsc run --profile-out`
+and **LeekScript: Load Operation Profile…** loads a profile (`lsc run --profile-out` or
+`lab profile --out` JSON): each line that ran gets a heat map with its operations, and the
+function code lenses show the measured costs (estimates otherwise). **LeekScript: Clear
+Operation Profile** removes them.
 
 ## Building and installing
 

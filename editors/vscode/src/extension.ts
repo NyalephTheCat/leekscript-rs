@@ -5,6 +5,7 @@ import {
   LanguageClientOptions,
   ServerOptions,
 } from "vscode-languageclient/node";
+import * as profile from "./profile";
 
 const SECTION = "leekscript";
 
@@ -48,6 +49,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         }
       },
     ),
+    vscode.commands.registerCommand("leekscript.profile", () => profile.profileActive(client)),
+    vscode.commands.registerCommand("leekscript.loadProfile", () => profile.loadFile(client)),
+    vscode.commands.registerCommand("leekscript.clearProfile", () => profile.clear(client)),
+    vscode.window.onDidChangeVisibleTextEditors(() => profile.refreshDecorations()),
+    { dispose: () => profile.dispose() },
     vscode.workspace.onDidChangeConfiguration(async (event) => {
       // The server path is only read at start-up; the other settings reach the running server
       // through workspace/didChangeConfiguration.
@@ -89,6 +95,7 @@ async function startClient(): Promise<void> {
       codeLens: config.get<boolean>("codeLens", true),
       narrowing: config.get<boolean>("narrowing", true),
       gameDataPath: resolveManifestPath(config.get<string | null>("gameDataPath") ?? null),
+      opCosts: config.get<boolean>("opCosts", true),
     },
     synchronize: {
       configurationSection: SECTION,

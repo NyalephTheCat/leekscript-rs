@@ -2,7 +2,7 @@
   "name": "leekscript",
   "displayName": "LeekScript",
   "description": "LeekScript language support (syntax highlighting and the leekscript-rs language server).",
-  "version": "0.21.0",
+  "version": "0.22.0",
   "publisher": "nyaleph",
   "private": true,
   "license": "MIT OR Apache-2.0",
@@ -75,6 +75,21 @@
         "command": "leekscript.showReferences",
         "title": "Show References",
         "category": "LeekScript"
+      },
+      {
+        "command": "leekscript.profile",
+        "title": "Profile Operations (lsc run)",
+        "category": "LeekScript"
+      },
+      {
+        "command": "leekscript.loadProfile",
+        "title": "Load Operation Profile…",
+        "category": "LeekScript"
+      },
+      {
+        "command": "leekscript.clearProfile",
+        "title": "Clear Operation Profile",
+        "category": "LeekScript"
       }
     ],
     "menus": {
@@ -130,6 +145,12 @@
           ],
           "default": null,
           "markdownDescription": "Leek Wars game data (the site's `data/get-all` JSON response): weapon and chip statistics, what `EFFECT_*`, `STATE_*`, `AREA_*`, `BULB_*`… constants stand for and item names for ids, in hovers and completion. Relative paths resolve against the workspace folder. When unset, `~/.local/share/leekscript/leekwars-data.json` is used if it exists.",
+          "scope": "resource"
+        },
+        "leekscript.opCosts": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Operation costs in code lenses above functions and methods: an estimate per call, or the measured cost once a profile is loaded (`LeekScript: Profile Operations`, `LeekScript: Load Operation Profile…`).",
           "scope": "resource"
         },
         "leekscript.narrowing": {
