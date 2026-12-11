@@ -886,6 +886,30 @@ fn declarations() {
 }
 
 #[test]
+fn hoisting_after_half_open_intervals() {
+    // Brackets need not balance in a body: `[a..b[` / `]a..b]` must not hide the classes and
+    // functions declared after it from the first pass.
+    let code = "var x = k() + B.g()
+class A {
+\tstatic f() { var s = 0; for (var i in [0..3[) { s += i } return s }
+\tstatic r = ]0..1]
+}
+class B { static g() { return 2 } }
+function h() { var r = [0..2[; return r }
+function k() { return 3 }
+return x";
+    for v in [Version::V4, Version::V5] {
+        let parsed = p(code, v);
+        let h = &parsed.program.hoisted;
+        let classes: Vec<&str> = h.classes.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(classes, ["A", "B"], "{v:?}");
+        let functions: Vec<&str> = h.functions.iter().map(|f| f.name.name.as_str()).collect();
+        assert_eq!(functions, ["h", "k"], "{v:?}");
+        assert_eq!(codes(code, v), [], "{v:?}");
+    }
+}
+
+#[test]
 fn hoisting() {
     let parsed = p(
         "return f(A) global g = 1 function f(a, b = 2) { } class A { } if (x) { global h }",

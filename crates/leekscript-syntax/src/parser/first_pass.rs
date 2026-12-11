@@ -259,12 +259,26 @@ impl Parser<'_> {
     }
 
     /// Skips to the next `{` and past its matching `}`.
+    ///
+    /// Only braces are counted: brackets need not balance inside a body (the half-open
+    /// intervals `[a..b[` and `]a..b]`), and counting them would swallow the declarations
+    /// that follow.
     fn skip_body(&mut self) {
         while !self.at_eof() && self.cur().kind != TokenKind::LBrace {
             self.bump();
         }
-        if !self.at_eof() {
-            self.skip_balanced();
+        let mut depth = 0usize;
+        while !self.at_eof() {
+            match self.bump().kind {
+                TokenKind::LBrace => depth += 1,
+                TokenKind::RBrace => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return;
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
