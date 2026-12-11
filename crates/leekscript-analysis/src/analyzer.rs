@@ -118,6 +118,13 @@ pub(crate) struct Analyzer<'s> {
     narrowings: Vec<Vec<(String, Type)>>,
     /// Facts deciding the map-entry narrowings ([`EntryFacts`]).
     entry_facts: EntryFacts,
+    /// Flow mode (editor diagnostics, not the reference compiler's): more narrowing forms,
+    /// narrowing by assignment, in loops, and widening at join points.
+    flow: bool,
+    /// Flow mode: the narrowing keys forgotten so far (assignments), in order.
+    forgotten: Vec<String>,
+    /// v5 type guards (`-> p is T`): the guarded parameter's index and type.
+    guards: HashMap<FuncId, (usize, Type)>,
     /// Name spans of variables, globals and named functions (unused warnings).
     name_spans: HashMap<(u8, usize), Span>,
     /// v5 generic functions: the type variable of the return type and of each parameter.
@@ -201,6 +208,9 @@ impl<'s> Analyzer<'s> {
             scopes: Vec::new(),
             narrowings: vec![Vec::new()],
             entry_facts: EntryFacts::default(),
+            flow: false,
+            forgotten: Vec::new(),
+            guards: HashMap::new(),
             generic_fns: HashMap::new(),
             name_spans: HashMap::new(),
             generic_classes: HashMap::new(),
@@ -222,6 +232,12 @@ impl<'s> Analyzer<'s> {
     }
 
     /// Sets the host functions and constants.
+    /// Flow mode: see [`crate::analyze_flow`].
+    pub(crate) fn with_flow(mut self, flow: bool) -> Self {
+        self.flow = flow;
+        self
+    }
+
     pub(crate) fn with_host(mut self, host: &'s ManifestIndex<'s>) -> Self {
         self.host = Some(host);
         self
@@ -592,7 +608,13 @@ impl<'s> Analyzer<'s> {
                 let id = self.out.func_nodes[&NodeId::of(&**f)];
                 let ret = match &f.ret {
                     Some(ReturnSpec::Type(t)) => Some(self.type_of_expr(t)),
-                    Some(ReturnSpec::Guard { .. }) => Some(Type::Bool),
+                    Some(ReturnSpec::Guard { param, ty }) => {
+                        if let Some(i) = f.params.iter().position(|p| p.name.name == param.name) {
+                            let t = self.type_of_expr(ty);
+                            self.guards.insert(id, (i, t));
+                        }
+                        Some(Type::Bool)
+                    }
                     None => None,
                 };
                 if let Some(r) = ret {
@@ -1538,6 +1560,16 @@ impl<'s> Analyzer<'s> {
         self.end_scope();
     }
 
+    /// Flow mode: after a loop that only ends when its condition is false (no `break`), what
+    /// the condition implies when false holds.
+    fn after_loop(&mut self, body: &Body, when_false: Narrowings) {
+        if !body_breaks(body)
+            && let Some(frame) = self.narrowings.last_mut()
+        {
+            frame.extend(when_false);
+        }
+    }
+
     /// Analyses a condition and returns the narrowings it implies when true and when false.
     fn cond(&mut self, e: &Expr) -> (Narrowings, Narrowings) {
         self.expr(e);
@@ -1660,10 +1692,17 @@ impl<'s> Analyzer<'s> {
         let Some(key) = self.narrow_key(e) else {
             return;
         };
-        let dot = format!("{key}.");
-        let bracket = format!("{key}[");
+        self.forget_key(&key);
+    }
+
+    /// Forgets the narrowings of a key and of what depends on it (a key ending with `[`: of
+    /// all the entries of a map).
+    fn forget_key(&mut self, key: &str) {
+        if self.flow {
+            self.forgotten.push(key.to_string());
+        }
         for frame in &mut self.narrowings {
-            frame.retain(|(k, _)| *k != key && !k.starts_with(&dot) && !k.starts_with(&bracket));
+            frame.retain(|(k, _)| !covers(key, k));
         }
     }
 
@@ -1704,11 +1743,31 @@ impl<'s> Analyzer<'s> {
                     (t, Vec::new())
                 }
                 Or => {
-                    let (_, mut f) = self.narrowings_of(left);
-                    f.extend(self.narrowings_of(right).1);
-                    (Vec::new(), f)
+                    let (lt, mut f) = self.narrowings_of(left);
+                    let (rt, rf) = self.narrowings_of(right);
+                    f.extend(rf);
+                    // Flow mode: what both sides imply holds when either is true.
+                    let t = if self.flow {
+                        self.common(&lt, &rt)
+                    } else {
+                        Vec::new()
+                    };
+                    (t, f)
                 }
                 Ne | StrictNe | IsNot | Eq | StrictEq | Is => {
+                    if self.flow
+                        && let Some((k, yes, no)) = self.type_test(left, right)
+                    {
+                        let (yes, no) = (
+                            yes.map(|t| vec![(k.clone(), t)]).unwrap_or_default(),
+                            no.map(|t| vec![(k, t)]).unwrap_or_default(),
+                        );
+                        return if matches!(op, Ne | StrictNe | IsNot) {
+                            (no, yes)
+                        } else {
+                            (yes, no)
+                        };
+                    }
                     let x = match (&left.kind, &right.kind) {
                         (_, ExprKind::Null) => left,
                         (ExprKind::Null, _) => right,
@@ -1733,12 +1792,47 @@ impl<'s> Analyzer<'s> {
                     self.out.bindings.get(&NodeId::of(&**right)),
                 ) {
                     (Some(k), Some(Binding::Class(c))) => {
-                        (vec![(k, Type::Instance(*c))], Vec::new())
+                        // Flow mode: when false, not an instance of the class or a subclass.
+                        let no = if self.flow {
+                            let t = ty(left);
+                            let rest: Vec<Type> = t
+                                .members()
+                                .into_iter()
+                                .filter(|m| {
+                                    !matches!(m, Type::Instance(x)
+                                        if self.out.class_chain(*x).contains(c))
+                                })
+                                .collect();
+                            if t.is_any() || rest.len() == t.members().len() || rest.is_empty() {
+                                Vec::new()
+                            } else {
+                                vec![(k.clone(), Type::union(rest))]
+                            }
+                        } else {
+                            Vec::new()
+                        };
+                        (vec![(k, Type::Instance(*c))], no)
                     }
                     _ => (Vec::new(), Vec::new()),
                 },
                 _ => (Vec::new(), Vec::new()),
             },
+            ExprKind::Call { callee, args }
+                if self.flow
+                    && let Some(Binding::Function(fid)) =
+                        self.out.bindings.get(&NodeId::of(&**callee))
+                    && let Some((i, g)) = self.guards.get(fid)
+                    && let Some(a) = args.get(*i)
+                    && let Some(k) = self.narrow_key(a) =>
+            {
+                // Flow mode: a v5 type guard `-> p is T`.
+                let t = ty(a);
+                let rest = subtract(&t, g, &self.out);
+                (
+                    vec![(k.clone(), g.clone())],
+                    rest.map(|r| vec![(k, r)]).unwrap_or_default(),
+                )
+            }
             ExprKind::Call { callee, args } => {
                 let (map, key) = match (&callee.kind, args.as_slice()) {
                     (ExprKind::Ident(n), [m, k])
@@ -1785,8 +1879,302 @@ impl<'s> Analyzer<'s> {
                     _ => (Vec::new(), Vec::new()),
                 }
             }
+            // Flow mode: a truthy value is not null.
+            _ if self.flow => match self.narrow_key(e) {
+                Some(k) => {
+                    let t = ty(e);
+                    if t.can_be_null() && !t.is_any() && t != Type::Null {
+                        (vec![(k, t.without_null())], Vec::new())
+                    } else {
+                        (Vec::new(), Vec::new())
+                    }
+                }
+                None => (Vec::new(), Vec::new()),
+            },
             _ => (Vec::new(), Vec::new()),
         }
+    }
+
+    /// Flow mode: the union of two types, an instance of a class dropped when one of its
+    /// superclasses is there.
+    fn join_types(&self, a: Type, b: Type) -> Type {
+        let ms = Type::union(vec![a, b]).members();
+        let kept: Vec<Type> = ms
+            .iter()
+            .filter(|m| match m {
+                Type::Instance(c) => !self.out.class_chain(*c)[1..]
+                    .iter()
+                    .any(|p| ms.contains(&Type::Instance(*p))),
+                _ => true,
+            })
+            .cloned()
+            .collect();
+        Type::union(kept)
+    }
+
+    /// Flow mode: the narrowings two sets have in common (types joined).
+    fn common(&self, a: &Narrowings, b: &Narrowings) -> Narrowings {
+        a.iter()
+            .filter_map(|(k, t)| {
+                b.iter()
+                    .rev()
+                    .find(|(x, _)| x == k)
+                    .map(|(_, u)| (k.clone(), self.join_types(t.clone(), u.clone())))
+            })
+            .collect()
+    }
+
+    /// Flow mode: `typeOf(x) == TYPE_…` (either order): the key of `x`, its type when the
+    /// test holds, and when it does not (`None`: unchanged).
+    fn type_test(&self, left: &Expr, right: &Expr) -> Option<(String, Option<Type>, Option<Type>)> {
+        fn call_and_tag<'e>(a: &'e Expr, b: &'e Expr) -> Option<(&'e Expr, &'e Expr, &'e Expr)> {
+            let ExprKind::Call { callee, args } = &strip_parens(a).kind else {
+                return None;
+            };
+            match (&callee.kind, args.as_slice()) {
+                (ExprKind::Ident(n), [x]) if n == "typeOf" => Some((callee, x, strip_parens(b))),
+                _ => None,
+            }
+        }
+        let (callee, x, tag_e) = call_and_tag(left, right).or_else(|| call_and_tag(right, left))?;
+        if !matches!(
+            self.out.bindings.get(&NodeId::of(callee)),
+            Some(Binding::System(_)) | None
+        ) || !matches!(
+            self.out.bindings.get(&NodeId::of(tag_e)),
+            Some(Binding::Constant(_))
+        ) {
+            return None;
+        }
+        let ExprKind::Ident(tag) = &tag_e.kind else {
+            return None;
+        };
+        let k = self.narrow_key(x)?;
+        let t = self
+            .out
+            .types
+            .get(&NodeId::of(x))
+            .cloned()
+            .unwrap_or(Type::Any);
+        let is = |m: &Type| -> bool {
+            match tag.as_str() {
+                "TYPE_NULL" => *m == Type::Null,
+                "TYPE_NUMBER" => m.is_number(),
+                "TYPE_BOOLEAN" => *m == Type::Bool,
+                "TYPE_STRING" => *m == Type::Str,
+                "TYPE_ARRAY" => matches!(m, Type::Array(_)),
+                "TYPE_MAP" => matches!(m, Type::Map(..)),
+                "TYPE_SET" => matches!(m, Type::Set(_)),
+                "TYPE_INTERVAL" => matches!(m, Type::Interval(_)),
+                "TYPE_FUNCTION" => matches!(m, Type::Function(_)),
+                "TYPE_CLASS" => matches!(m, Type::ClassValue(_)),
+                "TYPE_OBJECT" => matches!(m, Type::Object | Type::Instance(_)),
+                _ => false,
+            }
+        };
+        if t.is_any() {
+            let yes = match tag.as_str() {
+                "TYPE_NULL" => Type::Null,
+                "TYPE_NUMBER" => Type::union(vec![Type::Int, Type::Real]),
+                "TYPE_BOOLEAN" => Type::Bool,
+                "TYPE_STRING" => Type::Str,
+                "TYPE_ARRAY" => Type::Array(Box::new(Type::Any)),
+                "TYPE_MAP" => Type::Map(Box::new(Type::Any), Box::new(Type::Any)),
+                "TYPE_SET" => Type::Set(Box::new(Type::Any)),
+                "TYPE_INTERVAL" => Type::Interval(Box::new(Type::Any)),
+                "TYPE_CLASS" => Type::ClassValue(None),
+                _ => return None,
+            };
+            return Some((k, Some(yes), None));
+        }
+        let (yes, no): (Vec<Type>, Vec<Type>) = t.members().into_iter().partition(|m| is(m));
+        let yes = (!yes.is_empty() && !no.is_empty()).then(|| Type::union(yes));
+        let no = (!no.is_empty() && yes.is_some()).then(|| Type::union(no));
+        Some((k, yes, no))
+    }
+
+    /// Flow mode: the type of a variable after `= value`: the members of its declared type
+    /// the value's type fits (exactly, else by widening).
+    fn assigned_type(&self, decl: &Type, value: &Type) -> Option<Type> {
+        if decl.is_any() || value.is_any() {
+            return None;
+        }
+        let dm = decl.members();
+        let mut out = Vec::new();
+        for r in value.members() {
+            let exact: Vec<&Type> = dm
+                .iter()
+                .filter(|m| m.accepts(&r, &self.out) == Cast::Equals)
+                .collect();
+            let pick = if exact.is_empty() {
+                dm.iter()
+                    .filter(|m| m.accepts(&r, &self.out) == Cast::Upcast)
+                    .collect()
+            } else {
+                exact
+            };
+            if pick.is_empty() {
+                return None;
+            }
+            out.extend(pick.into_iter().cloned());
+        }
+        let t = Type::union(out);
+        (t != *decl).then_some(t)
+    }
+
+    /// Flow mode: the narrowing keys an assignment target may stand for, resolved by name
+    /// (before the code is analysed: loop bodies).
+    fn name_keys(&self, e: &Expr) -> Vec<String> {
+        match &strip_parens(strip_non_null(e)).kind {
+            ExprKind::Ident(n) => {
+                let mut v: Vec<String> = self
+                    .scopes
+                    .iter()
+                    .flat_map(|s| s.vars.iter())
+                    .filter(|(x, _)| x == n)
+                    .map(|(_, id)| format!("v{id}"))
+                    .collect();
+                if let Some(ProgName::Global(g)) = self.prog.get(n) {
+                    v.push(format!("g{g}"));
+                }
+                v.push(format!("this.{n}"));
+                v
+            }
+            ExprKind::Member { object, name, .. } => match &object.kind {
+                ExprKind::This => vec![format!("this.{}", name.name)],
+                ExprKind::Ident(_) => self
+                    .name_keys(object)
+                    .into_iter()
+                    .filter(|k| !k.starts_with("this."))
+                    .map(|k| format!("{k}.{}", name.name))
+                    .collect(),
+                _ => Vec::new(),
+            },
+            ExprKind::Index { target, .. } => self
+                .name_keys(target)
+                .into_iter()
+                .filter(|k| !k.contains('.'))
+                .map(|k| format!("{k}["))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Flow mode: forgets, before a loop, the narrowings of what its condition, body or
+    /// update assigns (they do not hold on the next iterations).
+    fn forget_assigned<'a>(&mut self, exprs: &[&'a Expr], bodies: &[&'a Body]) {
+        let mut targets: Vec<&'a Expr> = Vec::new();
+        let mut take = |e: &'a Expr, _: bool| {
+            if let ExprKind::Binary { op, left, .. } = &e.kind
+                && op.is_assignment()
+            {
+                targets.push(left);
+            }
+        };
+        for e in exprs {
+            visit_expr(e, false, &mut take);
+        }
+        for b in bodies {
+            visit_body(b, &mut take);
+        }
+        let keys: Vec<String> = targets.iter().flat_map(|t| self.name_keys(t)).collect();
+        for k in keys {
+            self.forget_key(&k);
+        }
+    }
+
+    /// Flow mode: analyses a body; its narrowings at the end (`None`: it does not reach its
+    /// end).
+    fn body_state(&mut self, b: &Body) -> Option<Narrowings> {
+        self.begin_scope();
+        self.narrowings.push(Vec::new());
+        match b {
+            Body::Block(block) => self.stmts(&block.statements),
+            Body::Single(s) => self.stmt(s),
+            Body::Empty(_) => {}
+        }
+        let frame = self.narrowings.pop().unwrap_or_default();
+        self.end_scope();
+        (!body_exits(b)).then_some(frame)
+    }
+
+    /// Flow mode: runs a branch with narrowings in force; its narrowings at the end.
+    fn branch(
+        &mut self,
+        n: Narrowings,
+        g: impl FnOnce(&mut Self) -> Option<Narrowings>,
+    ) -> Option<Narrowings> {
+        self.narrowings.push(n);
+        let st = g(self);
+        let mut frame = self.narrowings.pop().unwrap_or_default();
+        st.map(|st| {
+            frame.extend(st);
+            frame
+        })
+    }
+
+    /// Flow mode: an `if`, its branches joined: the narrowings that hold after it (`None`: no
+    /// branch reaches its end).
+    fn if_flow(&mut self, i: &IfStmt) -> Option<Narrowings> {
+        let (t, f) = self.cond(&i.cond);
+        let saved = self.narrowings.clone();
+        let mark = self.forgotten.len();
+        let a = self.branch(t, |s| s.body_state(&i.then_body));
+        let fa = self.forgotten[mark..].to_vec();
+        self.narrowings = saved.clone();
+        let mark = self.forgotten.len();
+        let b = match &i.else_branch {
+            Some(e) => self.branch(f, |s| match &e.kind {
+                ElseKind::If(inner) => s.if_flow(inner),
+                ElseKind::Else(body) => s.body_state(body),
+            }),
+            None => Some(f),
+        };
+        let fb = self.forgotten[mark..].to_vec();
+        self.narrowings = saved.clone();
+        // What a branch reaching the end assigned no longer holds as before.
+        let mut gone: Vec<String> = Vec::new();
+        if a.is_some() {
+            gone.extend(fa.iter().cloned());
+        }
+        if b.is_some() {
+            gone.extend(fb.iter().cloned());
+        }
+        for k in &gone {
+            for frame in &mut self.narrowings {
+                frame.retain(|(x, _)| !covers(k, x));
+            }
+        }
+        let (a, b) = match (a, b) {
+            (None, None) => return None,
+            (Some(x), None) | (None, Some(x)) => return Some(x),
+            (Some(a), Some(b)) => (a, b),
+        };
+        let last =
+            |n: &Narrowings, k: &str| n.iter().rev().find(|(x, _)| x == k).map(|(_, t)| t.clone());
+        let before = |k: &str, log: &[String]| {
+            if log.iter().any(|f| covers(f, k)) {
+                return None;
+            }
+            saved
+                .iter()
+                .rev()
+                .flat_map(|f| f.iter().rev())
+                .find(|(x, _)| x == k)
+                .map(|(_, t)| t.clone())
+        };
+        let mut out: Narrowings = Vec::new();
+        for (k, _) in a.iter().chain(&b) {
+            if out.iter().any(|(x, _)| x == k) {
+                continue;
+            }
+            let ta = last(&a, k).or_else(|| before(k, &fa));
+            let tb = last(&b, k).or_else(|| before(k, &fb));
+            if let (Some(x), Some(y)) = (ta, tb) {
+                out.push((k.clone(), self.join_types(x, y)));
+            }
+        }
+        Some(out)
     }
 
     fn stmt(&mut self, s: &Stmt) {
@@ -1819,10 +2207,29 @@ impl<'s> Analyzer<'s> {
             StmtKind::Var(v) => self.var_decl(v),
             StmtKind::Global(g) => self.global_decl(g),
             StmtKind::Return(r) => self.return_stmt(r, s.span),
+            StmtKind::If(i) if self.flow => {
+                if let Some(st) = self.if_flow(i)
+                    && let Some(frame) = self.narrowings.last_mut()
+                {
+                    frame.extend(st);
+                }
+            }
             StmtKind::If(i) => self.if_stmt(i),
+            StmtKind::While(w) if self.flow => {
+                self.forget_assigned(&[&w.cond], &[&w.body]);
+                let (t, f) = self.cond(&w.cond);
+                self.narrowed_by(t, |a| a.body(&w.body));
+                self.after_loop(&w.body, f);
+            }
             StmtKind::While(w) => {
                 self.cond(&w.cond);
                 self.body(&w.body);
+            }
+            StmtKind::DoWhile(d) if self.flow => {
+                self.forget_assigned(&[&d.cond], &[&d.body]);
+                self.body(&d.body);
+                let (_, f) = self.cond(&d.cond);
+                self.after_loop(&d.body, f);
             }
             StmtKind::DoWhile(d) => {
                 self.body(&d.body);
@@ -1841,9 +2248,19 @@ impl<'s> Analyzer<'s> {
                 {
                     self.out.vars[v].ty = init;
                 }
-                self.cond(&f.cond);
-                self.expr(&f.incr);
-                self.body(&f.body);
+                if self.flow {
+                    self.forget_assigned(&[&f.cond, &f.incr], &[&f.body]);
+                    let (t, n) = self.cond(&f.cond);
+                    self.narrowed_by(t, |a| {
+                        a.expr(&f.incr);
+                        a.body(&f.body);
+                    });
+                    self.after_loop(&f.body, n);
+                } else {
+                    self.cond(&f.cond);
+                    self.expr(&f.incr);
+                    self.body(&f.body);
+                }
                 self.end_scope();
             }
             StmtKind::ForIn(f) => {
@@ -1855,6 +2272,9 @@ impl<'s> Analyzer<'s> {
                     self.for_binding(k, Some(kt));
                 }
                 self.for_binding(&f.value, Some(vt));
+                if self.flow {
+                    self.forget_assigned(&[], &[&f.body]);
+                }
                 self.body(&f.body);
                 self.end_scope();
             }
@@ -1870,6 +2290,9 @@ impl<'s> Analyzer<'s> {
                 self.out.vars[v].ty = vt;
                 self.out.vars[v].uses += 1;
                 self.out.it_vars.insert(NodeId::of(f), v);
+                if self.flow {
+                    self.forget_assigned(&[], &[&f.body]);
+                }
                 self.body(&f.body);
                 self.end_scope();
             }
@@ -3068,6 +3491,21 @@ impl<'s> Analyzer<'s> {
         let rt = self.expr(right);
         let target = strip_non_null(left);
         self.forget_narrowing(target);
+        if self.flow
+            && op == Assign
+            && let Some(k) = self.narrow_key(target)
+        {
+            let decl = match self.out.bindings.get(&NodeId::of(strip_parens(target))) {
+                Some(Binding::Local(v)) => Some(self.out.vars[*v].ty.clone()),
+                Some(Binding::Global(g)) => Some(self.out.globals[*g].ty.clone()),
+                _ => None,
+            };
+            if let Some(t) = decl.and_then(|d| self.assigned_type(&d, &rt))
+                && let Some(frame) = self.narrowings.last_mut()
+            {
+                frame.push((k, t));
+            }
+        }
         self.purity_assignment(e.span, left);
         if self.is_function_name(target) {
             self.pre_err(ErrorCode::CannotRedefineFunction, e.span, vec![]);
@@ -4216,6 +4654,57 @@ fn erase_elements(t: &Type) -> Type {
 
 /// Narrowings: (key, type) pairs ([`Analyzer::narrow_key`]).
 type Narrowings = Vec<(String, Type)>;
+
+/// Whether forgetting key `forgotten` forgets key `k` (itself, its fields, its entries).
+fn covers(forgotten: &str, k: &str) -> bool {
+    if let Some(base) = forgotten.strip_suffix('[') {
+        return k.starts_with(base) && k[base.len()..].starts_with('[');
+    }
+    k == forgotten
+        || k.strip_prefix(forgotten)
+            .is_some_and(|r| r.starts_with('.') || r.starts_with('['))
+}
+
+/// `t` without the members `g` accepts as they are (`None`: nothing removed, or nothing
+/// left).
+fn subtract(t: &Type, g: &Type, h: &dyn crate::types::Hierarchy) -> Option<Type> {
+    if t.is_any() {
+        return None;
+    }
+    let ms = t.members();
+    let rest: Vec<Type> = ms
+        .iter()
+        .filter(|m| !matches!(g.accepts(m, h), Cast::Equals | Cast::Upcast))
+        .cloned()
+        .collect();
+    (!rest.is_empty() && rest.len() < ms.len()).then(|| Type::union(rest))
+}
+
+/// Whether a loop body has a `break` of its own (not of a nested loop or switch).
+fn body_breaks(b: &Body) -> bool {
+    match b {
+        Body::Block(b) => b.statements.iter().any(stmt_breaks),
+        Body::Single(s) => stmt_breaks(s),
+        Body::Empty(_) => false,
+    }
+}
+
+fn stmt_breaks(s: &Stmt) -> bool {
+    match &s.kind {
+        StmtKind::Break => true,
+        StmtKind::Block(b) => b.statements.iter().any(stmt_breaks),
+        StmtKind::If(i) => if_breaks(i),
+        _ => false,
+    }
+}
+
+fn if_breaks(i: &IfStmt) -> bool {
+    body_breaks(&i.then_body)
+        || i.else_branch.as_ref().is_some_and(|e| match &e.kind {
+            ElseKind::If(inner) => if_breaks(inner),
+            ElseKind::Else(b) => body_breaks(b),
+        })
+}
 
 /// Whether a body always leaves the enclosing block (`return`, `break`, `continue`, `throw`
 /// as its last statement).

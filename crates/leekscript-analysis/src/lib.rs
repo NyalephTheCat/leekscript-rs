@@ -373,3 +373,32 @@ pub fn analyze_with_host(parsed: &Parsed, source: &str, host: &ManifestIndex<'_>
         .with_host(host)
         .run(&parsed.program)
 }
+
+/// Like [`analyze`] (with host functions and constants when given), in flow mode: types are
+/// narrowed by more forms than the reference compiler knows, so that code proven safe by a
+/// check does not warn. This mode is meant for editors; its diagnostics may differ from the
+/// reference compiler's ([`analyze`] keeps them identical).
+///
+/// Narrowing forms, on top of the reference ones (`x != null`, `x == null` with an early
+/// exit, `instanceof`, `mapContainsKey`):
+/// - truthiness: `if (x)` (and `!x`, `x && …`) makes a nullable `x` non-null;
+/// - `typeOf(x) == TYPE_…` (or `!=`) narrows `x` to the matching union members, the other
+///   members when false;
+/// - `instanceof` when false removes the class and its subclasses from a union;
+/// - v5 type guards (`function f(p) -> p is T`): `f(x)` narrows `x` to `T`;
+/// - `a || b` narrows what both sides narrow (types joined);
+/// - assignments: after `x = value`, `x` has the members of its declared type the value
+///   fits (`N? x` given `new N()` is `N`);
+/// - loops: a `while` / `for` condition narrows the body, and holds when false after a loop
+///   with no `break`; what a loop assigns is forgotten before it;
+/// - join points: after an `if`, a variable keeps a narrowing only when every branch that
+///   reaches the end has it (types joined), branches ending in `return`, `break` or
+///   `continue` aside.
+pub fn analyze_flow(parsed: &Parsed, source: &str, host: Option<&ManifestIndex<'_>>) -> Analysis {
+    let a = analyzer::Analyzer::new(source, parsed.version.number(), parsed.strict).with_flow(true);
+    match host {
+        Some(h) => a.with_host(h),
+        None => a,
+    }
+    .run(&parsed.program)
+}
