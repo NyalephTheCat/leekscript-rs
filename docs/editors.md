@@ -79,6 +79,33 @@ snapshot when one is available (otherwise they stay `arg0`, `arg1`, ...).
 - Semantic tokens.
 - Rename.
 - Formatting (the same formatter as `lsc fmt`, configured by `[format]`).
+- Inlay hints (below).
+
+### Inlay hints
+
+- **Variable types**: the inferred type after the name of a `var` declaration with an
+  initialiser (`var cells: Array<integer> = …`), of an untyped `global`, and of `var` loop
+  variables (`for (var c: integer in cells)`: the key or element type of what is iterated).
+- **Parameter names** before the arguments of calls to user functions, methods, constructors
+  and host functions (`area(width: 3, height: 4)`), except when the argument already names the
+  parameter (a variable, field or call whose name equals, starts or ends with the parameter's,
+  case aside: `move(cell)`, `move(fromCell)`). Host parameters without a real name (`arg0`)
+  get no hint.
+- **Return types** (`-> T`) after the parameters of functions, methods and lambdas without a
+  declared one: the union of what their `return`s give (v5's own inference for v5 functions).
+
+`any` and unknown types are never shown. Each kind has an editor setting (initialization
+options or `workspace/didChangeConfiguration`, under `inlayHints`):
+
+```json
+{ "inlayHints": {
+    "variableTypes": { "enabled": true },
+    "parameterNames": { "enabled": true, "suppressWhenArgumentMatchesName": true },
+    "returnTypes": { "enabled": true } } }
+```
+
+All are on by default. When a setting changes, the server asks the client to refresh its hints
+(`workspace/inlayHint/refresh`) if the client supports it.
 
 ### Documentation comments
 
@@ -145,12 +172,18 @@ It registers the `leekscript` language for `.leek` (the official compiler's pack
 | `leekscript.manifestPath` | `null` | Host manifest; relative paths resolve against the workspace folder. |
 | `leekscript.version` | `4` | Default language version (1 to 5). |
 | `leekscript.strict` | `false` | Default strict mode. |
+| `leekscript.inlayHints.variableTypes.enabled` | `true` | Inferred types of `var` declarations and loop variables. |
+| `leekscript.inlayHints.parameterNames.enabled` | `true` | Parameter names at call sites. |
+| `leekscript.inlayHints.parameterNames.suppressWhenArgumentMatchesName` | `true` | No parameter name when the argument already names it. |
+| `leekscript.inlayHints.returnTypes.enabled` | `true` | Inferred return types of functions and lambdas. |
 | `leekscript.trace.server` | `"off"` | LSP trace in the output channel (`messages`, `verbose`). |
 
 The command **LeekScript: Restart Language Server** restarts the server, for example after
 rebuilding `lsc`.
 
-The extension sends `manifestPath`, `version` and `strict` as initialization options, and the
+VS Code shows inlay hints when `editor.inlayHints.enabled` is on (the default).
+
+The extension sends `manifestPath`, `version`, `strict` and `inlayHints` as initialization options, and the
 whole `leekscript` section through `workspace/didChangeConfiguration` whenever it changes. It
 also notifies the server when a `leekscript.toml` or `.leekscript/manifest.json` file changes.
 
