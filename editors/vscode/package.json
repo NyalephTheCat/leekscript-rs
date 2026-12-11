@@ -2,7 +2,7 @@
   "name": "leekscript",
   "displayName": "LeekScript",
   "description": "LeekScript language support (syntax highlighting and the leekscript-rs language server).",
-  "version": "0.14.1",
+  "version": "0.15.0",
   "publisher": "nyaleph",
   "private": true,
   "license": "MIT OR Apache-2.0",
