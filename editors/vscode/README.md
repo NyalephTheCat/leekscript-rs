@@ -28,6 +28,7 @@ Without it the extension still highlights syntax but reports that the server cou
 | `leekscript.manifestPath` | `null` | Host manifest JSON (functions and constants of the host, e.g. the Leek Wars fight functions). Relative paths resolve against the workspace folder. When unset, the server uses `manifest` in `leekscript.toml`, then `.leekscript/manifest.json` in the project root. |
 | `leekscript.version` | `4` | Language version (1 to 5) for files without a `// @version:N` pragma. |
 | `leekscript.strict` | `false` | Strict mode for files without a `// @strict` pragma. |
+| `leekscript.narrowing` | `true` | Types narrowed by checks (`if (x)`, `typeOf`, `instanceof`, guards, assignments, loops) in diagnostics, hover and completion; off: the official compiler's diagnostics. |
 | `leekscript.codeLens` | `true` | Reference counts, `overrides` / `overridden by` and subclasses above declarations. |
 | `leekscript.extraDiagnostics` | `true` | Also report unused declarations and includes (faded), unreachable code, hidden names, `@param`s that do not match, circular includes. |
 | `leekscript.inlayHints.variableTypes.enabled` | `true` | Inferred types after `var` names and loop variables. |

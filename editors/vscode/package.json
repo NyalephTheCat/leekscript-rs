@@ -2,7 +2,7 @@
   "name": "leekscript",
   "displayName": "LeekScript",
   "description": "LeekScript language support (syntax highlighting and the leekscript-rs language server).",
-  "version": "0.19.0",
+  "version": "0.20.0",
   "publisher": "nyaleph",
   "private": true,
   "license": "MIT OR Apache-2.0",
@@ -121,6 +121,12 @@
           "type": "boolean",
           "default": true,
           "markdownDescription": "Show code lenses: reference counts above declarations, `overrides …` / `overridden by N` on methods and subclasses on classes (also needs `#editor.codeLens#`).",
+          "scope": "resource"
+        },
+        "leekscript.narrowing": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Flow narrowing: after a check (`if (x)`, `x != null`, `typeOf(x) == TYPE_…`, `instanceof`, type guards, assignments, loop conditions…) the variable has the narrowed type in diagnostics, hover and completion, so provably safe code does not warn. Off: the official compiler's diagnostics, as `lsc check`.",
           "scope": "resource"
         },
         "leekscript.extraDiagnostics": {

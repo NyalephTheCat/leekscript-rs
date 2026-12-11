@@ -87,6 +87,7 @@ async function startClient(): Promise<void> {
       inlayHints: config.get("inlayHints"),
       extraDiagnostics: config.get<boolean>("extraDiagnostics", true),
       codeLens: config.get<boolean>("codeLens", true),
+      narrowing: config.get<boolean>("narrowing", true),
     },
     synchronize: {
       configurationSection: SECTION,
