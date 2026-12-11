@@ -440,8 +440,12 @@ pub fn format(ws: &mut Workspace, path: &Path) -> Result<Vec<TextEdit>, String> 
         .project_files(&project.root)
         .iter()
         .filter(|f| f.as_path() != path)
-        .filter_map(|f| ws.read(f))
-        .flat_map(|t| leekscript_fmt::declared_classes(&t, config.version))
+        .flat_map(|f| {
+            ws.graph
+                .outline(f, &ws.docs, config.version)
+                .classes
+                .clone()
+        })
         .collect();
     let classes: Vec<&str> = classes.iter().map(String::as_str).collect();
     let out =
@@ -1247,4 +1251,79 @@ pub fn semantic_tokens(ws: &mut Workspace, path: &Path) -> Vec<SemanticToken> {
         }
     }
     out
+}
+
+/// Completion inside the string of an `include("…")`: the folders and LeekScript files of the
+/// folder typed so far (relative to the file's folder, or to the project root after a leading
+/// `/`). `None` outside such a string.
+pub fn include_completion(
+    ws: &mut Workspace,
+    path: &Path,
+    pos: Position,
+) -> Option<Vec<CompletionItem>> {
+    let text = ws.read(path)?;
+    let lines = crate::lines::LineMap::new(&text);
+    let cursor = lines.offset(&text, pos).min(text.len());
+    let line_start = text[..cursor].rfind('\n').map_or(0, |i| i + 1);
+    let before = &text[line_start..cursor];
+    let quote = before.rfind(['"', '\''])?;
+    let head = before[..quote].trim_end();
+    let head = head.strip_suffix('(')?.trim_end();
+    if !head.ends_with("include")
+        || head[..head.len() - "include".len()]
+            .chars()
+            .next_back()
+            .is_some_and(is_ident_char)
+    {
+        return None;
+    }
+    let typed = &before[quote + 1..];
+    let (dir_part, _) = typed.rsplit_once('/').unwrap_or(("", typed));
+    let project = ws.project_of(path).root;
+    let base = if typed.starts_with('/') {
+        project.clone()
+    } else {
+        path.parent()?.to_path_buf()
+    };
+    let dir = base.join(dir_part.trim_start_matches('/'));
+    let seg_start = cursor - (typed.len() - typed.rfind('/').map_or(0, |i| i + 1));
+    let range = lines.range(&text, seg_start, cursor);
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return Some(out);
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || p == path {
+            continue;
+        }
+        let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
+        if !is_dir && !crate::workspace::is_source(&p) {
+            continue;
+        }
+        let (label, kind) = if is_dir {
+            (format!("{name}/"), CompletionItemKind::FOLDER)
+        } else {
+            (name, CompletionItemKind::FILE)
+        };
+        out.push(CompletionItem {
+            label: label.clone(),
+            kind: Some(kind),
+            sort_text: Some(format!("{}{label}", if is_dir { 0 } else { 1 })),
+            text_edit: Some(lsp::CompletionTextEdit::Edit(TextEdit {
+                range,
+                new_text: label,
+            })),
+            // A folder: offer its contents next.
+            command: is_dir.then(|| lsp::Command {
+                title: "Suggest".into(),
+                command: "editor.action.triggerSuggest".into(),
+                arguments: None,
+            }),
+            ..Default::default()
+        });
+    }
+    out.sort_by(|a, b| a.sort_text.cmp(&b.sort_text));
+    Some(out)
 }

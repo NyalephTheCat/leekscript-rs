@@ -151,7 +151,9 @@ impl Outline {
         let lines = crate::lines::LineMap::new(text);
         let h = &parsed.program.hoisted;
         let mut out = Outline {
-            classes: h.classes.iter().map(|c| c.name.clone()).collect(),
+            // Lexically (`class Name`), as the formatter finds them: a file that does not
+            // parse still declares its classes.
+            classes: leekscript_fmt::declared_classes(text, version),
             functions: h.functions.iter().map(|f| f.name.name.clone()).collect(),
             globals: h.globals.iter().map(|g| g.name.clone()).collect(),
             symbols: Vec::new(),

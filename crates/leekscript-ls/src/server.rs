@@ -103,7 +103,7 @@ pub fn capabilities() -> lsp::ServerCapabilities {
             work_done_progress_options: Default::default(),
         })),
         completion_provider: Some(lsp::CompletionOptions {
-            trigger_characters: Some(vec![".".into(), "*".into()]),
+            trigger_characters: Some(vec![".".into(), "*".into(), "/".into(), "\"".into()]),
             ..Default::default()
         }),
         signature_help_provider: Some(lsp::SignatureHelpOptions {
@@ -404,6 +404,11 @@ impl Server<'_> {
                     if let Some(path) = uri_to_path(&c.uri) {
                         if is_source(&path) {
                             let listing = c.typ != lsp::FileChangeType::CHANGED;
+                            // An open file's text comes from the editor: saving it changes
+                            // nothing.
+                            if !listing && self.ws.docs.contains_key(&path) {
+                                continue;
+                            }
                             self.ws.graph.changed(&path, listing);
                             self.dirty.insert(path);
                         } else {
@@ -620,7 +625,13 @@ impl Server<'_> {
                 let p: lsp::CompletionParams = params(r.params).map_err(err)?;
                 let tp = p.text_document_position;
                 let path = path_of(&tp.text_document.uri)?;
-                let items = features::completion(ws, &path, tp.position);
+                let trigger = p.context.and_then(|c| c.trigger_character);
+                let items = match features::include_completion(ws, &path, tp.position) {
+                    Some(items) => items,
+                    // `/` and `"` only complete include paths.
+                    None if matches!(trigger.as_deref(), Some("/" | "\"")) => Vec::new(),
+                    None => features::completion(ws, &path, tp.position),
+                };
                 json(to(lsp::CompletionResponse::Array(items)))
             }
             req::SignatureHelpRequest::METHOD => {

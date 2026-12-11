@@ -2,7 +2,9 @@
 //!
 //! Quick fixes: insert a missing `;` (`for` headers), remove an unused variable, function or
 //! include, rename an unused parameter to `_name`, add the `include` declaring an unknown
-//! name. Refactorings: write the inferred type of a `var` or the inferred return type of a
+//! name, change an unknown name to a close known one, create a missing field or method in its
+//! class ([`crate::fixes`]). Refactorings: write the inferred type of a `var`, the element
+//! types of a bare `Array` / `Set` / `Map` declaration or the inferred return type of a
 //! function, extract a variable, extract a function, convert a counting `for` to a `for … in`
 //! interval, convert an `if` / `else if` chain testing one value to a `switch`.
 
@@ -10,8 +12,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use leekscript_analysis::Type;
+use leekscript_syntax::Span;
 use leekscript_syntax::ast::*;
-use leekscript_syntax::{ParseOptions, Span};
 use lsp_types as lsp;
 use lsp_types::{CodeAction, CodeActionKind, CodeActionOrCommand, Range, TextEdit};
 
@@ -135,6 +137,27 @@ pub fn code_actions(
         .iter()
         .map(|n| (n.clone(), declaring_files(ws, path, n)))
         .collect();
+    // Known names close to unknown ones: what completion offers where they are written.
+    let suggestions: Vec<(usize, String, Vec<String>)> = diagnostics
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| crate::fixes::UNKNOWN_NAME_CODES.contains(&code_of(d)))
+        .filter_map(|(i, d)| {
+            let lines = LineMap::new(&text);
+            let (s, e) = (
+                lines.offset(&text, d.range.start),
+                lines.offset(&text, d.range.end),
+            );
+            let name = text.get(s..e)?.to_string();
+            let items = crate::features::completion(ws, path, d.range.end);
+            let known = items
+                .iter()
+                .filter(|it| it.kind != Some(lsp::CompletionItemKind::KEYWORD))
+                .map(|it| it.label.as_str());
+            let found = crate::fixes::closest(&name, known);
+            (!found.is_empty()).then_some((i, name, found))
+        })
+        .collect();
     let root = ws.project_of(path).root;
     let entry = ws
         .programs_of(path)
@@ -156,7 +179,7 @@ pub fn code_actions(
     };
     let mut out = Vec::new();
     if wants(&CodeActionKind::QUICKFIX) {
-        for d in diagnostics {
+        for (i, d) in diagnostics.iter().enumerate() {
             match code_of(d) {
                 "END_OF_INSTRUCTION_EXPECTED" => out.extend(missing_semicolon(&cx, d)),
                 "UNUSED_VARIABLE" | "UNUSED_PARAMETER" => out.extend(unused_variable(&cx, d)),
@@ -170,7 +193,18 @@ pub fn code_actions(
                         out.extend(add_include(&cx, &root, d, name, files));
                     }
                 }
+                "CLASS_MEMBER_DOES_NOT_EXIST" | "CLASS_STATIC_MEMBER_DOES_NOT_EXIST" => {
+                    out.extend(missing_member(&cx, d));
+                }
                 _ => {}
+            }
+            if let Some((_, name, found)) = suggestions.iter().find(|(j, ..)| *j == i) {
+                out.extend(crate::fixes::did_you_mean(
+                    &path_to_uri(path),
+                    d,
+                    name,
+                    found,
+                ));
             }
         }
     }
@@ -583,16 +617,7 @@ fn declaring_files(ws: &mut Workspace, path: &Path, name: &str) -> Vec<PathBuf> 
         if f == path || in_program.contains(&f) {
             continue;
         }
-        let Some(text) = ws.read(&f) else { continue };
-        if !text.contains(name) {
-            continue;
-        }
-        let parsed = leekscript_syntax::parse(&text, &ParseOptions::new(version));
-        let h = &parsed.program.hoisted;
-        if h.classes.iter().any(|c| c.name == name)
-            || h.functions.iter().any(|f| f.name.name == name)
-            || h.globals.iter().any(|g| g.name == name)
-        {
+        if ws.graph.outline(&f, &ws.docs, version).declares(name) {
             out.push(f);
         }
     }
@@ -616,6 +641,31 @@ pub fn include_path(root: &Path, from: &Path, target: &Path) -> String {
     let mut parts: Vec<String> = vec!["..".to_string(); dir.len() - common];
     parts.extend(to[common..].iter().cloned());
     parts.join("/")
+}
+
+/// "Create field / method" for a member a user class lacks (`this.m`, `x.m`, `C.m`).
+fn missing_member(cx: &Ctx<'_>, d: &lsp::Diagnostic) -> Option<CodeActionOrCommand> {
+    let (p, fi) = cx.prog()?;
+    let (s, e) = (cx.offset(d.range.start), cx.offset(d.range.end));
+    let member = cx.text.get(s..e)?;
+    // The message's parameters: `member, object, Class` or, for statics, `Class, member`.
+    let params: Vec<&str> = d.message.split_once(": ")?.1.split(", ").collect();
+    let statics = code_of(d) == "CLASS_STATIC_MEMBER_DOES_NOT_EXIST";
+    let class = if statics {
+        *params.first()?
+    } else {
+        *params.last()?
+    };
+    if !p.analysis.class_names.contains_key(class) {
+        return None;
+    }
+    let base = p.files[fi].start;
+    let span = Span {
+        start: (s + base) as u32,
+        end: (e + base) as u32,
+    };
+    let usage = crate::fixes::member_use(p, span);
+    crate::fixes::create_member(p, d, class, member, statics, &usage)
 }
 
 fn add_include(
@@ -719,7 +769,7 @@ fn ancestors<'a>(cx: &Ctx<'a>, s: usize, e: usize) -> Vec<Node<'a>> {
 }
 
 /// A type as LeekScript writes it, when it can be written.
-fn writable(p: &Analysed, t: &Type) -> Option<String> {
+pub(crate) fn writable(p: &Analysed, t: &Type) -> Option<String> {
     if p.version.number() < 4 {
         return None;
     }
@@ -758,6 +808,23 @@ fn add_types(cx: &Ctx<'_>, at: usize) -> Vec<CodeActionOrCommand> {
     let mut out = Vec::new();
     match &st.kind {
         StmtKind::Var(v) => {
+            if let DeclKind::Typed(ty) = &v.kind {
+                if let [item] = &v.items[..]
+                    && let Some(init) = &item.init
+                    && let Some((span, t)) = crate::fixes::type_arguments(p, ty, init)
+                {
+                    let (s, e) = cx.local(span);
+                    out.push(action(
+                        format!("Declare the element types `{t}`"),
+                        CodeActionKind::REFACTOR_REWRITE,
+                        cx.path,
+                        vec![cx.edit(s, e, t)],
+                        None,
+                        false,
+                    ));
+                }
+                return out;
+            }
             let DeclKind::Var(kw) = &v.kind else {
                 return out;
             };

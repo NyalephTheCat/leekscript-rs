@@ -5,9 +5,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use leekscript_analysis::{ClassId, Type};
-use leekscript_syntax::ast::{MemberKind, StmtKind};
 use leekscript_syntax::token::{Keyword, TokenKind};
-use leekscript_syntax::{ParseOptions, Span, Version};
+use leekscript_syntax::{Span, Version};
 use lsp_types as lsp;
 use lsp_types::{
     CallHierarchyIncomingCall, CallHierarchyItem, CallHierarchyOutgoingCall, DocumentHighlight,
@@ -71,69 +70,26 @@ pub fn workspace_symbols(ws: &mut Workspace, query: &str) -> Vec<lsp::SymbolInfo
     files.dedup();
     let mut out = Vec::new();
     for path in files {
-        let Some(text) = ws.read(&path) else { continue };
         let version = ws
             .project_of(&path)
             .config
             .language_version()
             .unwrap_or(ws.settings.version);
-        let parsed = leekscript_syntax::parse(&text, &ParseOptions::new(version));
-        let lines = LineMap::new(&text);
+        // Parsed once per version of the file (the include graph caches it).
+        let outline = ws.graph.outline(&path, &ws.docs, version);
         let uri = path_to_uri(&path);
-        let mut push = |name: &str, kind: SymbolKind, span: Span, container: Option<&str>| {
-            if name.is_empty() || !fuzzy(name, query) {
-                return;
+        for sym in &outline.symbols {
+            if !fuzzy(&sym.name, query) {
+                continue;
             }
             out.push(lsp::SymbolInformation {
-                name: name.to_string(),
-                kind,
+                name: sym.name.clone(),
+                kind: sym.kind,
                 tags: None,
                 deprecated: None,
-                location: Location::new(
-                    uri.clone(),
-                    lines.range(&text, span.start as usize, span.end as usize),
-                ),
-                container_name: container.map(str::to_string),
+                location: Location::new(uri.clone(), sym.range),
+                container_name: sym.container.clone(),
             });
-        };
-        for s in &parsed.program.statements {
-            let s = match &s.kind {
-                StmtKind::Export(leekscript_syntax::ast::ExportDecl::Decl(d)) => &**d,
-                _ => s,
-            };
-            match &s.kind {
-                StmtKind::Function(f) => {
-                    push(&f.name.name, SymbolKind::FUNCTION, f.name.span, None)
-                }
-                StmtKind::Class(c) => {
-                    push(&c.name.name, SymbolKind::CLASS, c.name.span, None);
-                    for m in &c.members {
-                        match &m.kind {
-                            MemberKind::Field { name, .. } => {
-                                push(&name.name, SymbolKind::FIELD, name.span, Some(&c.name.name))
-                            }
-                            MemberKind::Method { name, .. } => push(
-                                &name.name,
-                                SymbolKind::METHOD,
-                                name.span,
-                                Some(&c.name.name),
-                            ),
-                            MemberKind::Constructor { .. } => {}
-                        }
-                    }
-                }
-                StmtKind::Global(g) => {
-                    for i in &g.items {
-                        push(&i.name.name, SymbolKind::VARIABLE, i.name.span, None);
-                    }
-                }
-                StmtKind::Var(v) => {
-                    for i in &v.items {
-                        push(&i.name.name, SymbolKind::VARIABLE, i.name.span, None);
-                    }
-                }
-                _ => {}
-            }
         }
         if out.len() > 2000 {
             break;

@@ -39,6 +39,7 @@ pub mod docs;
 pub mod doxygen;
 pub mod edit;
 pub mod features;
+pub mod fixes;
 pub mod gamedata;
 pub mod graph;
 pub mod index;

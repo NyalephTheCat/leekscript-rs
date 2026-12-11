@@ -197,8 +197,7 @@ pub fn format_range(
     let classes: Vec<String> = ws
         .project_files(&project.root)
         .iter()
-        .filter_map(|f| ws.read(f))
-        .flat_map(|t| leekscript_fmt::declared_classes(&t, version))
+        .flat_map(|f| ws.graph.outline(f, &ws.docs, version).classes.clone())
         .collect();
     let classes: Vec<&str> = classes.iter().map(String::as_str).collect();
     let options = leekscript_syntax::ParseOptions {
