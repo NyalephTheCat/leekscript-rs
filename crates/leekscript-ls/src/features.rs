@@ -1191,7 +1191,21 @@ pub fn semantic_tokens(ws: &mut Workspace, path: &Path) -> Vec<SemanticToken> {
                     .get(&(*c, n.clone()))
                     .copied()
                     .unwrap_or(false);
-                (if method { 1 } else { 5 }, if st { 1 << 2 } else { 0 })
+                // A `final` field (a class constant when static) is read-only.
+                let fin = !method
+                    && a.class_chain(*c)
+                        .into_iter()
+                        .flat_map(|k| {
+                            a.classes[k]
+                                .fields
+                                .iter()
+                                .chain(&a.classes[k].static_fields)
+                        })
+                        .any(|f| &f.name == n && f.is_final);
+                (
+                    if method { 1 } else { 5 },
+                    if st { 1 << 2 } else { 0 } | if fin { 1 << 1 } else { 0 },
+                )
             }
             Sym::System(n) => {
                 let dep = e

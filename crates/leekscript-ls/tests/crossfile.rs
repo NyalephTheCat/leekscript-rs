@@ -15,8 +15,8 @@ const ITEM: &str = "/** A weapon or a chip. */\nclass Item {\n\tinteger cost = 1
 const WORLD: &str = "class World {\n\tArray<Item> items = [new Item()]\n}\n";
 /// brain.ls comes before node.ls: `Node` is declared later in the program.
 const SEARCH: &str = "include(\"brain.ls\")\ninclude(\"node.ls\")\n";
-const BRAIN: &str = "class Brain {\n\tItem? pick(World w) {\n\t\tItem? best = null\n\t\tfor (Item it in w.items) {\n\t\t\tif (best == null || it.cost < best.cost) { best = it }\n\t\t}\n\t\tNode? n = null\n\t\tvar first = new Item()\n\t\treturn best\n\t}\n}\n";
-const NODE: &str = "class Node {\n\tinteger depth = 0\n}\n";
+const BRAIN: &str = "class Brain {\n\tItem? pick(World w) {\n\t\tItem? best = null\n\t\tfor (Item it in w.items) {\n\t\t\tif (best == null || it.cost < best.cost) { best = it }\n\t\t}\n\t\tNode? n = null\n\t\tvar first = new Item()\n\t\tdebug(Node.MAX)\n\t\treturn best\n\t}\n}\n";
+const NODE: &str = "class Node {\n\tinteger depth = 0\n\tstatic final integer MAX = 3\n}\n";
 const FUN: &str = "include(\"pipo.ls\")\n";
 /// Included by main.ls (through fun.ls) and by preview.ls.
 const PIPO: &str = "function pipo() { return 1 }\n";
@@ -165,6 +165,21 @@ fn a_file_sees_its_program() {
     });
     let data: Vec<u32> = serde_json::from_value(t["data"].clone()).unwrap();
     assert!(data.chunks(5).any(|c| c[3] == 2), "{data:?}");
+    // `Node.MAX`, a static final field of another file: a static read-only property.
+    let max = pos(BRAIN, "MAX", 0, 0);
+    let (mut line, mut col) = (0, 0);
+    let mut found = None;
+    for c in data.chunks(5) {
+        if c[0] > 0 {
+            col = 0;
+        }
+        line += c[0];
+        col += c[1];
+        if line == max.line && col == max.character {
+            found = Some((c[3], c[4]));
+        }
+    }
+    assert_eq!(found, Some((5, (1 << 1) | (1 << 2))), "{data:?}");
 
     // The program of brain.ls: main.ls.
     let info = s.raw_request("leekscript/programInfo", json!({ "uri": brain }));
