@@ -83,7 +83,7 @@ snapshot when one is available (otherwise they stay `arg0`, `arg1`, ...).
 ## Language server features
 
 - Diagnostics with the official error codes, aware of `include`d files, and the editor's own
-  (below).
+  (below); types narrowed by checks (below).
 - Hover, with the declaration's documentation comment (below).
 - Go to definition and find references.
 - Navigation: workspace symbols, go to type definition, go to implementation, call hierarchy,
@@ -98,6 +98,33 @@ snapshot when one is available (otherwise they stay `arg0`, `arg1`, ...).
   linked editing of a local's occurrences (below).
 - Inlay hints and code lenses (below).
 - Code actions: quick fixes and refactorings (below).
+
+### Type narrowing
+
+The editor analyses code in *flow mode* (setting `narrowing`, on by default): after a check,
+a variable (or `this.f`, `x.f`, `m[k]`) has the narrowed type in diagnostics, hover,
+completion and type navigation, so code that a check makes safe does not warn (strict mode's
+`DANGEROUS_CONVERSION…`, `MAY_NOT_BE_INDEXABLE`, member accesses on nullable values…).
+`lsc check` keeps the official compiler's narrowing, so that its diagnostics stay identical to
+the reference; turning `narrowing` off gives the same in the editor.
+
+On top of the official forms (`x != null`, `x == null` with an early exit, `instanceof`,
+`mapContainsKey` / `containsKey`, in `if`, `&&`, `||` and ternaries), flow mode knows:
+
+| Form | Narrows |
+| --- | --- |
+| `if (x)`, `!x`, `x && …`, `x ? … : …` | a nullable `x` to non-null when true |
+| `typeOf(x) == TYPE_ARRAY` (any `TYPE_…`, `==` / `!=`, either order) | `x` to the matching members of its union (an `any` to the type), the others when false |
+| `x instanceof C` | when false: removes `C` and its subclasses from a union |
+| `isT(x)` with `function isT(p) -> p is T` (v5 type guards) | `x` to `T`, the other members when false |
+| `a \|\| b` | what both sides narrow (types joined) |
+| `x = value` | `x` to the members of its declared type the value fits (`N? x = …; x = new N()`: `N`) |
+| `while (c)`, `for (…; c; …)` | the body by `c`; after the loop (no `break`), by `!c`; `do … while (c)` too |
+
+Narrowings widen back where they may no longer hold: after an `if`, a variable keeps a
+narrowing only when every branch reaching the end has it (types joined; a branch ending in
+`return`, `break` or `continue` does not count), and what a loop assigns is forgotten before
+the loop.
 
 ### Editor diagnostics
 
@@ -304,6 +331,7 @@ It registers the `leekscript` language for `.leek` (the official compiler's pack
 | `leekscript.manifestPath` | `null` | Host manifest; relative paths resolve against the workspace folder. |
 | `leekscript.version` | `4` | Default language version (1 to 5). |
 | `leekscript.strict` | `false` | Default strict mode. |
+| `leekscript.narrowing` | `true` | Flow narrowing in diagnostics, hover and completion; off: the official compiler's diagnostics, as `lsc check`. |
 | `leekscript.codeLens` | `true` | Reference counts, overrides and subclasses above declarations. |
 | `leekscript.extraDiagnostics` | `true` | The editor's own diagnostics (unused declarations, unreachable code, hidden names, documentation parameters, circular includes). |
 | `leekscript.inlayHints.variableTypes.enabled` | `true` | Inferred types of `var` declarations and loop variables. |
@@ -317,8 +345,8 @@ rebuilding `lsc`.
 
 VS Code shows inlay hints when `editor.inlayHints.enabled` is on (the default).
 
-The extension sends `manifestPath`, `version`, `strict`, `inlayHints`, `extraDiagnostics` and
-`codeLens` as initialization options, and the
+The extension sends `manifestPath`, `version`, `strict`, `inlayHints`, `extraDiagnostics`,
+`codeLens` and `narrowing` as initialization options, and the
 whole `leekscript` section through `workspace/didChangeConfiguration` whenever it changes. It
 also notifies the server when a `leekscript.toml` or `.leekscript/manifest.json` file changes.
 
