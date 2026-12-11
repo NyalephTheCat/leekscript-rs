@@ -234,6 +234,23 @@ the `documentation` modifier; the rest of the comment is a `comment` token with 
 The VS Code grammar highlights the same commands, and `@code` blocks, `@see` targets and group
 names.
 
+Typing `/**` on the line above a function, method, constructor, class, field or variable offers
+a documentation skeleton (completion item `/** */`, triggered by `*`):
+
+```
+/**
+ * @brief |
+ * @param cell (integer)
+ * @param units
+ * @return (Array)
+ */
+```
+
+One `@param` per parameter with its written type, else the inferred one when it is known;
+`@return` when the function returns a value (with its written or inferred type), not for
+`void`. Tab moves through the placeholders. In VS Code, Enter inside the comment continues it
+with ` * `.
+
 ## VS Code
 
 The extension lives in `editors/vscode/` and is not published on the Marketplace. Build it with
