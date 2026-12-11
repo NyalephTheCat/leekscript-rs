@@ -43,9 +43,20 @@ indent-style = "tabs"                    # or "spaces"
 indent-width = 4
 max-width = 100
 brace-style = "same-line"                # or "next-line"
+doc-comments = true                      # normalise and rewrap documentation comments
 ```
 
 A `// @version:N` or `// @strict` pragma in a file always wins over these defaults.
+
+With `doc-comments` (the default), formatting also tidies documentation comments written over
+several lines (`/** … */`, `/*! … */`): every line starts with ` * ` under the opening's `*`,
+paragraphs are rewrapped to `max-width` with continuation lines under the text after their
+`@command`, consecutive `@param` descriptions are aligned, empty lines are collapsed with one
+between the brief and the details. `@code` / `@verbatim` and fenced blocks, indented blocks,
+tables, headings and one-line commands (`@file`, `@defgroup`, `@ingroup`…) are kept as
+written, list items keep their indentation. Only spaces and line breaks change: the formatter
+checks that the comment's words are the same. One-line doc comments and `///` comments are
+left as written.
 
 ### Host manifest
 

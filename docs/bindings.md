@@ -18,7 +18,7 @@ the boundary, so they answer exactly what the Rust API answers.
 |---|---|---|
 | `parse` | `source`, `name` (root file name, default `/<snippet>`), `files` (name → text, for `include`), `version` (1–5, default 4), `strict` | `{ok, version, strict, files, diagnostics}` (syntax only) |
 | `check` | as `parse`, plus `manifest` (a [host manifest](https://nyalephthecat.github.io/leekwars-dev/design/host-interface.html)) | `{ok, version, strict, files, diagnostics}` |
-| `format` | `source`, `version`, `config` (`indent-style`, `indent-width`, `max-width`, `brace-style`, as in `leekscript.toml`) | `{formatted, changed}`; a file with syntax errors fails |
+| `format` | `source`, `version`, `config` (`indent-style`, `indent-width`, `max-width`, `brace-style`, `doc-comments`, as in `leekscript.toml`) | `{formatted, changed}`; a file with syntax errors fails |
 | `run` | `source`, `version`, `strict`, `max_ops`, `max_ram`, `max_depth`, `seed`, `manifest` | `{result, ops, ram, error, diagnostics, logs}` |
 | AI | as `check`, plus `seed`, `max_ram`, `max_depth`; then turns with a budget | turn: `{result, ops, ram, error, logs, trace}` |
 
