@@ -31,6 +31,9 @@ pub fn capabilities() -> lsp::ServerCapabilities {
         hover_provider: Some(lsp::HoverProviderCapability::Simple(true)),
         inlay_hint_provider: Some(lsp::OneOf::Left(true)),
         workspace_symbol_provider: Some(lsp::OneOf::Left(true)),
+        code_lens_provider: Some(lsp::CodeLensOptions {
+            resolve_provider: Some(false),
+        }),
         type_definition_provider: Some(lsp::TypeDefinitionProviderCapability::Simple(true)),
         implementation_provider: Some(lsp::ImplementationProviderCapability::Simple(true)),
         call_hierarchy_provider: Some(lsp::CallHierarchyServerCapability::Simple(true)),
@@ -474,6 +477,11 @@ impl Server<'_> {
                 let p: lsp::InlayHintParams = params(r.params).map_err(err)?;
                 let path = path_of(&p.text_document.uri)?;
                 json(to(crate::inlay::inlay_hints(ws, &path, p.range)))
+            }
+            req::CodeLensRequest::METHOD => {
+                let p: lsp::CodeLensParams = params(r.params).map_err(err)?;
+                let path = path_of(&p.text_document.uri)?;
+                json(to(crate::lens::code_lenses(ws, &path)))
             }
             req::WorkspaceSymbolRequest::METHOD => {
                 let p: lsp::WorkspaceSymbolParams = params(r.params).map_err(err)?;

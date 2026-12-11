@@ -33,6 +33,7 @@ pub mod doxygen;
 pub mod features;
 pub mod index;
 pub mod inlay;
+pub mod lens;
 pub mod lines;
 pub mod lints;
 pub mod nav;
