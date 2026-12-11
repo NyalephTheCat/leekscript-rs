@@ -131,7 +131,40 @@ impl Server<'_> {
                     return Ok(());
                 }
             }
-            self.flush()?;
+            self.safe_flush()?;
+        }
+    }
+
+    /// Runs `f`, turning a panic into an error logged to the client: a bug in one feature
+    /// must not stop the server.
+    fn guarded<T>(
+        &mut self,
+        what: &str,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> Result<std::result::Result<T, String>> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self))) {
+            Ok(v) => Ok(Ok(v)),
+            Err(payload) => {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unknown panic".into());
+                let text = format!("LeekScript language server: internal error in {what}: {msg}");
+                self.notify::<notif::LogMessage>(lsp::LogMessageParams {
+                    typ: lsp::MessageType::ERROR,
+                    message: text.clone(),
+                })?;
+                Ok(Err(text))
+            }
+        }
+    }
+
+    /// [`Server::flush`], surviving a panic of the analysis.
+    fn safe_flush(&mut self) -> Result<()> {
+        match self.guarded("analysis", |s| s.flush())? {
+            Ok(r) => r,
+            Err(_) => Ok(()),
         }
     }
 
@@ -142,11 +175,13 @@ impl Server<'_> {
                 if self.conn.handle_shutdown(&r)? {
                     return Ok(true);
                 }
-                self.flush()?;
+                self.safe_flush()?;
                 let id = r.id.clone();
-                let resp = match self.request(r) {
-                    Ok(v) => Response::new_ok(id, v),
-                    Err(e) => Response::new_err(id, ErrorCode::RequestFailed as i32, e),
+                let method = r.method.clone();
+                let resp = match self.guarded(&method, |s| s.request(r))? {
+                    Ok(Ok(v)) => Response::new_ok(id, v),
+                    Ok(Err(e)) => Response::new_err(id, ErrorCode::RequestFailed as i32, e),
+                    Err(e) => Response::new_err(id, ErrorCode::InternalError as i32, e),
                 };
                 self.conn.sender.send(Message::Response(resp))?;
             }
@@ -154,7 +189,10 @@ impl Server<'_> {
                 if n.method == notif::Exit::METHOD {
                     return Ok(true);
                 }
-                self.notification(n)?;
+                let method = n.method.clone();
+                if let Ok(r) = self.guarded(&method, |s| s.notification(n))? {
+                    r?;
+                }
             }
             Message::Response(_) => {}
         }

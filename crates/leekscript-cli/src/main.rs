@@ -111,7 +111,19 @@ enum Command {
         output: PathBuf,
     },
     /// Start the language server on standard input / output.
-    Lsp,
+    Lsp {
+        /// Use standard input / output (the only transport; accepted because LSP clients such
+        /// as vscode-languageclient pass it).
+        #[arg(long)]
+        stdio: bool,
+        /// The client's process id (accepted, ignored).
+        #[arg(long = "clientProcessId", value_name = "PID")]
+        client_process_id: Option<String>,
+        /// Other arguments of LSP clients: ignored, except the transports other than stdio
+        /// (`--socket`, `--pipe`, `--node-ipc`), which are refused.
+        #[arg(hide = true, allow_hyphen_values = true, trailing_var_arg = true)]
+        rest: Vec<String>,
+    },
     /// Host manifests.
     Manifest {
         #[command(subcommand)]
@@ -153,9 +165,18 @@ fn main() -> ExitCode {
             (None, None) => Err("a file or --plugin is required".into()),
         },
         Command::Compile { file, lang, output } => compile_plugin(&file, &lang, &output),
-        Command::Lsp => leekscript_ls::run_stdio()
-            .map(|()| ExitCode::SUCCESS)
-            .map_err(|e| e.to_string()),
+        Command::Lsp { rest, .. } => match rest.iter().find(|a| {
+            ["--socket", "--pipe", "--node-ipc", "--port"]
+                .iter()
+                .any(|t| a.as_str() == *t || a.starts_with(&format!("{t}=")))
+        }) {
+            Some(t) => Err(format!(
+                "unsupported transport `{t}`: the language server only speaks over stdio"
+            )),
+            None => leekscript_ls::run_stdio()
+                .map(|()| ExitCode::SUCCESS)
+                .map_err(|e| e.to_string()),
+        },
         Command::Manifest {
             command: ManifestCommand::Validate { file },
         } => validate_manifest(&file),
