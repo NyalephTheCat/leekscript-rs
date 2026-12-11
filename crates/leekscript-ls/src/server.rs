@@ -30,6 +30,17 @@ pub fn capabilities() -> lsp::ServerCapabilities {
         )),
         hover_provider: Some(lsp::HoverProviderCapability::Simple(true)),
         inlay_hint_provider: Some(lsp::OneOf::Left(true)),
+        workspace_symbol_provider: Some(lsp::OneOf::Left(true)),
+        type_definition_provider: Some(lsp::TypeDefinitionProviderCapability::Simple(true)),
+        implementation_provider: Some(lsp::ImplementationProviderCapability::Simple(true)),
+        call_hierarchy_provider: Some(lsp::CallHierarchyServerCapability::Simple(true)),
+        document_highlight_provider: Some(lsp::OneOf::Left(true)),
+        document_link_provider: Some(lsp::DocumentLinkOptions {
+            resolve_provider: Some(false),
+            work_done_progress_options: Default::default(),
+        }),
+        folding_range_provider: Some(lsp::FoldingRangeProviderCapability::Simple(true)),
+        selection_range_provider: Some(lsp::SelectionRangeProviderCapability::Simple(true)),
         code_action_provider: Some(lsp::CodeActionProviderCapability::Options(
             lsp::CodeActionOptions {
                 code_action_kinds: Some(vec![
@@ -463,6 +474,64 @@ impl Server<'_> {
                 let p: lsp::InlayHintParams = params(r.params).map_err(err)?;
                 let path = path_of(&p.text_document.uri)?;
                 json(to(crate::inlay::inlay_hints(ws, &path, p.range)))
+            }
+            req::WorkspaceSymbolRequest::METHOD => {
+                let p: lsp::WorkspaceSymbolParams = params(r.params).map_err(err)?;
+                let syms = crate::nav::workspace_symbols(ws, &p.query);
+                json(to(lsp::WorkspaceSymbolResponse::Flat(syms)))
+            }
+            req::GotoTypeDefinition::METHOD => {
+                let p: lsp::GotoDefinitionParams = params(r.params).map_err(err)?;
+                let tp = p.text_document_position_params;
+                let path = path_of(&tp.text_document.uri)?;
+                let locs = crate::nav::type_definition(ws, &path, tp.position);
+                json(to(lsp::GotoDefinitionResponse::Array(locs)))
+            }
+            req::GotoImplementation::METHOD => {
+                let p: lsp::GotoDefinitionParams = params(r.params).map_err(err)?;
+                let tp = p.text_document_position_params;
+                let path = path_of(&tp.text_document.uri)?;
+                let locs = crate::nav::implementations(ws, &path, tp.position);
+                json(to(lsp::GotoDefinitionResponse::Array(locs)))
+            }
+            req::DocumentHighlightRequest::METHOD => {
+                let p: lsp::DocumentHighlightParams = params(r.params).map_err(err)?;
+                let tp = p.text_document_position_params;
+                let path = path_of(&tp.text_document.uri)?;
+                json(to(crate::nav::document_highlights(ws, &path, tp.position)))
+            }
+            req::DocumentLinkRequest::METHOD => {
+                let p: lsp::DocumentLinkParams = params(r.params).map_err(err)?;
+                let path = path_of(&p.text_document.uri)?;
+                json(to(crate::nav::document_links(ws, &path)))
+            }
+            req::FoldingRangeRequest::METHOD => {
+                let p: lsp::FoldingRangeParams = params(r.params).map_err(err)?;
+                let path = path_of(&p.text_document.uri)?;
+                json(to(crate::nav::folding_ranges(ws, &path)))
+            }
+            req::SelectionRangeRequest::METHOD => {
+                let p: lsp::SelectionRangeParams = params(r.params).map_err(err)?;
+                let path = path_of(&p.text_document.uri)?;
+                json(to(crate::nav::selection_ranges(ws, &path, &p.positions)))
+            }
+            req::CallHierarchyPrepare::METHOD => {
+                let p: lsp::CallHierarchyPrepareParams = params(r.params).map_err(err)?;
+                let tp = p.text_document_position_params;
+                let path = path_of(&tp.text_document.uri)?;
+                json(to(crate::nav::prepare_call_hierarchy(
+                    ws,
+                    &path,
+                    tp.position,
+                )))
+            }
+            req::CallHierarchyIncomingCalls::METHOD => {
+                let p: lsp::CallHierarchyIncomingCallsParams = params(r.params).map_err(err)?;
+                json(to(crate::nav::incoming_calls(ws, &p.item)))
+            }
+            req::CallHierarchyOutgoingCalls::METHOD => {
+                let p: lsp::CallHierarchyOutgoingCallsParams = params(r.params).map_err(err)?;
+                json(to(crate::nav::outgoing_calls(ws, &p.item)))
             }
             other => Err(format!("unsupported request {other}")),
         }
