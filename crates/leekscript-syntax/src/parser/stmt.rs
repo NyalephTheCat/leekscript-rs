@@ -6,7 +6,7 @@ use crate::ast::*;
 use crate::diagnostic::ErrorCode;
 use crate::lexer::decode_string;
 use crate::span::Span;
-use crate::token::{Keyword, TokenKind, is_lexer_keyword};
+use crate::token::{Keyword, Token, TokenKind, is_lexer_keyword};
 
 /// Which parameter-list grammar applies (spec §4.9 rule 4, §4.10 rule 8, §6.8).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -444,25 +444,12 @@ impl Parser<'_> {
     }
 
     /// Spec §4.2 rule 3: an ARROW occurs after the current position before an unmatched `)`.
-    fn arrow_ahead(&self) -> bool {
-        let mut depth = 0usize;
-        let mut i = self.pos;
-        loop {
-            let t = self.tok(i);
-            match t.kind {
-                TokenKind::Eof => return false,
-                TokenKind::Arrow => return true,
-                TokenKind::LParen => depth += 1,
-                TokenKind::RParen => {
-                    if depth == 0 {
-                        return false;
-                    }
-                    depth -= 1;
-                }
-                _ => {}
-            }
-            i += 1;
+    fn arrow_ahead(&mut self) -> bool {
+        if self.arrow_memo.is_none() {
+            self.arrow_memo = Some(arrow_table(&self.toks));
         }
+        let memo = self.arrow_memo.as_ref().expect("computed");
+        memo[self.pos.min(memo.len() - 1)]
     }
 
     /// `global [Type] a [= e], …` (spec §4.3).
@@ -1999,4 +1986,96 @@ fn is_java_keyword(name: &str) -> bool {
             | "null"
             | "_"
     )
+}
+
+/// For each position of a token list, whether an arrow comes before an unmatched `)` (and
+/// before the end): `table[i]` is what scanning forward from `i` finds, at depth 0 at `i`.
+/// Computed backwards in linear time (scanning from every `var` was quadratic): from a `(`,
+/// the answer is whether an arrow lies before its matching `)`, else the answer after it.
+pub(crate) fn arrow_table(toks: &[Token]) -> Vec<bool> {
+    let n = toks.len();
+    // Matching `)` of each `(` (`n` when unmatched), and the count of arrows before each
+    // position.
+    let mut close = vec![n; n];
+    let mut stack = Vec::new();
+    let mut arrows = vec![0usize; n + 1];
+    for (i, t) in toks.iter().enumerate() {
+        arrows[i + 1] = arrows[i] + usize::from(t.kind == TokenKind::Arrow);
+        match t.kind {
+            TokenKind::LParen => stack.push(i),
+            TokenKind::RParen => {
+                if let Some(o) = stack.pop() {
+                    close[o] = i;
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut table = vec![false; n + 1];
+    for i in (0..n).rev() {
+        table[i] = match toks[i].kind {
+            TokenKind::Eof | TokenKind::RParen => false,
+            TokenKind::Arrow => true,
+            TokenKind::LParen => {
+                let c = close[i];
+                arrows[c] > arrows[i] || (c < n && table[c + 1])
+            }
+            _ => table[i + 1],
+        };
+    }
+    table.truncate(n.max(1));
+    table
+}
+
+#[cfg(test)]
+mod tests {
+    use super::arrow_table;
+    use crate::token::TokenKind;
+    use crate::{Version, lexer};
+
+    /// The scan the table replaces.
+    fn scan(toks: &[crate::token::Token], from: usize) -> bool {
+        let mut depth = 0usize;
+        let mut i = from;
+        loop {
+            match toks[i.min(toks.len() - 1)].kind {
+                TokenKind::Eof => return false,
+                TokenKind::Arrow => return true,
+                TokenKind::LParen => depth += 1,
+                TokenKind::RParen => {
+                    if depth == 0 {
+                        return false;
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    #[test]
+    fn arrow_table_matches_the_scan() {
+        let pieces = ["(", ")", "=>", "a", "->", ",", "f(x)", "(a => 1)"];
+        // Every sequence of up to 6 pieces over a small alphabet, plus unbalanced ones.
+        let mut seed = 7u64;
+        for _ in 0..4000 {
+            let mut src = String::new();
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let len = (seed >> 60) as usize + 1;
+            let mut s = seed;
+            for _ in 0..len {
+                src.push_str(pieces[(s % pieces.len() as u64) as usize]);
+                src.push(' ');
+                s /= pieces.len() as u64;
+            }
+            let toks = lexer::lex(&src, Version::V4).tokens;
+            let table = arrow_table(&toks);
+            for (i, &found) in table.iter().enumerate().take(toks.len()) {
+                assert_eq!(found, scan(&toks, i), "{src:?} at {i}");
+            }
+        }
+    }
 }

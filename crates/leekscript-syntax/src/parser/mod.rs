@@ -102,6 +102,9 @@ pub(crate) struct Parser<'s> {
     headers_allowed: bool,
     /// Multi-file programs: the loaded files (`None` for a single file).
     pub(crate) includes: Option<crate::sources::Includes>,
+    /// Answers of the arrow look-ahead (spec §4.2 rule 3) for each position of the current
+    /// token list, computed on first use (`stmt::arrow_table`).
+    pub(crate) arrow_memo: Option<Vec<bool>>,
 }
 
 impl<'s> Parser<'s> {
@@ -129,6 +132,7 @@ impl<'s> Parser<'s> {
             type_vars: Vec::new(),
             headers_allowed: true,
             includes: None,
+            arrow_memo: None,
         }
     }
 
@@ -179,6 +183,7 @@ impl<'s> Parser<'s> {
         };
         let saved_toks = std::mem::replace(&mut self.toks, tokens);
         let saved_pos = std::mem::replace(&mut self.pos, 0);
+        let saved_memo = self.arrow_memo.take();
         let (blocks, classes, type_vars) =
             (self.blocks.len(), self.classes.len(), self.type_vars.len());
         if f(self).is_err() {
@@ -189,6 +194,7 @@ impl<'s> Parser<'s> {
         }
         self.toks = saved_toks;
         self.pos = saved_pos;
+        self.arrow_memo = saved_memo;
     }
 
     // -- token access ------------------------------------------------------------------------
