@@ -52,6 +52,9 @@ pub(crate) struct Lowerer<'a> {
     /// String literals by content: one string object per content, like the reference's
     /// interned compile-time constants (string identity decides some equality charges).
     strings: std::cell::RefCell<HashMap<String, LStr>>,
+    /// The variables declared by a `for … in` binding: untyped, they are never converted
+    /// (oracle: strict mode does not give them their element's type at run time).
+    foreach_vars: std::collections::HashSet<usize>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -74,6 +77,7 @@ impl<'a> Lowerer<'a> {
             constants: HashMap::new(),
             elim: HashMap::new(),
             strings: std::cell::RefCell::new(HashMap::new()),
+            foreach_vars: std::collections::HashSet::new(),
         }
     }
 
@@ -701,12 +705,16 @@ impl<'a> Lowerer<'a> {
             let Some(v) = self.an.decl(p) else { continue };
             let var = &self.an.vars[v];
             let default = p.default.as_ref().map(|d| self.expr(d));
-            // A literal `null` default makes the parameter untyped at run time.
-            let null_default = p.default.as_ref().is_some_and(is_null_literal);
-            let conv = if null_default {
-                Conv::None
-            } else {
-                strip_content(var.declared.as_ref().map_or(Conv::None, |t| self.conv(t)))
+            let conv = strip_content(var.declared.as_ref().map_or(Conv::None, |t| self.conv(t)));
+            // A literal `null` default makes a number or boolean parameter untyped at run
+            // time (oracle); a container one still converts its arguments.
+            let conv = match conv {
+                Conv::Int(_) | Conv::Real(_) | Conv::Bool(_) | Conv::Big(_)
+                    if p.default.as_ref().is_some_and(is_null_literal) =>
+                {
+                    Conv::None
+                }
+                c => c,
             };
             ps.push(Param {
                 slot: var.slot,
@@ -883,8 +891,15 @@ impl<'a> Lowerer<'a> {
                     let (init, cost) = match &item.init {
                         Some(e) => {
                             let (x, c) = self.typed_value(e, declared.as_ref());
-                            if let Some(d) = &declared {
-                                conv = self.store_conv_expr(d, e);
+                            // A strict-mode variable typed by its initialiser takes it as
+                            // it is (`null` included).
+                            conv = match &declared {
+                                Some(d) => self.slot_conv(d, e),
+                                None => nullable_container(conv),
+                            };
+                            // Oracle: v1 does not convert a declaration's initial value.
+                            if self.v1() {
+                                conv = Conv::None;
                             }
                             (Some(self.v1_store(e, x)), c)
                         }
@@ -927,7 +942,7 @@ impl<'a> Lowerer<'a> {
                         Some(e) => {
                             let (x, c) = self.typed_value(e, declared.as_ref());
                             if let Some(d) = &declared {
-                                conv = self.store_conv_expr(d, e);
+                                conv = self.slot_conv(d, e);
                             }
                             (Some(self.v1_store(e, x)), c)
                         }
@@ -948,14 +963,13 @@ impl<'a> Lowerer<'a> {
                     Some(e) => {
                         let (x, c) = self.typed_value(e, ret.as_ref());
                         let x = match &ret {
-                            Some(t) if self.v5() => {
-                                let conv = self.store_conv_expr(t, e);
-                                if has_content(&conv) {
-                                    Expr::Cast(Box::new(x), conv)
-                                } else {
-                                    x
+                            Some(t) if !self.v1() => match self.checked(x, t, e, None) {
+                                // `return?` returns no `null`.
+                                Expr::Cast(x, conv) if r.optional => {
+                                    Expr::Cast(x, nullable_container(conv))
                                 }
-                            }
+                                x => x,
+                            },
                             _ => x,
                         };
                         // Legacy spec §4.4: v1 `return <cell>` returns the cell.
@@ -1028,6 +1042,11 @@ impl<'a> Lowerer<'a> {
             }
             StmtKind::ForIn(f) => {
                 let (it, cost) = self.expr(&f.iterable);
+                for b in f.key.iter().chain(std::iter::once(&f.value)) {
+                    if let Some(v) = self.an.decl(b) {
+                        self.foreach_vars.insert(v);
+                    }
+                }
                 let mut decl_cost = 0;
                 let mut fresh = Vec::new();
                 let key = f.key.as_ref().map(|k| {
@@ -1236,12 +1255,13 @@ impl<'a> Lowerer<'a> {
     // -----------------------------------------------------------------------------------------
     // Places
 
-    /// Conversion of a local: its declared type, or in strict mode its inferred scalar type.
+    /// Conversion of a local: its declared type, or in strict mode the type it takes from
+    /// its initialiser (not a `for … in` variable's).
     fn var_conv(&self, v: usize) -> Conv {
         let var = &self.an.vars[v];
         match &var.declared {
             Some(t) => conv_of(t),
-            None if self.strict => scalar_conv(&var.ty),
+            None if self.strict && !self.foreach_vars.contains(&v) => inferred_conv(&var.ty),
             None => Conv::None,
         }
     }
@@ -1251,7 +1271,7 @@ impl<'a> Lowerer<'a> {
         let info = &self.an.globals[g];
         match &info.declared {
             Some(t) => conv_of(t),
-            None if self.strict => scalar_conv(&info.ty),
+            None if self.strict => inferred_conv(&info.ty),
             None => Conv::None,
         }
     }
@@ -1323,6 +1343,121 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Whether `e` is statically of type `target`: the reference then does not cast it, so
+    /// that `null` passes a container type.
+    fn fits(&self, target: &Type, e: &ast::Expr) -> bool {
+        matches!(
+            target.accepts(&self.an.type_of(e), self.an),
+            Cast::Equals | Cast::Upcast
+        )
+    }
+
+    /// The conversion of `e` stored into a variable declared `target`:
+    /// [`Self::store_conv_expr`], letting `null` through when `e` is statically of type
+    /// `target`.
+    fn slot_conv(&self, target: &Type, e: &ast::Expr) -> Conv {
+        let c = self.store_conv_expr(target, e);
+        if self.fits(target, e) {
+            nullable_container(c)
+        } else {
+            c
+        }
+    }
+
+    /// Value `x` of `e` given to a slot declared `target` whose own conversion lets `null`
+    /// through a container type (parameters, returns, fields): cast first when `e` is not
+    /// statically of that type (an argument's failure logged for parameter `site`); else
+    /// the v5 content check of a value not guaranteeing it.
+    fn checked(&self, x: Expr, target: &Type, e: &ast::Expr, site: Option<u32>) -> Expr {
+        let conv = self.store_conv_expr(target, e);
+        let refuses_null = matches!(
+            conv,
+            Conv::Array(false, _) | Conv::Map(false, ..) | Conv::Set(false, _)
+        );
+        if refuses_null && !self.fits(target, e) {
+            let conv = if self.v5() { conv } else { strip_content(conv) };
+            match site {
+                Some(s) => Expr::ArgCast(Box::new(x), conv, s),
+                None => Expr::Cast(Box::new(x), conv),
+            }
+        } else if self.v5() && has_content(&conv) {
+            Expr::Cast(Box::new(x), nullable_container(conv))
+        } else {
+            x
+        }
+    }
+
+    /// Argument `x` (of `e`) for parameter `site` typed `target` of a call through a value:
+    /// cast at the call site when `e` is not statically of that container type.
+    fn arg_cast(&self, x: Expr, target: &Type, e: &ast::Expr, site: u32) -> Expr {
+        let conv = strip_content(conv_of(target));
+        if matches!(
+            conv,
+            Conv::Array(false, _) | Conv::Map(false, ..) | Conv::Set(false, _)
+        ) && !self.fits(target, e)
+        {
+            Expr::ArgCast(Box::new(x), conv, site)
+        } else {
+            x
+        }
+    }
+
+    /// The parameters of the user function a direct call resolves to.
+    fn param_types(&self, f: FuncId) -> Vec<Option<Type>> {
+        self.an.funcs[f]
+            .params
+            .iter()
+            .map(|&p| self.an.vars[p].declared.clone())
+            .collect()
+    }
+
+    /// Method `name` taking `n` arguments, looked up from class `c` up (`statics`: static
+    /// methods; `name` `constructor`: the constructors of `c`).
+    fn method_of(&self, c: usize, name: &str, n: usize, statics: bool) -> Option<FuncId> {
+        let ctor = name == "constructor";
+        for k in self.an.class_chain(c) {
+            let class = &self.an.classes[k];
+            let list = if ctor {
+                &class.constructors
+            } else if statics {
+                &class.static_methods
+            } else {
+                &class.methods
+            };
+            if let Some(m) = list
+                .iter()
+                .find(|m| (ctor || m.name == name) && m.min <= n && n <= m.max)
+            {
+                return Some(m.func);
+            }
+            if ctor {
+                break;
+            }
+        }
+        None
+    }
+
+    /// Arguments of a call resolved statically to user function `f` (when known): each not
+    /// statically of its container parameter's type is cast at the call site (after v1).
+    fn typed_args(&mut self, f: Option<FuncId>, args: &[ast::Expr]) -> (Vec<Expr>, i64) {
+        let Some(f) = f.filter(|_| !self.v1()) else {
+            return self.args(args);
+        };
+        let types = self.param_types(f);
+        let mut cost = 0;
+        let mut out = Vec::with_capacity(args.len());
+        for (i, a) in args.iter().enumerate() {
+            let declared = types.get(i).cloned().flatten();
+            let (x, c) = self.typed_value(a, declared.as_ref());
+            cost += c;
+            out.push(match &declared {
+                Some(t) => self.checked(x, t, a, Some(i as u32)),
+                None => x,
+            });
+        }
+        (out, cost)
+    }
+
     fn has_static_field(&self, c: usize, name: &str) -> bool {
         self.an.class_chain(c).iter().any(|k| {
             self.an.classes[*k]
@@ -1382,6 +1517,49 @@ impl<'a> Lowerer<'a> {
         None
     }
 
+    /// Declared type of the field an assignable expression designates, when known statically.
+    fn field_type(&self, e: &ast::Expr) -> Option<Type> {
+        let (class, name, statics) = match &e.kind {
+            ExprKind::Ident(_) => match self.an.binding(e)? {
+                Binding::Field(c, n) => (*c, n.as_str(), false),
+                _ => return None,
+            },
+            ExprKind::Member { object, name, .. } => {
+                let (c, statics) = match (&object.kind, self.an.binding(&**object)) {
+                    (ExprKind::This, _) => (self.class_ctx?, false),
+                    (ExprKind::Super, _) => (
+                        self.class_ctx.and_then(|c| self.an.classes[c].parent)?,
+                        false,
+                    ),
+                    (_, Some(Binding::Class(c))) => (*c, true),
+                    _ => match self.an.type_of(&**object) {
+                        Type::Instance(c) => (c, false),
+                        _ => return None,
+                    },
+                };
+                (c, name.name.as_str(), statics)
+            }
+            _ => return None,
+        };
+        self.an.class_chain(class).into_iter().find_map(|k| {
+            let c = &self.an.classes[k];
+            let fields = if statics { &c.static_fields } else { &c.fields };
+            fields
+                .iter()
+                .find(|f| f.name == name)
+                .map(|f| f.declared.clone())
+        })?
+    }
+
+    /// Inferred type of an assignable variable expression.
+    fn inferred_of(&self, e: &ast::Expr) -> Option<Type> {
+        match self.an.binding(e)? {
+            Binding::Local(v) => Some(self.an.vars[*v].ty.clone()),
+            Binding::Global(g) => Some(self.an.globals[*g].ty.clone()),
+            _ => None,
+        }
+    }
+
     /// Declared type of an assignable variable expression.
     fn declared_of(&self, e: &ast::Expr) -> Option<Type> {
         match self.an.binding(e)? {
@@ -1404,14 +1582,7 @@ impl<'a> Lowerer<'a> {
             let (x, c) = self.typed_value(a, declared.as_ref());
             cost += c;
             let x = match &declared {
-                Some(t) if self.v5() => {
-                    let conv = self.store_conv_expr(t, a);
-                    if has_content(&conv) {
-                        Expr::Cast(Box::new(x), conv)
-                    } else {
-                        x
-                    }
-                }
+                Some(t) if !self.v1() => self.checked(x, t, a, Some(i as u32)),
                 _ => x,
             };
             let x = self.v1_ref_arg(a, x);
@@ -1462,8 +1633,9 @@ impl<'a> Lowerer<'a> {
 
     fn binding_place(&self, b: &ast::ForBinding) -> Place {
         if let Some(v) = self.an.decl(b) {
-            let conv = self.var_conv(v);
-            return self.var_place(v, conv);
+            // Oracle: a declared `for … in` variable takes the elements by a plain cast,
+            // `null` included.
+            return self.var_place(v, nullable_container(self.var_conv(v)));
         }
         match self.an.binding(b) {
             Some(Binding::Local(v)) => {
@@ -1750,7 +1922,7 @@ impl<'a> Lowerer<'a> {
                 let (x, c) = self.expr(expr);
                 let target = self.an.type_of(e);
                 let _ = ty;
-                let conv = self.store_conv_expr(&target, expr);
+                let conv = self.slot_conv(&target, expr);
                 (Expr::As(Box::new(x), conv), c + 1)
             }
             ExprKind::Call { callee, args } => self.call(e, callee, args),
@@ -2218,8 +2390,30 @@ impl<'a> Lowerer<'a> {
             None
         };
         let (v, vc) = self.typed_value(right, declared.as_ref());
+        // A field stores `null` unchecked: a value not statically of its container type is
+        // cast first (not for a static field named alone, oracle).
+        let v = match self.field_type(left).filter(|_| op == Assign) {
+            Some(t) => self.checked(v, &t, right, None),
+            None => v,
+        };
+        // v2–3: a strict-mode variable typed by its initialiser takes a value statically of
+        // its type as it is, `null` included (oracle; v4+ checks it).
+        if declared.is_none()
+            && op == Assign
+            && self.strict
+            && !self.v1()
+            && self.version <= 3
+            && let Some(t) = self.inferred_of(left)
+            && self.fits(&t, right)
+            && let Place::Local(_, conv)
+            | Place::Boxed(_, conv)
+            | Place::Capture(_, conv)
+            | Place::Global(_, conv) = &mut p
+        {
+            *conv = nullable_container(std::mem::replace(conv, Conv::None));
+        }
         if let Some(d) = &declared {
-            let c = self.store_conv_expr(d, right);
+            let c = self.slot_conv(d, right);
             match &mut p {
                 Place::Local(_, conv)
                 | Place::Boxed(_, conv)
@@ -2328,7 +2522,11 @@ impl<'a> Lowerer<'a> {
         let _ = e;
         match &callee.kind {
             ExprKind::Super => {
-                let (xs, ac) = self.args(args);
+                let f = self
+                    .class_ctx
+                    .and_then(|c| self.an.classes[c].parent)
+                    .and_then(|p| self.method_of(p, "constructor", args.len(), false));
+                let (xs, ac) = self.typed_args(f, args);
                 let class = self.class_ctx.unwrap_or(0);
                 return (Expr::Call(Callee::SuperCtor(class), xs), ac + 1);
             }
@@ -2367,7 +2565,8 @@ impl<'a> Lowerer<'a> {
                     return (Expr::Call(Callee::System(def), xs), ac + def.cost);
                 }
                 Some(Binding::Class(c)) => {
-                    let (xs, ac) = self.args(args);
+                    let f = self.method_of(c, "constructor", args.len(), false);
+                    let (xs, ac) = self.typed_args(f, args);
                     let (callee, cost) = self.new_callee(c);
                     return (Expr::Call(callee, xs), ac + cost);
                 }
@@ -2379,7 +2578,10 @@ impl<'a> Lowerer<'a> {
                     return (Expr::Const(Value::Null), ac);
                 }
                 Some(Binding::Method(c, n)) | Some(Binding::StaticMethod(c, n)) => {
-                    let (xs, ac) = self.args(args);
+                    let statics =
+                        matches!(self.an.binding(callee), Some(Binding::StaticMethod(..)));
+                    let f = self.method_of(c, &n, args.len(), statics);
+                    let (xs, ac) = self.typed_args(f, args);
                     let _ = name;
                     return (Expr::Call(Callee::ThisMethod(c, n), xs), ac);
                 }
@@ -2398,7 +2600,8 @@ impl<'a> Lowerer<'a> {
                         {
                             let _ = v;
                         }
-                        let (xs, ac) = self.args(args);
+                        let f = self.method_of(c, &name.name, args.len(), true);
+                        let (xs, ac) = self.typed_args(f, args);
                         return (Expr::Call(Callee::Static(c, name.name.clone()), xs), ac + 1);
                     }
                     Some(Binding::BuiltinClass(b)) if self.v5() => {
@@ -2409,7 +2612,10 @@ impl<'a> Lowerer<'a> {
                         }
                     }
                     Some(Binding::Super(c)) => {
-                        let (xs, ac) = self.args(args);
+                        let f = self.an.classes[c]
+                            .parent
+                            .and_then(|p| self.method_of(p, &name.name, args.len(), false));
+                        let (xs, ac) = self.typed_args(f, args);
                         return (
                             Expr::Call(Callee::SuperMethod(c, name.name.clone()), xs),
                             ac + 1,
@@ -2418,23 +2624,33 @@ impl<'a> Lowerer<'a> {
                     _ => {}
                 }
                 if let Some(Binding::ThisClass(c)) = self.an.binding(&**object).cloned() {
-                    let (xs, ac) = self.args(args);
+                    let f = self.method_of(c, &name.name, args.len(), true);
+                    let (xs, ac) = self.typed_args(f, args);
                     return (
                         Expr::Call(Callee::ThisClassStatic(c, name.name.clone()), xs),
                         ac + 1,
                     );
                 }
                 if matches!(object.kind, ExprKind::Super) {
-                    let (xs, ac) = self.args(args);
+                    let f = self
+                        .class_ctx
+                        .and_then(|c| self.an.classes[c].parent)
+                        .and_then(|p| self.method_of(p, &name.name, args.len(), false));
+                    let (xs, ac) = self.typed_args(f, args);
                     let c = self.class_ctx.unwrap_or(0);
                     return (
                         Expr::Call(Callee::SuperMethod(c, name.name.clone()), xs),
                         ac + 1,
                     );
                 }
-                let dynamic = !matches!(self.an.type_of(&**object), Type::Instance(_));
+                let receiver = match self.an.type_of(&**object) {
+                    Type::Instance(c) => Some(c),
+                    _ => None,
+                };
+                let dynamic = receiver.is_none();
                 let (o, oc) = self.expr(object);
-                let (mut xs, ac) = self.args(args);
+                let f = receiver.and_then(|c| self.method_of(c, &name.name, args.len(), false));
+                let (mut xs, ac) = self.typed_args(f, args);
                 let mut cost = oc + ac + 1;
                 let mut resolved = false;
                 // v5 method on a statically typed built-in value: declared − 1 (operations §2.4).
@@ -2507,7 +2723,24 @@ impl<'a> Lowerer<'a> {
             _ => None,
         };
         let (c, cc) = self.expr(callee);
-        let (xs, ac) = self.value_args(args);
+        let (xs, ac) = match self.an.type_of(callee) {
+            // Strict mode: a value statically a function with typed parameters converts
+            // its arguments as a direct call (oracle).
+            Type::Function(ft) if self.strict && !self.v1() => {
+                let mut cost = 0;
+                let mut xs = Vec::with_capacity(args.len());
+                for (i, a) in args.iter().enumerate() {
+                    let (x, c) = self.expr(a);
+                    cost += c;
+                    xs.push(match ft.params.get(i) {
+                        Some(t) => self.arg_cast(x, t, a, i as u32),
+                        None => x,
+                    });
+                }
+                (xs, cost)
+            }
+            _ => self.value_args(args),
+        };
         let call = Expr::Call(Callee::Value(Box::new(c)), xs);
         match ret {
             Some(conv) => (Expr::Unbox(Box::new(call), conv), cc + ac),
@@ -2717,14 +2950,37 @@ fn field_default(t: &Type, v5: bool) -> Value {
     }
 }
 
-/// Scalar conversion of an inferred type (strict-mode untyped variables).
-fn scalar_conv(t: &Type) -> Conv {
+/// Conversion of an inferred type (strict-mode untyped variables, typed by their
+/// initialiser): a single type is enforced as a declared one, without content checks; a
+/// union or an unknown type is not converted.
+fn inferred_conv(t: &Type) -> Conv {
     match t {
         Type::Int => Conv::Int(false),
         Type::Real => Conv::Real(false),
         Type::Bool => Conv::Bool(false),
         Type::Big => Conv::Big(false),
+        Type::Str
+        | Type::Array(_)
+        | Type::Map(..)
+        | Type::Set(_)
+        | Type::Interval(_)
+        | Type::Object
+        | Type::Function(_)
+        | Type::ClassValue(_)
+        | Type::Instance(_) => strip_content(conv_of(t)),
         _ => Conv::None,
+    }
+}
+
+/// A container conversion letting `null` through: a v5 content check of a value about to
+/// be converted to a slot (the slot's conversion decides about `null`, logging it at the
+/// slot's site), the elements given to a `for … in` variable.
+fn nullable_container(c: Conv) -> Conv {
+    match c {
+        Conv::Array(_, e) => Conv::Array(true, e),
+        Conv::Set(_, e) => Conv::Set(true, e),
+        Conv::Map(_, k, v) => Conv::Map(true, k, v),
+        c => c,
     }
 }
 

@@ -926,6 +926,10 @@ impl Writer {
             Expr::Cast(x, c) => self.with_conv(42, x, c)?,
             Expr::Low64(x) => self.unary(43, x)?,
             Expr::As(x, c) => self.with_conv(44, x, c)?,
+            Expr::ArgCast(x, c, site) => {
+                self.with_conv(59, x, c)?;
+                self.u32(*site);
+            }
             Expr::CheckElem(x, c) => self.with_conv(45, x, c)?,
             Expr::NonNull(x, c) => self.with_conv(46, x, c)?,
             Expr::Unbox(x, c) => self.with_conv(47, x, c)?,
@@ -1603,6 +1607,7 @@ impl<'a> Reader<'a> {
             56 => Expr::CellReturn(self.bx()?),
             57 => Expr::PassReturn(self.bx()?),
             58 => Expr::RefArg(Box::new(self.place()?)),
+            59 => Expr::ArgCast(self.bx()?, self.conv()?, self.u32()?),
             _ => return bad("expression"),
         })
     }

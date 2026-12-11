@@ -509,6 +509,9 @@ pub enum Expr {
     Low64(Box<Expr>),
     /// `x as T`: [`Expr::Cast`] whose container failures are logged as a cast.
     As(Box<Expr>, Conv),
+    /// An argument of a direct call that is not statically of its parameter's container
+    /// type: [`Expr::Cast`] (`null` refused) whose failure is logged for parameter `site`.
+    ArgCast(Box<Expr>, Conv, u32),
     /// A value stored into a typed container element (v5 refuses null).
     CheckElem(Box<Expr>, Conv),
     /// `x!`.

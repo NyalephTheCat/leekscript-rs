@@ -691,6 +691,7 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
             },
             Expr::Unbox(_, conv) => vm.unbox(v, conv)?,
             Expr::As(_, conv) => vm.convert_at(v, conv, CAST_SITE)?,
+            Expr::ArgCast(_, conv, site) => vm.convert_at(v, conv, i64::from(*site))?,
             Expr::CheckElem(_, conv) => vm.convert_elem(v, conv)?,
             Expr::NonNull(_, conv) => {
                 if v.is_null() && !conv.is_none() {

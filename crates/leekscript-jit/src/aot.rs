@@ -403,6 +403,7 @@ impl NodeTable {
             | Expr::PassReturn(x) => self.expr(x),
             Expr::Cast(x, c)
             | Expr::As(x, c)
+            | Expr::ArgCast(x, c, _)
             | Expr::CheckElem(x, c)
             | Expr::NonNull(x, c)
             | Expr::Unbox(x, c) => {

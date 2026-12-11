@@ -374,6 +374,11 @@ fn leek_cast(from: &Value, to: &str) -> RuntimeError {
     )
 }
 
+/// Whether a conversion is to a container type (`Array`, `Map`, `Set`).
+fn is_container(c: &Conv) -> bool {
+    matches!(c, Conv::Array(..) | Conv::Map(..) | Conv::Set(..))
+}
+
 /// A failed typed conversion: a Java `ClassCastException` in the reference.
 fn fatal_cast(from: &Value, to: &str) -> RuntimeError {
     RuntimeError::host(
@@ -856,8 +861,11 @@ impl<'p, 'h> Vm<'p, 'h> {
                 Value::Str(_) | Value::Null => v,
                 other => return Err(fatal_cast(&other, "string")),
             },
-            Conv::Array(_, _) | Conv::Map(..) | Conv::Set(..) => match &v {
-                Value::Null => v,
+            Conv::Array(nullable, _) | Conv::Map(nullable, ..) | Conv::Set(nullable, _) => match &v
+            {
+                // Oracle: `null` fails a non-nullable container conversion as any other
+                // value of another kind.
+                Value::Null if *nullable => v,
                 Value::Legacy(_) if matches!(conv, Conv::Array(..)) => v,
                 Value::Array(_) if matches!(conv, Conv::Array(..)) => {
                     if v5 {
@@ -877,11 +885,17 @@ impl<'p, 'h> Vm<'p, 'h> {
                     }
                     v
                 }
-                other => return Err(self.container_cast_failed(other, conv, site)),
+                other => return self.container_cast_failed(other, conv, site),
             },
             Conv::Interval(_) => match v {
                 Value::Interval(_) | Value::Null => v,
-                other => return Err(fatal_cast(&other, "Interval")),
+                // Oracle: the reference's class name.
+                other => {
+                    return Err(fatal_cast(
+                        &other,
+                        "leekscript.runner.values.IntervalLeekValue",
+                    ));
+                }
             },
             Conv::Object(_) => match v {
                 Value::Object(_) | Value::Instance(_) | Value::Null => v,
@@ -893,7 +907,12 @@ impl<'p, 'h> Vm<'p, 'h> {
             },
             Conv::ClassValue(_) => match v {
                 Value::Class(_) | Value::Null => v,
-                other => return Err(fatal_cast(&other, "Class")),
+                other => {
+                    return Err(fatal_cast(
+                        &other,
+                        "leekscript.runner.values.ClassLeekValue",
+                    ));
+                }
             },
             Conv::Instance(_, c) => match &v {
                 Value::Null => v,
@@ -927,14 +946,16 @@ impl<'p, 'h> Vm<'p, 'h> {
         })
     }
 
-    /// A value that is not of the container type `conv` reaching a container conversion: the
-    /// failure is logged first — `IMPOSSIBLE_CAST_VALUES(value, type, target)` for `as`,
+    /// A value that is not of the container type `conv` (`null` included unless the type is
+    /// nullable) reaching a container conversion: the failure is logged first —
+    /// `IMPOSSIBLE_CAST_VALUES(value, type, target)` for `as`,
     /// `WRONG_ARGUMENT_TYPE(site, value, type, target)` elsewhere — then the fatal
-    /// `IMPOSSIBLE_CAST` (oracle).
+    /// `IMPOSSIBLE_CAST` (oracle); v1–3 `Array` conversions go on with an empty array instead.
     #[cold]
     #[inline(never)]
-    fn container_cast_failed(&mut self, v: &Value, conv: &Conv, site: i64) -> RuntimeError {
+    fn container_cast_failed(&mut self, v: &Value, conv: &Conv, site: i64) -> R<Value> {
         let name = conv_name(conv, &self.prog.classes).unwrap_or_default();
+        let legacy = self.s.legacy && matches!(conv, Conv::Array(..));
         // Oracle: a cast exception without message, reported with unknown types.
         let fatal = RuntimeError::host(ErrorCode::ImpossibleCast, vec!["?".into(), "?".into()]);
         let ty = Value::from(v.type_name().as_str());
@@ -945,10 +966,10 @@ impl<'p, 'h> Vm<'p, 'h> {
                 &[v.clone(), ty, Value::from(name.as_str())],
             )
         } else {
-            let target = if matches!(conv, Conv::Array(..)) {
-                "Array (V4+)".to_string()
-            } else {
-                name
+            let target = match conv {
+                Conv::Array(..) if legacy => "Array (V1-3)".to_string(),
+                Conv::Array(..) => "Array (V4+)".to_string(),
+                _ => name,
             };
             log_error(
                 self,
@@ -961,18 +982,55 @@ impl<'p, 'h> Vm<'p, 'h> {
                 ],
             )
         };
-        logged.err().unwrap_or(fatal)
+        logged?;
+        if legacy {
+            return legacy::empty(&mut self.s.ctx);
+        }
+        Err(fatal)
+    }
+
+    /// Conversion of an argument to parameter `site` of a direct call: after v1, `null`
+    /// passes a container parameter, the call site having checked a value not statically
+    /// of the parameter's type ([`Expr::ArgCast`]).
+    #[inline]
+    fn convert_arg(&mut self, v: Value, conv: &Conv, site: i64) -> R<Value> {
+        if v.is_null() && is_container(conv) && !self.s.v1 {
+            return Ok(v);
+        }
+        self.convert_at(v, conv, site)
+    }
+
+    /// Conversion of a returned value: `null` passes a container return type, the `return`
+    /// having checked a value not statically of that type.
+    fn convert_ret(&mut self, v: Value, conv: &Conv) -> R<Value> {
+        if v.is_null() && is_container(conv) {
+            return Ok(v);
+        }
+        self.convert(v, conv)
+    }
+
+    /// Conversion of a value stored into a field: `null` passes a container field (oracle:
+    /// not checked).
+    fn convert_field(&mut self, v: Value, conv: &Conv) -> R<Value> {
+        if v.is_null() && is_container(conv) {
+            return Ok(v);
+        }
+        self.convert(v, conv)
     }
 
     /// Conversion of a value stored into a typed container element: v5 also refuses `null`
-    /// for a non-nullable element type.
+    /// for a non-nullable element type; before, a container element may be `null` (oracle).
     pub(crate) fn convert_elem(&mut self, v: Value, conv: &Conv) -> R<Value> {
-        if self.s.ctx.v(5)
-            && v.is_null()
-            && !conv_nullable(conv)
-            && let Some(name) = conv_name(conv, &self.prog.classes)
-        {
-            return Err(leek_cast(&v, &name));
+        if v.is_null() {
+            if self.s.ctx.v(5)
+                && !conv_nullable(conv)
+                && let Some(name) = conv_name(conv, &self.prog.classes)
+            {
+                return Err(leek_cast(&v, &name));
+            }
+            if matches!(conv, Conv::Array(..) | Conv::Map(..) | Conv::Set(..)) {
+                return Ok(v);
+            }
         }
         self.convert(v, conv)
     }
@@ -2113,10 +2171,10 @@ impl<'p, 'h> Vm<'p, 'h> {
                 {
                     match (conv, &v) {
                         (Conv::Array(_, e), x) if !matches!(x, Value::Array(_)) => {
-                            v = self.convert(v, e)?;
+                            v = self.convert_elem(v, e)?;
                         }
                         (Conv::Set(_, e), x) if !matches!(x, Value::Set(_)) => {
-                            v = self.convert(v, e)?;
+                            v = self.convert_elem(v, e)?;
                         }
                         _ => {}
                     }
@@ -2862,6 +2920,10 @@ impl<'p, 'h> Vm<'p, 'h> {
                 let v = self.eval(x, f)?;
                 self.convert_at(v, conv, CAST_SITE)
             }
+            Expr::ArgCast(x, conv, site) => {
+                let v = self.eval(x, f)?;
+                self.convert_at(v, conv, i64::from(*site))
+            }
             Expr::CheckElem(x, conv) => {
                 let v = self.eval(x, f)?;
                 self.convert_elem(v, conv)
@@ -3188,7 +3250,7 @@ impl<'p, 'h> Vm<'p, 'h> {
             Value::Instance(i) => match self.field_index(i, name) {
                 Some(k) => {
                     let conv = self.field_conv(i, name);
-                    let v = self.convert(v, &conv)?;
+                    let v = self.convert_field(v, &conv)?;
                     i.set(k, v.clone());
                     Ok(v)
                 }
@@ -3251,7 +3313,7 @@ impl<'p, 'h> Vm<'p, 'h> {
         match self.static_field(c, name) {
             Some((dc, j)) => {
                 let conv = self.prog.classes[dc].static_fields[j].conv.clone();
-                let v = self.convert(v, &conv)?;
+                let v = self.convert_field(v, &conv)?;
                 self.s.classes[dc].statics.borrow_mut()[j] = v.clone();
                 Ok(v)
             }
@@ -3709,7 +3771,7 @@ impl<'p, 'h> Vm<'p, 'h> {
                     let conv = &fd.conv;
                     let null = v.is_null();
                     let container = matches!(conv, Conv::Array(..) | Conv::Map(..) | Conv::Set(..));
-                    let v = match self.convert(v, conv) {
+                    let v = match self.convert_field(v, conv) {
                         Ok(v) => v,
                         Err(e) if e.code == ErrorCode::ImpossibleCast && !null && !container => {
                             let params: Vec<Value> =
@@ -4694,7 +4756,7 @@ impl<'p, 'h> Vm<'p, 'h> {
         } else {
             Vec::new()
         };
-        if self.s.legacy {
+        if self.s.legacy && direct {
             self.legacy_array_params(func, args)?;
         }
         // The arguments are moved out one by one (the extra ones are dropped at the end).
@@ -4718,7 +4780,7 @@ impl<'p, 'h> Vm<'p, 'h> {
             let v = match next_arg(args) {
                 Some(v) => {
                     let v = if direct {
-                        self.convert_at(v, &p.conv, pi as i64)?
+                        self.convert_arg(v, &p.conv, pi as i64)?
                     } else {
                         self.cast_arg(v, &p.conv, pi as i64)?
                     };
@@ -4742,8 +4804,13 @@ impl<'p, 'h> Vm<'p, 'h> {
                         }
                         let v = self.eval(d, &mut frame)?;
                         // Oracle: the default's static cost is charged after its conversion
-                        // (a failing conversion does not charge it).
-                        let v = self.convert_at(v, &p.conv, pi as i64)?;
+                        // (a failing conversion does not charge it). v1 does not convert
+                        // defaults, nor a literal `null` one (oracle).
+                        let v = if self.s.v1 || matches!(d, Expr::Const(Value::Null)) {
+                            v
+                        } else {
+                            self.convert_at(v, &p.conv, pi as i64)?
+                        };
                         if direct {
                             self.charge(*cost)?;
                         }
@@ -4754,6 +4821,8 @@ impl<'p, 'h> Vm<'p, 'h> {
                         }
                         continue;
                     }
+                    // A literal `null` default leaves the parameter null.
+                    Some((Expr::Const(Value::Null), _)) => Value::Null,
                     _ => self.type_default(&p.conv, false)?,
                 },
             };
@@ -4788,7 +4857,7 @@ impl<'p, 'h> Vm<'p, 'h> {
         }
         let out = match r {
             Err(e) => Err(e),
-            Ok(Flow::Return(v)) => self.convert(v, &func.ret),
+            Ok(Flow::Return(v)) => self.convert_ret(v, &func.ret),
             Ok(_) => {
                 let d = func.ret_default.clone();
                 match &func.ret {
@@ -4846,7 +4915,7 @@ impl<'p, 'h> Vm<'p, 'h> {
             self.compiled_frame(slots, env, this, class)
         };
         let (mut temps, mut iters) = self.take_temps(lay);
-        if self.s.legacy {
+        if self.s.legacy && direct {
             self.legacy_array_params(&self.prog.funcs[fi], args)?;
         }
         if lay.plain {
@@ -4978,7 +5047,7 @@ impl<'p, 'h> Vm<'p, 'h> {
     fn convert_param(&mut self, fi: FuncIdx, pi: usize, v: Value, direct: bool) -> R<Value> {
         let conv = &self.prog.funcs[fi].params[pi].conv;
         if direct {
-            self.convert_at(v, conv, pi as i64)
+            self.convert_arg(v, conv, pi as i64)
         } else {
             self.cast_arg(v, conv, pi as i64)
         }
@@ -5034,7 +5103,7 @@ impl<'p, 'h> Vm<'p, 'h> {
         let func = &self.prog.funcs[fi];
         match r {
             Err(e) => Err(e),
-            Ok(Flow::Return(v)) => self.convert(v, &func.ret),
+            Ok(Flow::Return(v)) => self.convert_ret(v, &func.ret),
             Ok(_) => {
                 let d = func.ret_default.clone();
                 match &func.ret {
@@ -5116,6 +5185,15 @@ impl<'p, 'h> Vm<'p, 'h> {
         match (conv, &v) {
             (Conv::None, _) => Ok(v),
             (Conv::Int(_), Value::Int(_)) | (Conv::Real(_), Value::Real(_)) => Ok(v),
+            // Oracle: a plain cast — `null` passes, another kind fails without a log.
+            (Conv::Array(..) | Conv::Map(..) | Conv::Set(..), Value::Null) => Ok(v),
+            (Conv::Array(..), Value::Array(_) | Value::Legacy(_))
+            | (Conv::Map(..), Value::Map(_))
+            | (Conv::Set(..), Value::Set(_)) => self.convert_at(v, conv, site),
+            (Conv::Array(..) | Conv::Map(..) | Conv::Set(..), _) => {
+                let name = conv_name(conv, &self.prog.classes).unwrap_or_default();
+                Err(fatal_cast(&v, &name))
+            }
             _ => self.convert_at(v, conv, site),
         }
     }
