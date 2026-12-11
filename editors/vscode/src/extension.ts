@@ -6,6 +6,7 @@ import {
   ServerOptions,
 } from "vscode-languageclient/node";
 import * as profile from "./profile";
+import * as site from "./site";
 
 const SECTION = "leekscript";
 
@@ -63,6 +64,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       }
     }),
   );
+  site.register(context, () => client);
   await startClient();
 }
 

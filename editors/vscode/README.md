@@ -29,6 +29,8 @@ Without it the extension still highlights syntax but reports that the server cou
 | `leekscript.version` | `4` | Language version (1 to 5) for files without a `// @version:N` pragma. |
 | `leekscript.strict` | `false` | Strict mode for files without a `// @strict` pragma. |
 | `leekscript.gameDataPath` | `null` | Leek Wars game data (the site's `data/get-all` JSON): weapon and chip statistics and constant meanings in hovers and completion. Default: `~/.local/share/leekscript/leekwars-data.json`. |
+| `leekscript.site.folder` | `""` | The Leek Wars AI folder this workspace folder syncs with (asked on first use). |
+| `leekscript.site.localRoot` | `""` | The local folder synced, relative to the workspace folder. |
 | `leekscript.opCosts` | `true` | Operation cost lenses on functions and methods: estimates, or measured once a profile is loaded. |
 | `leekscript.narrowing` | `true` | Types narrowed by checks (`if (x)`, `typeOf`, `instanceof`, guards, assignments, loops) in diagnostics, hover and completion; off: the official compiler's diagnostics. |
 | `leekscript.codeLens` | `true` | Reference counts, `overrides` / `overridden by` and subclasses above declarations. |
@@ -47,6 +49,14 @@ and **LeekScript: Load Operation Profile…** loads a profile (`lsc run --profil
 `lab profile --out` JSON): each line that ran gets a heat map with its operations, and the
 function code lenses show the measured costs (estimates otherwise). **LeekScript: Clear
 Operation Profile** removes them.
+
+**LeekScript: Set Leek Wars API Key** keeps a Leek Wars API key in VS Code's secret storage
+(never in the settings or a file). Then **Upload AI Folder to Leek Wars** writes the local
+files that differ from the site's (after a confirmation listing them; the site's problems
+become diagnostics), **Pull AI Folder from Leek Wars** updates the local files from the site
+(after a confirmation), and **Show Leek Wars Compile Errors** marks the files the site cannot
+compile. The site folder is `leekscript.site.folder` (asked on first use). Requests start at
+most 5 per second.
 
 ## Building and installing
 
