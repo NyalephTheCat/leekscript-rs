@@ -82,7 +82,8 @@ snapshot when one is available (otherwise they stay `arg0`, `arg1`, ...).
 
 ## Language server features
 
-- Diagnostics with the official error codes, aware of `include`d files.
+- Diagnostics with the official error codes, aware of `include`d files, and the editor's own
+  (below).
 - Hover, with the declaration's documentation comment (below).
 - Go to definition and find references.
 - Navigation: workspace symbols, go to type definition, go to implementation, call hierarchy,
@@ -94,6 +95,28 @@ snapshot when one is available (otherwise they stay `arg0`, `arg1`, ...).
 - Formatting (the same formatter as `lsc fmt`, configured by `[format]`).
 - Inlay hints (below).
 - Code actions: quick fixes and refactorings (below).
+
+### Editor diagnostics
+
+Besides the compiler's diagnostics, the editor reports (setting `extraDiagnostics`, on by
+default; `lsc check` never reports them):
+
+| Code | Severity | What |
+|---|---|---|
+| `UNUSED_VARIABLE`, `UNUSED_FUNCTION` | hint, faded | A local, global or function nothing refers to, in the whole program (its includes too). In strict mode the compiler reports these itself, as warnings. |
+| `UNUSED_PARAMETER` | hint, faded | A parameter of a named function its body never reads. |
+| `UNUSED_CLASS` | hint, faded | A class nothing refers to. |
+| `UNUSED_INCLUDE` | hint, faded | An include whose files declare nothing the program uses and run nothing at load. |
+| `UNREACHABLE_CODE` | hint, faded | Statements after one that always jumps away (an endless `while (true)` without `break`, or an `if` / `else` whose branches all do); the compiler rejects the plain cases itself. |
+| `SHADOWED_NAME` | warning | A local or parameter that hides a field of the method's class (constructor parameters aside), a variable of the enclosing function (lambda parameters), a class, or (parameters) a global or function. |
+| `DOC_UNKNOWN_PARAM` | warning | A `@param` that names no parameter of the documented function. |
+| `DOC_MISSING_PARAM` | hint | A parameter without `@param` in a documentation that documents others. |
+| `CIRCULAR_INCLUDE` | warning | An include that leads back to the including file (`a.ls → b.ls → a.ls`). |
+
+Names starting with `_` and functions annotated `@unused` (with their parameters) are never
+reported unused. Unused top-level declarations are reported only in programs whose main file
+runs code (not in a file of declarations analysed on its own), and in a file included by
+several programs only when every one of them leaves the declaration unused.
 
 ### Navigation
 
@@ -236,6 +259,7 @@ It registers the `leekscript` language for `.leek` (the official compiler's pack
 | `leekscript.manifestPath` | `null` | Host manifest; relative paths resolve against the workspace folder. |
 | `leekscript.version` | `4` | Default language version (1 to 5). |
 | `leekscript.strict` | `false` | Default strict mode. |
+| `leekscript.extraDiagnostics` | `true` | The editor's own diagnostics (unused declarations, unreachable code, hidden names, documentation parameters, circular includes). |
 | `leekscript.inlayHints.variableTypes.enabled` | `true` | Inferred types of `var` declarations and loop variables. |
 | `leekscript.inlayHints.parameterNames.enabled` | `true` | Parameter names at call sites. |
 | `leekscript.inlayHints.parameterNames.suppressWhenArgumentMatchesName` | `true` | No parameter name when the argument already names it. |
@@ -247,7 +271,8 @@ rebuilding `lsc`.
 
 VS Code shows inlay hints when `editor.inlayHints.enabled` is on (the default).
 
-The extension sends `manifestPath`, `version`, `strict` and `inlayHints` as initialization options, and the
+The extension sends `manifestPath`, `version`, `strict`, `inlayHints` and `extraDiagnostics` as
+initialization options, and the
 whole `leekscript` section through `workspace/didChangeConfiguration` whenever it changes. It
 also notifies the server when a `leekscript.toml` or `.leekscript/manifest.json` file changes.
 
