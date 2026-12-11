@@ -93,7 +93,7 @@ snapshot when one is available (otherwise they stay `arg0`, `arg1`, ...).
 - Semantic tokens.
 - Rename.
 - Formatting (the same formatter as `lsc fmt`, configured by `[format]`).
-- Inlay hints (below).
+- Inlay hints and code lenses (below).
 - Code actions: quick fixes and refactorings (below).
 
 ### Editor diagnostics
@@ -137,6 +137,15 @@ several programs only when every one of them leaves the declaration unused.
   runs of line comments, runs of `include`s, and `// region` … `// endregion` markers.
 - **Selection ranges** (expand / shrink selection): word, expression, enclosing expressions,
   statement, block, declaration.
+
+### Code lenses
+
+Above each function, class, method, field, global and main-block variable: its number of
+references in the programs containing the file (`2 references`); on a method, `overrides
+Parent.m` and `overridden by N`; on a class, its direct subclasses. Clicking one runs
+`leekscript.showReferences` (uri, position, locations), which the VS Code extension shows in
+the references view (or opens, for one location); other clients show the titles. Setting:
+`codeLens` (on by default).
 
 ### Inlay hints
 
@@ -276,6 +285,7 @@ It registers the `leekscript` language for `.leek` (the official compiler's pack
 | `leekscript.manifestPath` | `null` | Host manifest; relative paths resolve against the workspace folder. |
 | `leekscript.version` | `4` | Default language version (1 to 5). |
 | `leekscript.strict` | `false` | Default strict mode. |
+| `leekscript.codeLens` | `true` | Reference counts, overrides and subclasses above declarations. |
 | `leekscript.extraDiagnostics` | `true` | The editor's own diagnostics (unused declarations, unreachable code, hidden names, documentation parameters, circular includes). |
 | `leekscript.inlayHints.variableTypes.enabled` | `true` | Inferred types of `var` declarations and loop variables. |
 | `leekscript.inlayHints.parameterNames.enabled` | `true` | Parameter names at call sites. |
@@ -288,8 +298,8 @@ rebuilding `lsc`.
 
 VS Code shows inlay hints when `editor.inlayHints.enabled` is on (the default).
 
-The extension sends `manifestPath`, `version`, `strict`, `inlayHints` and `extraDiagnostics` as
-initialization options, and the
+The extension sends `manifestPath`, `version`, `strict`, `inlayHints`, `extraDiagnostics` and
+`codeLens` as initialization options, and the
 whole `leekscript` section through `workspace/didChangeConfiguration` whenever it changes. It
 also notifies the server when a `leekscript.toml` or `.leekscript/manifest.json` file changes.
 
