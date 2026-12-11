@@ -381,6 +381,8 @@ It registers the `leekscript` language for `.leek` (the official compiler's pack
 | `leekscript.version` | `4` | Default language version (1 to 5). |
 | `leekscript.strict` | `false` | Default strict mode. |
 | `leekscript.gameDataPath` | `null` | Leek Wars game data (`data/get-all` JSON) for hovers and completion; default `~/.local/share/leekscript/leekwars-data.json`. |
+| `leekscript.site.folder` | `""` | The Leek Wars AI folder the workspace folder syncs with (asked on first use). |
+| `leekscript.site.localRoot` | `""` | The local folder synced, relative to the workspace folder (default: the workspace folder). |
 | `leekscript.opCosts` | `true` | Operation cost lenses on functions and methods (estimates, or measured once a profile is loaded). |
 | `leekscript.narrowing` | `true` | Flow narrowing in diagnostics, hover and completion; off: the official compiler's diagnostics, as `lsc check`. |
 | `leekscript.codeLens` | `true` | Reference counts, overrides and subclasses above declarations. |
@@ -394,6 +396,31 @@ It registers the `leekscript` language for `.leek` (the official compiler's pack
 The command **LeekScript: Restart Language Server** restarts the server, for example after
 rebuilding `lsc`. **LeekScript: Profile Operations (lsc run)**, **Load Operation Profile…** and
 **Clear Operation Profile** show operation profiles (above).
+
+### Leek Wars site sync
+
+The extension syncs a workspace folder with an AI folder of the farmer's Leek Wars account,
+through the site's API with an API key:
+
+- **LeekScript: Set Leek Wars API Key** asks for the key and keeps it in VS Code's secret
+  storage: never in the settings, a file or a log. **Forget Leek Wars API Key** removes it.
+- **LeekScript: Upload AI Folder to Leek Wars** reads the site's copies (`ai/read-many`),
+  lists the local files that differ and, after a confirmation, writes them (`ai/write`). The
+  problems the site reports for the written files become diagnostics (source "Leek Wars").
+  An API key cannot create files: those only present locally are listed, to create in the
+  web editor first.
+- **LeekScript: Pull AI Folder from Leek Wars** reads the site's folder and, after a
+  confirmation listing them, updates the local files that differ (and creates the missing
+  ones).
+- **LeekScript: Show Leek Wars Compile Errors** marks the files the site reports as not
+  compiling (`ai/get-farmer-tree`); **Clear Leek Wars Diagnostics** removes these diagnostics.
+
+The site folder is the `leekscript.site.folder` setting (asked on first use, among the
+account's folders), the local one the workspace folder (or `leekscript.site.localRoot` in
+it). Files map by their path below both. Nothing writes to the site but the upload command,
+always after a confirmation, and requests start at most 5 per second (a rate-limited request
+is retried after the delay the site asks). The output channel "LeekScript Site" lists the
+endpoints called.
 
 VS Code shows inlay hints when `editor.inlayHints.enabled` is on (the default).
 
