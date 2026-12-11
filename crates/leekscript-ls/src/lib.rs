@@ -6,7 +6,7 @@
 //! and host functions with snippets, members after `.`, keywords of the version), signature
 //! help, document symbols, semantic tokens and formatting (through `leekscript-fmt`).
 //! Doxygen documentation comments ([`doxygen`]) are rendered in hovers, signature help and
-//! completion items.
+//! completion items. Inlay hints ([`inlay`]) show inferred types and parameter names.
 //!
 //! Host functions and constants (e.g. the Leek Wars fight functions) come from a host
 //! manifest (the `leekscript-host` JSON format): the toolchain knows nothing about any host.
@@ -28,11 +28,13 @@ pub mod docs;
 pub mod doxygen;
 pub mod features;
 pub mod index;
+pub mod inlay;
 pub mod lines;
 pub mod program;
 pub mod project;
 pub mod server;
 pub mod uri;
+pub mod walk;
 pub mod workspace;
 
 pub use server::run;

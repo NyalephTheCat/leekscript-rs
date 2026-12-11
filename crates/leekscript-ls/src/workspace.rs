@@ -14,6 +14,55 @@ use leekscript_syntax::{Version, resolve_relative};
 use crate::program::{Analysed, Options, name_of};
 use crate::project::{ProjectConfig, load_manifest, resolve_manifest};
 
+/// Which inlay hints are shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InlaySettings {
+    /// Inferred types of `var` declarations and loop variables.
+    pub variable_types: bool,
+    /// Parameter names at call sites.
+    pub parameter_names: bool,
+    /// No parameter name when the argument already names it.
+    pub suppress_matching: bool,
+    /// Inferred return types of functions and lambdas.
+    pub return_types: bool,
+}
+
+impl Default for InlaySettings {
+    fn default() -> Self {
+        InlaySettings {
+            variable_types: true,
+            parameter_names: true,
+            suppress_matching: true,
+            return_types: true,
+        }
+    }
+}
+
+impl InlaySettings {
+    /// Applies `{ variableTypes: { enabled }, parameterNames: { enabled,
+    /// suppressWhenArgumentMatchesName }, returnTypes: { enabled } }` (missing keys keep their
+    /// value).
+    pub fn apply(&mut self, v: &serde_json::Value) {
+        let flag = |path: &[&str]| {
+            path.iter()
+                .try_fold(v, |v, k| v.get(k))
+                .and_then(serde_json::Value::as_bool)
+        };
+        if let Some(b) = flag(&["variableTypes", "enabled"]) {
+            self.variable_types = b;
+        }
+        if let Some(b) = flag(&["parameterNames", "enabled"]) {
+            self.parameter_names = b;
+        }
+        if let Some(b) = flag(&["parameterNames", "suppressWhenArgumentMatchesName"]) {
+            self.suppress_matching = b;
+        }
+        if let Some(b) = flag(&["returnTypes", "enabled"]) {
+            self.return_types = b;
+        }
+    }
+}
+
 /// Editor settings (`initializationOptions`, `workspace/didChangeConfiguration`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
@@ -23,6 +72,8 @@ pub struct Settings {
     pub version: Version,
     /// Default strict mode.
     pub strict: bool,
+    /// Inlay hints.
+    pub inlay: InlaySettings,
 }
 
 impl Default for Settings {
@@ -31,12 +82,13 @@ impl Default for Settings {
             manifest_path: None,
             version: Version::V4,
             strict: false,
+            inlay: InlaySettings::default(),
         }
     }
 }
 
 impl Settings {
-    /// Applies a settings object `{ manifestPath, version, strict }` (unknown or missing keys
+    /// Applies a settings object `{ manifestPath, version, strict, inlayHints }` (unknown or missing keys
     /// keep their value; a relative manifest path is resolved against `base`).
     pub fn apply(&mut self, value: &serde_json::Value, base: Option<&Path>) {
         if let Some(m) = value.get("manifestPath") {
@@ -57,6 +109,9 @@ impl Settings {
         }
         if let Some(s) = value.get("strict").and_then(serde_json::Value::as_bool) {
             self.strict = s;
+        }
+        if let Some(h) = value.get("inlayHints") {
+            self.inlay.apply(h);
         }
     }
 }

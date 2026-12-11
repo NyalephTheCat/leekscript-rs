@@ -29,6 +29,7 @@ pub fn capabilities() -> lsp::ServerCapabilities {
             },
         )),
         hover_provider: Some(lsp::HoverProviderCapability::Simple(true)),
+        inlay_hint_provider: Some(lsp::OneOf::Left(true)),
         definition_provider: Some(lsp::OneOf::Left(true)),
         references_provider: Some(lsp::OneOf::Left(true)),
         document_symbol_provider: Some(lsp::OneOf::Left(true)),
@@ -80,6 +81,14 @@ pub fn run(connection: Connection) -> Result<()> {
         conn: &connection,
         dirty: BTreeSet::new(),
         published: BTreeSet::new(),
+        inlay_refresh: params
+            .capabilities
+            .workspace
+            .as_ref()
+            .and_then(|w| w.inlay_hint.as_ref())
+            .and_then(|i| i.refresh_support)
+            .unwrap_or(false),
+        next_request: 0,
     };
     server.init(&params);
     server.main_loop()
@@ -92,6 +101,10 @@ struct Server<'c> {
     dirty: BTreeSet<PathBuf>,
     /// Files with published diagnostics.
     published: BTreeSet<PathBuf>,
+    /// Whether the client accepts `workspace/inlayHint/refresh`.
+    inlay_refresh: bool,
+    /// Counter of the requests sent to the client.
+    next_request: i32,
 }
 
 fn params<P: DeserializeOwned>(v: Value) -> Result<P> {
@@ -235,7 +248,14 @@ impl Server<'_> {
                 let p: lsp::DidChangeConfigurationParams = params(n.params)?;
                 let s = p.settings.get("leekscript").unwrap_or(&p.settings).clone();
                 let base = self.ws.folders.first().cloned();
+                let before = self.ws.settings.inlay;
                 self.ws.settings.apply(&s, base.as_deref());
+                if self.ws.settings.inlay != before && self.inlay_refresh {
+                    self.next_request += 1;
+                    let id = RequestId::from(format!("leekscript-{}", self.next_request));
+                    let r = Request::new(id, req::InlayHintRefreshRequest::METHOD.into(), ());
+                    self.conn.sender.send(Message::Request(r))?;
+                }
                 self.reanalyse_all();
             }
             notif::DidChangeWatchedFiles::METHOD => {
@@ -416,6 +436,11 @@ impl Server<'_> {
                     result_id: None,
                     data,
                 })))
+            }
+            req::InlayHintRequest::METHOD => {
+                let p: lsp::InlayHintParams = params(r.params).map_err(err)?;
+                let path = path_of(&p.text_document.uri)?;
+                json(to(crate::inlay::inlay_hints(ws, &path, p.range)))
             }
             other => Err(format!("unsupported request {other}")),
         }
