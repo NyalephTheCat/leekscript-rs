@@ -80,7 +80,7 @@
           }
         },
         {
-          "begin": "/\\*\\*(?![*/])",
+          "begin": "/\\*\\*(?![*/])|/\\*!",
           "end": "\\*/",
           "name": "comment.block.documentation.leekscript",
           "beginCaptures": {
@@ -92,7 +92,12 @@
             "0": {
               "name": "punctuation.definition.comment.end.leekscript"
             }
-          }
+          },
+          "patterns": [
+            {
+              "include": "#doxygen"
+            }
+          ]
         },
         {
           "begin": "/\\*",
@@ -108,6 +113,22 @@
               "name": "punctuation.definition.comment.end.leekscript"
             }
           }
+        },
+        {
+          "comment": "Doxygen line comment: ///, //!, ///< and //!<",
+          "begin": "(?:///(?!/)|//!)<?",
+          "end": "$",
+          "name": "comment.line.documentation.leekscript",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.comment.leekscript"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#doxygen"
+            }
+          ]
         },
         {
           "match": "(//).*$",
@@ -488,6 +509,122 @@
         {
           "match": "[()]",
           "name": "punctuation.section.parens.leekscript"
+        }
+      ]
+    },
+    "doxygen": {
+      "comment": "Doxygen commands inside documentation comments (@cmd or \\cmd).",
+      "patterns": [
+        {
+          "comment": "@code … @endcode (also verbatim): raw text until the command or the end of the comment",
+          "begin": "(?:^|(?<=[\\s*/!]))([@\\\\])(code|verbatim)\\b(\\{[^}]*\\})?",
+          "end": "([@\\\\])(?:endcode|endverbatim)\\b|(?=\\*/)",
+          "beginCaptures": {
+            "0": {
+              "name": "storage.type.class.doxygen.leekscript"
+            },
+            "3": {
+              "name": "string.unquoted.language.doxygen.leekscript"
+            }
+          },
+          "endCaptures": {
+            "0": {
+              "name": "storage.type.class.doxygen.leekscript"
+            }
+          },
+          "contentName": "markup.raw.code.doxygen.leekscript"
+        },
+        {
+          "comment": "Parameter-like commands and the name they document",
+          "match": "(?:^|(?<=[\\s*/!]))([@\\\\](?:param|tparam|retval|throws?|exception))(\\[[^\\]]*\\])?\\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+          "captures": {
+            "1": {
+              "name": "storage.type.class.doxygen.leekscript"
+            },
+            "2": {
+              "name": "keyword.other.direction.doxygen.leekscript"
+            },
+            "3": {
+              "name": "variable.parameter.doxygen.leekscript"
+            }
+          }
+        },
+        {
+          "comment": "References: @see, @sa, @ref",
+          "match": "(?:^|(?<=[\\s*/!]))([@\\\\](?:see|sa|ref))\\s+([A-Za-z_$][A-Za-z0-9_$.:#]*(?:\\(\\))?)",
+          "captures": {
+            "1": {
+              "name": "storage.type.class.doxygen.leekscript"
+            },
+            "2": {
+              "name": "markup.underline.link.doxygen.leekscript"
+            }
+          }
+        },
+        {
+          "comment": "Inline code: @c word",
+          "match": "(?:^|(?<=[\\s*/!]))([@\\\\]c)\\s+(\\S+)",
+          "captures": {
+            "1": {
+              "name": "storage.type.class.doxygen.leekscript"
+            },
+            "2": {
+              "name": "markup.inline.raw.doxygen.leekscript"
+            }
+          }
+        },
+        {
+          "comment": "Inline parameter names: @p word, @a word",
+          "match": "(?:^|(?<=[\\s*/!]))([@\\\\][pa])\\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+          "captures": {
+            "1": {
+              "name": "storage.type.class.doxygen.leekscript"
+            },
+            "2": {
+              "name": "variable.parameter.doxygen.leekscript"
+            }
+          }
+        },
+        {
+          "comment": "Bold: @b word",
+          "match": "(?:^|(?<=[\\s*/!]))([@\\\\]b)\\s+(\\S+)",
+          "captures": {
+            "1": {
+              "name": "storage.type.class.doxygen.leekscript"
+            },
+            "2": {
+              "name": "markup.bold.doxygen.leekscript"
+            }
+          }
+        },
+        {
+          "comment": "Emphasis: @e word, @em word",
+          "match": "(?:^|(?<=[\\s*/!]))([@\\\\]em?)\\s+(\\S+)",
+          "captures": {
+            "1": {
+              "name": "storage.type.class.doxygen.leekscript"
+            },
+            "2": {
+              "name": "markup.italic.doxygen.leekscript"
+            }
+          }
+        },
+        {
+          "comment": "Group commands and the group name: @defgroup, @ingroup, @addtogroup",
+          "match": "(?:^|(?<=[\\s*/!]))([@\\\\](?:defgroup|ingroup|addtogroup|weakgroup))\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "storage.type.class.doxygen.leekscript"
+            },
+            "2": {
+              "name": "entity.name.type.group.doxygen.leekscript"
+            }
+          }
+        },
+        {
+          "comment": "Any other @command (\\command only for the common ones)",
+          "match": "(?:^|(?<=[\\s*/!]))(?:@[A-Za-z_][A-Za-z0-9_]*|@[{}]|\\\\(?:brief|short|details|param|tparam|returns?|result|retval|throws?|exception|note|warning|attention|deprecated|todo|bug|see|sa|pre|post|invariant|since|author|file|defgroup|ingroup|addtogroup|code|endcode|par|li)\\b)",
+          "name": "storage.type.class.doxygen.leekscript"
         }
       ]
     }

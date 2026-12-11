@@ -4,6 +4,10 @@ Syntax highlighting for LeekScript (`.leek`, `.ls`) and a client for the leekscr
 server (`lsc lsp`): diagnostics, hover, go to definition, references, completion, signature help,
 symbols, semantic tokens, rename and formatting.
 
+Doxygen documentation comments (`/** … */`, `///`, `///<`) are highlighted (`@brief`, `@param name`,
+`@return`, `@note`, `@code … @endcode`, …) and shown as formatted Markdown in hovers, signature
+help (the active parameter's `@param`) and completion (the brief description).
+
 ## Requirements
 
 The `lsc` binary, on `PATH` or set with `leekscript.serverPath`. From the repository root:
