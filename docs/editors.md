@@ -84,7 +84,8 @@ snapshot when one is available (otherwise they stay `arg0`, `arg1`, ...).
 
 - Diagnostics with the official error codes, aware of `include`d files, and the editor's own
   (below); types narrowed by checks (below).
-- Hover, with the declaration's documentation comment (below).
+- Hover, with the declaration's documentation comment (below), and Leek Wars game data
+  (below).
 - Go to definition and find references.
 - Navigation: workspace symbols, go to type definition, go to implementation, call hierarchy,
   document highlights, include links, folding and selection ranges (below).
@@ -98,6 +99,28 @@ snapshot when one is available (otherwise they stay `arg0`, `arg1`, ...).
   linked editing of a local's occurrences (below).
 - Inlay hints and code lenses (below).
 - Code actions: quick fixes and refactorings (below).
+
+### Game data
+
+With the Leek Wars game data (the site's public `data/get-all` response, saved as JSON), hovers
+and completion show:
+
+- on `WEAPON_…` / `CHIP_…`: the level, TP cost, range and launch pattern, line of sight, area,
+  uses per turn, cooldowns and effects (values, duration, targets, modifiers);
+- on `EFFECT_…`, `AREA_…`, `LAUNCH_TYPE_…`: what it is and the weapons and chips using it; on
+  `STATE_…`: the chips adding it; on `BULB_…`: the summon's chips and characteristics; on
+  `ENTITY_…`, `MOB_…`, `EFFECT_TARGET_…`, `EFFECT_MODIFIER_…`: what they stand for;
+- on a number given to a `weapon`, `chip` or `item` parameter of a host function
+  (`useChip(12, e)`): the item it stands for.
+
+The file is `~/.local/share/leekscript/leekwars-data.json` (`$XDG_DATA_HOME` if set), or the
+`gameDataPath` setting:
+
+```sh
+curl -s https://leekwars.com/api/data/get-all -o ~/.local/share/leekscript/leekwars-data.json
+```
+
+It is reloaded when it changes.
 
 ### Type narrowing
 
@@ -331,6 +354,7 @@ It registers the `leekscript` language for `.leek` (the official compiler's pack
 | `leekscript.manifestPath` | `null` | Host manifest; relative paths resolve against the workspace folder. |
 | `leekscript.version` | `4` | Default language version (1 to 5). |
 | `leekscript.strict` | `false` | Default strict mode. |
+| `leekscript.gameDataPath` | `null` | Leek Wars game data (`data/get-all` JSON) for hovers and completion; default `~/.local/share/leekscript/leekwars-data.json`. |
 | `leekscript.narrowing` | `true` | Flow narrowing in diagnostics, hover and completion; off: the official compiler's diagnostics, as `lsc check`. |
 | `leekscript.codeLens` | `true` | Reference counts, overrides and subclasses above declarations. |
 | `leekscript.extraDiagnostics` | `true` | The editor's own diagnostics (unused declarations, unreachable code, hidden names, documentation parameters, circular includes). |
@@ -346,7 +370,7 @@ rebuilding `lsc`.
 VS Code shows inlay hints when `editor.inlayHints.enabled` is on (the default).
 
 The extension sends `manifestPath`, `version`, `strict`, `inlayHints`, `extraDiagnostics`,
-`codeLens` and `narrowing` as initialization options, and the
+`codeLens`, `narrowing` and `gameDataPath` as initialization options, and the
 whole `leekscript` section through `workspace/didChangeConfiguration` whenever it changes. It
 also notifies the server when a `leekscript.toml` or `.leekscript/manifest.json` file changes.
 
