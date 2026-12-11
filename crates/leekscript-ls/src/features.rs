@@ -127,6 +127,7 @@ pub fn diagnostics(ws: &Workspace, roots: &[PathBuf]) -> Vec<(PathBuf, Vec<lsp::
         }
     }
     let mut out = Vec::new();
+    let mut unused_by: HashMap<PathBuf, Vec<(usize, usize, usize)>> = HashMap::new();
     for path in files {
         let mut seen = HashSet::new();
         let mut diags = Vec::new();
@@ -171,6 +172,42 @@ pub fn diagnostics(ws: &Workspace, roots: &[PathBuf]) -> Vec<(PathBuf, Vec<lsp::
                     )),
                     source: Some("leekscript".into()),
                     message: message(&d.diagnostic),
+                    ..Default::default()
+                });
+            }
+        }
+        // Includes unused by every program containing the file.
+        let mut unused: Option<Vec<(usize, usize)>> = None;
+        let mut owner = None;
+        for (root, e) in &ws.programs {
+            let Some(fi) = e.prog.file_index(&path) else {
+                continue;
+            };
+            owner.get_or_insert((e, fi));
+            let here: Vec<(usize, usize)> = unused_by
+                .entry(root.clone())
+                .or_insert_with(|| crate::actions::unused_includes(e))
+                .iter()
+                .filter(|u| u.0 == fi)
+                .map(|u| (u.1, u.2))
+                .collect();
+            unused = Some(match unused {
+                None => here,
+                Some(prev) => prev.into_iter().filter(|r| here.contains(r)).collect(),
+            });
+        }
+        if let Some((e, fi)) = owner {
+            let f = &e.prog.files[fi];
+            for (s, t) in unused.unwrap_or_default() {
+                diags.push(lsp::Diagnostic {
+                    range: f.lines.range(&f.text, s, t),
+                    severity: Some(lsp::DiagnosticSeverity::HINT),
+                    code: Some(lsp::NumberOrString::String(
+                        crate::actions::UNUSED_INCLUDE.into(),
+                    )),
+                    source: Some("leekscript".into()),
+                    message: "Unused include: nothing it declares is used".into(),
+                    tags: Some(vec![lsp::DiagnosticTag::UNNECESSARY]),
                     ..Default::default()
                 });
             }

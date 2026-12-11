@@ -276,7 +276,7 @@ fn inferred(p: &Analysed, id: FuncId, body: Returns<'_>) -> Option<Type> {
         return Some(f.ret.clone());
     }
     let ty = match body {
-        Returns::Expr(e) => a.type_of(e),
+        Returns::Expr(e) => expr_type(p, e),
         Returns::Block(b) => {
             let mut types = Vec::new();
             let mut valued = false;
@@ -297,7 +297,7 @@ fn inferred(p: &Analysed, id: FuncId, body: Returns<'_>) -> Option<Type> {
                             StmtKind::Return(r) => match &r.value {
                                 Some(v) => {
                                     valued = true;
-                                    types.push(a.type_of(v));
+                                    types.push(expr_type(p, v));
                                 }
                                 None => types.push(Type::Null),
                             },

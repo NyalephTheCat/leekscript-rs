@@ -203,6 +203,19 @@ impl Analysed {
 
     /// The documentation comment(s) right before a declaration.
     fn doc_before(&self, comments: &[Span], item: Span) -> Option<String> {
+        self.leading_doc(comments, item).map(|(_, raw)| raw)
+    }
+
+    /// The range of the documentation comment(s) right before a declaration (combined
+    /// offsets), for edits that remove the declaration.
+    pub fn doc_span(&self, item: Span) -> Option<Span> {
+        let mut comments: Vec<Span> = self.ast.comments.iter().map(|c| c.span).collect();
+        comments.sort_by_key(|c| c.start);
+        self.leading_doc(&comments, item).map(|(s, _)| s)
+    }
+
+    /// The documentation comment(s) right before a declaration: their range and text.
+    fn leading_doc(&self, comments: &[Span], item: Span) -> Option<(Span, String)> {
         let i = comments.partition_point(|c| c.end <= item.start);
         let last = *comments[..i].last()?;
         if !self.gap_is(last.end, item.start, char::is_whitespace) {
@@ -213,7 +226,7 @@ impl Analysed {
             return None;
         }
         if !doxygen::is_line_doc(text) {
-            return Some(text.to_string());
+            return Some((last, text.to_string()));
         }
         // A run of `///` lines, one per line.
         let mut lines = vec![text];
@@ -235,7 +248,11 @@ impl Analysed {
         }
         lines.reverse();
         let raw = lines.join("\n");
-        (!doxygen::is_file_doc(&raw)).then_some(raw)
+        let span = Span {
+            start: next.start,
+            end: last.end,
+        };
+        (!doxygen::is_file_doc(&raw)).then_some((span, raw))
     }
 
     /// A `///<` (or `/**<`) comment after a declaration, on the line where it ends.

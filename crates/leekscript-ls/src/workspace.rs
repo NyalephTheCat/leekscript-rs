@@ -162,6 +162,15 @@ pub struct Workspace {
     reported: HashSet<String>,
 }
 
+/// Resolves an include path written in `from` (a file of the project rooted at `root`).
+pub fn resolve_include(root: &Path, from: &Path, raw: &str) -> Option<PathBuf> {
+    let name = leekscript_syntax::resolve_relative(&crate::program::name_of(root, from), raw);
+    [name.clone(), format!("{name}.leek"), format!("{name}.ls")]
+        .into_iter()
+        .map(|n| root.join(n))
+        .find(|p| p.is_file())
+}
+
 /// Whether a path is a LeekScript source.
 pub fn is_source(p: &Path) -> bool {
     matches!(

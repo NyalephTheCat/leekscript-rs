@@ -30,6 +30,17 @@ pub fn capabilities() -> lsp::ServerCapabilities {
         )),
         hover_provider: Some(lsp::HoverProviderCapability::Simple(true)),
         inlay_hint_provider: Some(lsp::OneOf::Left(true)),
+        code_action_provider: Some(lsp::CodeActionProviderCapability::Options(
+            lsp::CodeActionOptions {
+                code_action_kinds: Some(vec![
+                    lsp::CodeActionKind::QUICKFIX,
+                    lsp::CodeActionKind::REFACTOR_EXTRACT,
+                    lsp::CodeActionKind::REFACTOR_REWRITE,
+                ]),
+                work_done_progress_options: Default::default(),
+                resolve_provider: None,
+            },
+        )),
         definition_provider: Some(lsp::OneOf::Left(true)),
         references_provider: Some(lsp::OneOf::Left(true)),
         document_symbol_provider: Some(lsp::OneOf::Left(true)),
@@ -436,6 +447,17 @@ impl Server<'_> {
                     result_id: None,
                     data,
                 })))
+            }
+            req::CodeActionRequest::METHOD => {
+                let p: lsp::CodeActionParams = params(r.params).map_err(err)?;
+                let path = path_of(&p.text_document.uri)?;
+                json(to(crate::actions::code_actions(
+                    ws,
+                    &path,
+                    p.range,
+                    &p.context.diagnostics,
+                    p.context.only.as_deref(),
+                )))
             }
             req::InlayHintRequest::METHOD => {
                 let p: lsp::InlayHintParams = params(r.params).map_err(err)?;
