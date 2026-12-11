@@ -186,6 +186,21 @@ impl Printer<'_> {
                     if self.at_line_start {
                         // A line is indented at the level of its first text.
                         self.indent = indent;
+                        if self.config.doc_comments && crate::doc_comment::is_doc_block(s) {
+                            let prefix = match self.config.indent_style {
+                                IndentStyle::Tabs => "\t".repeat(indent),
+                                IndentStyle::Spaces => " ".repeat(self.indent_width(indent)),
+                            };
+                            let column = self.indent_width(indent);
+                            let s = crate::doc_comment::format(
+                                s,
+                                &prefix,
+                                column,
+                                self.config.max_width,
+                            );
+                            self.text(&s);
+                            continue;
+                        }
                     }
                     self.text(s);
                 }

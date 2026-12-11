@@ -23,6 +23,11 @@
 //!   function literal as last argument stays on the call's line.
 //! * Comments stay where they are relative to the code: trailing comments on their line,
 //!   own-line comments on their own line (re-indented), inline block comments inline.
+//! * Documentation comments over several lines ([`Config::doc_comments`]): ` * ` aligned under
+//!   the opening, paragraphs rewrapped to [`Config::max_width`] (continuation lines under the
+//!   text after a `@command`), `@param` descriptions aligned, one empty line between the brief
+//!   and the details; `@code` blocks, lists' structure, tables and one-line commands such as
+//!   `@file` kept. Only spaces and line breaks change in them.
 //! * v5 interpolated strings are kept verbatim.
 //!
 //! ```
@@ -34,6 +39,7 @@
 
 mod config;
 mod doc;
+mod doc_comment;
 mod layout;
 
 pub use config::{BraceStyle, Config, IndentStyle};
@@ -137,9 +143,9 @@ fn difference(a_src: &str, a: &Parsed, b_src: &str, b: &Parsed) -> Option<String
             .comments
             .iter()
             .map(|c| {
-                src[c.span.start as usize..c.span.end as usize]
-                    .trim_end()
-                    .to_string()
+                let text = src[c.span.start as usize..c.span.end as usize].trim_end();
+                // A documentation block may be rewrapped: its words must stay.
+                doc_comment::words(text).unwrap_or_else(|| text.to_string())
             })
             .collect()
     };

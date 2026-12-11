@@ -37,6 +37,8 @@ pub struct Config {
     pub max_width: usize,
     /// Brace placement.
     pub brace_style: BraceStyle,
+    /// Normalise and rewrap documentation comments (`/** … */` over several lines).
+    pub doc_comments: bool,
     /// Language version used to read the file when it has no `// @version` pragma.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub version: Version,
@@ -49,6 +51,7 @@ impl Default for Config {
             indent_width: 4,
             max_width: 100,
             brace_style: BraceStyle::SameLine,
+            doc_comments: true,
             version: Version::V4,
         }
     }

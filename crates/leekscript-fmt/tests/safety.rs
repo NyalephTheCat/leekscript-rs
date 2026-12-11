@@ -189,6 +189,7 @@ fn conformance_other_options() {
                 indent_width: 2,
                 max_width: 40,
                 brace_style: leekscript_fmt::BraceStyle::NextLine,
+                doc_comments: true,
             };
             match format(code, &config) {
                 Ok(out) => {

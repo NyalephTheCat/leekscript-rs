@@ -166,3 +166,35 @@ fn syntax_errors_are_refused() {
         Err(FormatError::Syntax(_))
     ));
 }
+
+#[test]
+fn documentation_comments() {
+    let src = "class A {\n/**\n     * Adds.\n * More words\n  that follow.\n * @param a first\n * @param bbb second one\n *\n *\n * @code\n *   f( 1 )\n * @endcode\n */\nadd(a, bbb) { return a }\n}\n";
+    assert_eq!(
+        fmt(src),
+        "class A {\n\t/**\n\t * Adds. More words that follow.\n\t * @param a   first\n\t * @param bbb second one\n\t *\n\t * @code\n\t *   f( 1 )\n\t * @endcode\n\t */\n\tadd(a, bbb) {\n\t\treturn a\n\t}\n}\n"
+    );
+    // Rewrapped to the width, continuation lines under the command's text.
+    let narrow = Config {
+        max_width: 40,
+        indent_style: IndentStyle::Spaces,
+        indent_width: 2,
+        ..Config::default()
+    };
+    assert_eq!(
+        fmt_with(
+            "/**\n * @return the number of cells in range of the weapon\n */\nfunction f() {}\n",
+            &narrow
+        ),
+        "/**\n * @return the number of cells in range\n *         of the weapon\n */\nfunction f() {}\n"
+    );
+    // One-line doc comments, other comments, and the option turned off: as written.
+    let kept = "/** One   line. */\n/*\n   plain\n*/\nvar a = 1\n";
+    assert_eq!(fmt(kept), kept);
+    let off = Config {
+        doc_comments: false,
+        ..Config::default()
+    };
+    let raw = "/**\n   *   Odd   spacing.\n */\nvar a = 1\n";
+    assert_eq!(fmt_with(raw, &off), raw);
+}
