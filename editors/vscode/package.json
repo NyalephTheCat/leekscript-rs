@@ -2,7 +2,7 @@
   "name": "leekscript",
   "displayName": "LeekScript",
   "description": "LeekScript language support (syntax highlighting and the leekscript-rs language server).",
-  "version": "0.20.0",
+  "version": "0.21.0",
   "publisher": "nyaleph",
   "private": true,
   "license": "MIT OR Apache-2.0",
@@ -121,6 +121,15 @@
           "type": "boolean",
           "default": true,
           "markdownDescription": "Show code lenses: reference counts above declarations, `overrides …` / `overridden by N` on methods and subclasses on classes (also needs `#editor.codeLens#`).",
+          "scope": "resource"
+        },
+        "leekscript.gameDataPath": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "markdownDescription": "Leek Wars game data (the site's `data/get-all` JSON response): weapon and chip statistics, what `EFFECT_*`, `STATE_*`, `AREA_*`, `BULB_*`… constants stand for and item names for ids, in hovers and completion. Relative paths resolve against the workspace folder. When unset, `~/.local/share/leekscript/leekwars-data.json` is used if it exists.",
           "scope": "resource"
         },
         "leekscript.narrowing": {

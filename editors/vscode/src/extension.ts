@@ -88,6 +88,7 @@ async function startClient(): Promise<void> {
       extraDiagnostics: config.get<boolean>("extraDiagnostics", true),
       codeLens: config.get<boolean>("codeLens", true),
       narrowing: config.get<boolean>("narrowing", true),
+      gameDataPath: resolveManifestPath(config.get<string | null>("gameDataPath") ?? null),
     },
     synchronize: {
       configurationSection: SECTION,
