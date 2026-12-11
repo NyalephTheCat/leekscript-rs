@@ -9,7 +9,13 @@ it never changes what the program does or what it is charged.
 ```sh
 lsc run ai/main.leek --profile        # top 20 functions and lines on standard error
 lsc run ai/main.leek --profile 50
+lsc run ai/main.leek --profile-out profile.json   # everything, as JSON (shown by the editor)
 ```
+
+The JSON file holds `root` (the project folder), `total`, `files` (names relative to `root`),
+`functions` (`name`, `file` index, `line`, `calls`, `self`, `inclusive`) and `lines` (`file`
+index, `line`, `function` index, `hits`, `self`, `inclusive`). The VS Code extension shows it
+as a heat map and in code lenses ([Editors](editors.md#operation-costs)).
 
 ```text
 profile: 109 operations

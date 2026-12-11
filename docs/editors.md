@@ -20,7 +20,7 @@ Commands:
 |---|---|
 | `lsc check <files\|dirs> [--version N] [--strict] [--manifest FILE]` | Report diagnostics (official codes) in a compiler-like format; exit code 1 on errors. A directory checks its programs: the files no other file of it includes. |
 | `lsc fmt [--check] <files\|dirs\|->` | Format in place (`-`: stdin to stdout); `--check` only lists the files that would change (exit code 1). |
-| `lsc run <file> [--version N] [--strict] [--max-ops N] [--manifest FILE] [--profile [N]]` | Compile (includes resolved) and run the main block; prints the log, the result and the operation count (`--profile`: the N functions and lines that spent the most, see [Operation profiles](profiling.md)). Host functions have no implementation here. |
+| `lsc run <file> [--version N] [--strict] [--max-ops N] [--manifest FILE] [--profile [N]] [--profile-out FILE]` | Compile (includes resolved) and run the main block; prints the log, the result and the operation count (`--profile`: the N functions and lines that spent the most; `--profile-out`: the whole profile as JSON, which the editor shows; see [Operation profiles](profiling.md)). Host functions have no implementation here. |
 | `lsc lsp` | Start the language server on stdio (`--stdio` and `--clientProcessId=N`, passed by some clients, are accepted). |
 | `lsc manifest validate <file>` | Validate a host manifest. |
 
@@ -98,6 +98,8 @@ snapshot when one is available (otherwise they stay `arg0`, `arg1`, ...).
 - Editing: type hierarchy, include paths updated when files or folders are renamed or moved,
   linked editing of a local's occurrences (below).
 - Inlay hints and code lenses (below).
+- Operation costs: estimates per function, profiled costs per function and per line, costly
+  host functions in loops (below).
 - Code actions: quick fixes and refactorings (below).
 
 ### Game data
@@ -121,6 +123,29 @@ curl -s https://leekwars.com/api/data/get-all -o ~/.local/share/leekscript/leekw
 ```
 
 It is reloaded when it changes.
+
+### Operation costs
+
+- **Estimates**: above each function and method, a code lens estimates its operations per call
+  (`≈ 12 ops per call`, or `≈ 3 ops + 40 per loop iteration` when it loops): operators as the
+  interpreter charges them, host functions at their manifest cost, library functions at their
+  fixed cost, user functions at their own estimate (once; recursion counts nothing). Branches
+  count their costliest side. It is a guide, not a measure: loop counts and dynamic costs
+  (sorting, path searches) are unknown.
+- **Profiles**: **LeekScript: Profile Operations (lsc run)** runs the active file with
+  `lsc run --profile-out` (host functions have no implementation there: a fight AI stops at the
+  first one; profile it with `lab profile --out`) and **LeekScript: Load Operation Profile…**
+  loads a profile file (`lsc run --profile-out` or a `lab profile --out` report; names resolve
+  against the active file's workspace folder). The lines that ran get a heat map with their
+  operations, and the function lenses show the measured operations (`profiled: 2,090 ops
+  (96.5%) in 465 calls · 4 per call`). **LeekScript: Clear Operation Profile** removes them.
+  The server takes a profile with the command `leekscript.server.loadProfile` (arguments: the
+  file, and the project root when the profile has none).
+- **Costly calls in loops**: a host function costing 1000 operations or more per call
+  (`getCellToUseChip`, `useWeapon`…) called in a loop body is reported
+  (`COSTLY_CALL_IN_LOOP`, information).
+
+The setting `opCosts` (on by default) turns the cost lenses off.
 
 ### Type narrowing
 
@@ -164,6 +189,7 @@ default; `lsc check` never reports them):
 | `SHADOWED_NAME` | warning | A local or parameter that hides a field of the method's class (constructor parameters aside), a variable of the enclosing function (lambda parameters), a class, or (parameters) a global or function. |
 | `DOC_UNKNOWN_PARAM` | warning | A `@param` that names no parameter of the documented function. |
 | `DOC_MISSING_PARAM` | hint | A parameter without `@param` in a documentation that documents others. |
+| `COSTLY_CALL_IN_LOOP` | information | A host function costing 1000 operations or more called in a loop (not in a function created there). |
 | `CIRCULAR_INCLUDE` | warning | An include that leads back to the including file (`a.ls → b.ls → a.ls`). |
 
 Names starting with `_` and functions annotated `@unused` (with their parameters) are never
@@ -355,6 +381,7 @@ It registers the `leekscript` language for `.leek` (the official compiler's pack
 | `leekscript.version` | `4` | Default language version (1 to 5). |
 | `leekscript.strict` | `false` | Default strict mode. |
 | `leekscript.gameDataPath` | `null` | Leek Wars game data (`data/get-all` JSON) for hovers and completion; default `~/.local/share/leekscript/leekwars-data.json`. |
+| `leekscript.opCosts` | `true` | Operation cost lenses on functions and methods (estimates, or measured once a profile is loaded). |
 | `leekscript.narrowing` | `true` | Flow narrowing in diagnostics, hover and completion; off: the official compiler's diagnostics, as `lsc check`. |
 | `leekscript.codeLens` | `true` | Reference counts, overrides and subclasses above declarations. |
 | `leekscript.extraDiagnostics` | `true` | The editor's own diagnostics (unused declarations, unreachable code, hidden names, documentation parameters, circular includes). |
@@ -365,12 +392,13 @@ It registers the `leekscript` language for `.leek` (the official compiler's pack
 | `leekscript.trace.server` | `"off"` | LSP trace in the output channel (`messages`, `verbose`). |
 
 The command **LeekScript: Restart Language Server** restarts the server, for example after
-rebuilding `lsc`.
+rebuilding `lsc`. **LeekScript: Profile Operations (lsc run)**, **Load Operation Profile…** and
+**Clear Operation Profile** show operation profiles (above).
 
 VS Code shows inlay hints when `editor.inlayHints.enabled` is on (the default).
 
 The extension sends `manifestPath`, `version`, `strict`, `inlayHints`, `extraDiagnostics`,
-`codeLens`, `narrowing` and `gameDataPath` as initialization options, and the
+`codeLens`, `narrowing`, `gameDataPath` and `opCosts` as initialization options, and the
 whole `leekscript` section through `workspace/didChangeConfiguration` whenever it changes. It
 also notifies the server when a `leekscript.toml` or `.leekscript/manifest.json` file changes.
 
