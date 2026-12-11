@@ -16,7 +16,7 @@ pub const MAGIC: [u8; 8] = *b"LSAIPLUG";
 
 /// The ABI version: the header layout, the payload encoding, the body signature, the table
 /// layout and the meaning of the helpers. Bumped on any change of one of them.
-pub const ABI_VERSION: u32 = 4;
+pub const ABI_VERSION: u32 = 5;
 
 /// The toolchain that writes and reads plugins (the IR and the helpers' semantics belong to
 /// it): `leekscript-aot <version>`.

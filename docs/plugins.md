@@ -58,7 +58,7 @@ All integers little-endian; `leekscript_aot::abi::Header` is the `#[repr(C)]` de
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 8 | magic `LSAIPLUG` |
-| 8 | 4 | ABI version (`abi::ABI_VERSION`, currently 4) |
+| 8 | 4 | ABI version (`abi::ABI_VERSION`, currently 5) |
 | 12 | 4 | header size (80) |
 | 16 | 32 | toolchain, NUL-padded (`leekscript-aot <version>`) |
 | 48 | 4 | number of runtime helpers at the start of the table |
