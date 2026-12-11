@@ -228,18 +228,31 @@ pub fn diagnostics(ws: &Workspace, roots: &[PathBuf]) -> Vec<(PathBuf, Vec<lsp::
     out
 }
 
-/// A readable message: the code in words, then its parameters.
-pub fn message(d: &leekscript_syntax::Diagnostic) -> String {
-    let name = d.code.name();
+/// The message of an official error code given by its number (the reference's ordinal), with
+/// its parameters, when the code is known.
+pub fn describe_ordinal(n: u64, params: &[String]) -> Option<String> {
+    let code = leekscript_syntax::ErrorCode::ALL
+        .iter()
+        .copied()
+        .find(|c| c.ordinal().map(u64::from) == Some(n))?;
+    Some(words(code.name(), params))
+}
+
+fn words(name: &str, params: &[String]) -> String {
     let mut words = name.to_lowercase().replace('_', " ");
     if let Some(first) = words.get(0..1) {
         words = first.to_uppercase() + &words[1..];
     }
-    if d.params.is_empty() {
+    if params.is_empty() {
         words
     } else {
-        format!("{words}: {}", d.params.join(", "))
+        format!("{words}: {}", params.join(", "))
     }
+}
+
+/// A readable message: the code in words, then its parameters.
+pub fn message(d: &leekscript_syntax::Diagnostic) -> String {
+    words(d.code.name(), &d.params)
 }
 
 /// `textDocument/hover`.

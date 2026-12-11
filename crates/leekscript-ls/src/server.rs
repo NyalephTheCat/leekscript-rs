@@ -62,7 +62,11 @@ pub fn capabilities() -> lsp::ServerCapabilities {
             }),
         }),
         execute_command_provider: Some(lsp::ExecuteCommandOptions {
-            commands: vec![LOAD_PROFILE.into(), CLEAR_PROFILES.into()],
+            commands: vec![
+                LOAD_PROFILE.into(),
+                CLEAR_PROFILES.into(),
+                DESCRIBE_ERROR.into(),
+            ],
             work_done_progress_options: Default::default(),
         }),
         code_lens_provider: Some(lsp::CodeLensOptions {
@@ -184,6 +188,9 @@ struct Server<'c> {
 /// for the code lenses; arguments: its file, and the project root when the profile does not
 /// say.
 pub const LOAD_PROFILE: &str = "leekscript.server.loadProfile";
+/// Server command: the message of an official error code given by its number (the Leek Wars
+/// site's problems); arguments: the number and the parameters. `null` when unknown.
+pub const DESCRIBE_ERROR: &str = "leekscript.server.describeError";
 /// Server command: forgets the loaded profiles.
 pub const CLEAR_PROFILES: &str = "leekscript.server.clearProfiles";
 
@@ -590,6 +597,25 @@ impl Server<'_> {
                         ws.profiles.insert(0, profile);
                     }
                     CLEAR_PROFILES => ws.profiles.clear(),
+                    DESCRIBE_ERROR => {
+                        let n = p
+                            .arguments
+                            .first()
+                            .and_then(Value::as_u64)
+                            .unwrap_or(u64::MAX);
+                        let params: Vec<String> = p
+                            .arguments
+                            .get(1)
+                            .and_then(Value::as_array)
+                            .map(|a| {
+                                a.iter()
+                                    .map(|v| v.as_str().map_or_else(|| v.to_string(), String::from))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        return Ok(features::describe_ordinal(n, &params)
+                            .map_or(Value::Null, Value::String));
+                    }
                     c => return Err(format!("unknown command {c}")),
                 }
                 self.lens_refresh_due = true;
