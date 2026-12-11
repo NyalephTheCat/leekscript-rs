@@ -719,11 +719,22 @@ fn member_items(e: &Entry, c: ClassId, statics: bool, out: &mut Vec<CompletionIt
 /// `textDocument/completion`.
 pub fn completion(ws: &mut Workspace, path: &Path, pos: Position) -> Vec<CompletionItem> {
     let text = ws.read(path).unwrap_or_default();
-    let Some((e, fi)) = ws.completion_program(path) else {
-        return Vec::new();
-    };
     let lines = crate::lines::LineMap::new(&text);
     let cursor = lines.offset(&text, pos);
+    let program = ws.completion_program(path);
+    // `/**` above a declaration: its documentation skeleton.
+    if let Some(item) = crate::docgen::skeleton(
+        program.map(|(e, _)| e),
+        program.map(|(_, fi)| fi),
+        &text,
+        pos,
+        cursor,
+    ) {
+        return vec![item];
+    }
+    let Some((e, fi)) = program else {
+        return Vec::new();
+    };
     let prefix_start = text[..cursor]
         .char_indices()
         .rev()

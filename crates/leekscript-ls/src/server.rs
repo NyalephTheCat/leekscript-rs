@@ -61,7 +61,7 @@ pub fn capabilities() -> lsp::ServerCapabilities {
             work_done_progress_options: Default::default(),
         })),
         completion_provider: Some(lsp::CompletionOptions {
-            trigger_characters: Some(vec![".".into()]),
+            trigger_characters: Some(vec![".".into(), "*".into()]),
             ..Default::default()
         }),
         signature_help_provider: Some(lsp::SignatureHelpOptions {

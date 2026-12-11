@@ -27,6 +27,7 @@
 //! root declares; its diagnostics are those of these programs.
 
 pub mod actions;
+pub mod docgen;
 pub mod docs;
 pub mod doxygen;
 pub mod features;
