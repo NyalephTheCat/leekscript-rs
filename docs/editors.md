@@ -420,9 +420,9 @@ through the site's API with an API key:
 
 The site folder is the `leekscript.site.folder` setting (asked on first use, among the
 account's folders), the local one the workspace folder (or `leekscript.site.localRoot` in
-it). Files map by their path below both. Nothing writes to the site but the upload command,
-always after a confirmation, and requests start at most 5 per second (a rate-limited request
-is retried after the delay the site asks). The output channel "LeekScript Site" lists the
+it). Files map by their path below both. Nothing writes to the site but the upload and
+mirror commands, always after a confirmation, and requests start at most 5 per second (a
+rate-limited request is retried after the delay the site asks). The output channel "LeekScript Site" lists the
 endpoints called.
 
 VS Code shows inlay hints when `editor.inlayHints.enabled` is on (the default).
