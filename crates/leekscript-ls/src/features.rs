@@ -127,7 +127,7 @@ pub fn diagnostics(ws: &Workspace, roots: &[PathBuf]) -> Vec<(PathBuf, Vec<lsp::
         }
     }
     let mut out = Vec::new();
-    let mut unused_by: HashMap<PathBuf, Vec<(usize, usize, usize)>> = HashMap::new();
+    let mut lints_by: HashMap<PathBuf, Vec<crate::lints::Lint>> = HashMap::new();
     for path in files {
         let mut seen = HashSet::new();
         let mut diags = Vec::new();
@@ -176,40 +176,50 @@ pub fn diagnostics(ws: &Workspace, roots: &[PathBuf]) -> Vec<(PathBuf, Vec<lsp::
                 });
             }
         }
-        // Includes unused by every program containing the file.
-        let mut unused: Option<Vec<(usize, usize)>> = None;
-        let mut owner = None;
-        for (root, e) in &ws.programs {
-            let Some(fi) = e.prog.file_index(&path) else {
-                continue;
-            };
-            owner.get_or_insert((e, fi));
-            let here: Vec<(usize, usize)> = unused_by
-                .entry(root.clone())
-                .or_insert_with(|| crate::actions::unused_includes(e))
-                .iter()
-                .filter(|u| u.0 == fi)
-                .map(|u| (u.1, u.2))
-                .collect();
-            unused = Some(match unused {
-                None => here,
-                Some(prev) => prev.into_iter().filter(|r| here.contains(r)).collect(),
-            });
-        }
-        if let Some((e, fi)) = owner {
-            let f = &e.prog.files[fi];
-            for (s, t) in unused.unwrap_or_default() {
-                diags.push(lsp::Diagnostic {
-                    range: f.lines.range(&f.text, s, t),
-                    severity: Some(lsp::DiagnosticSeverity::HINT),
-                    code: Some(lsp::NumberOrString::String(
-                        crate::actions::UNUSED_INCLUDE.into(),
-                    )),
-                    source: Some("leekscript".into()),
-                    message: "Unused include: nothing it declares is used".into(),
-                    tags: Some(vec![lsp::DiagnosticTag::UNNECESSARY]),
-                    ..Default::default()
-                });
+        // The editor's own diagnostics: unused things only when every program containing
+        // the file reports them.
+        if ws.settings.extra_diagnostics {
+            let mut owners = Vec::new();
+            for (root, e) in &ws.programs {
+                if let Some(fi) = e.prog.file_index(&path) {
+                    owners.push((root, e, fi));
+                }
+            }
+            owners.sort_by(|a, b| a.0.cmp(b.0));
+            let mut per: Vec<Vec<crate::lints::Lint>> = Vec::new();
+            for (root, e, fi) in &owners {
+                let all = lints_by
+                    .entry((*root).clone())
+                    .or_insert_with(|| crate::lints::lints(e));
+                per.push(all.iter().filter(|l| l.file == *fi).cloned().collect());
+            }
+            if let Some((_, e, fi)) = owners.first() {
+                let f = &e.prog.files[*fi];
+                let same = |a: &crate::lints::Lint, b: &crate::lints::Lint| {
+                    a.code == b.code && a.start == b.start && a.end == b.end
+                };
+                let mut shown: Vec<&crate::lints::Lint> = Vec::new();
+                for l in per.iter().flatten() {
+                    let keep = if l.all_programs {
+                        per.iter().all(|o| o.iter().any(|m| same(m, l)))
+                    } else {
+                        true
+                    };
+                    if keep && !shown.iter().any(|m| same(m, l)) {
+                        shown.push(l);
+                    }
+                }
+                for l in shown {
+                    diags.push(lsp::Diagnostic {
+                        range: f.lines.range(&f.text, l.start, l.end),
+                        severity: Some(l.severity),
+                        code: Some(lsp::NumberOrString::String(l.code.into())),
+                        source: Some("leekscript".into()),
+                        message: l.message.clone(),
+                        tags: l.unnecessary.then(|| vec![lsp::DiagnosticTag::UNNECESSARY]),
+                        ..Default::default()
+                    });
+                }
             }
         }
         out.push((path, diags));

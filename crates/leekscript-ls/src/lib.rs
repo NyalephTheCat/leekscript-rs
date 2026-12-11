@@ -33,6 +33,7 @@ pub mod features;
 pub mod index;
 pub mod inlay;
 pub mod lines;
+pub mod lints;
 pub mod nav;
 pub mod program;
 pub mod project;

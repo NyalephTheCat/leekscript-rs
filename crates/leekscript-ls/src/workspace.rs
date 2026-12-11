@@ -74,6 +74,8 @@ pub struct Settings {
     pub strict: bool,
     /// Inlay hints.
     pub inlay: InlaySettings,
+    /// The editor's own diagnostics ([`crate::lints`]).
+    pub extra_diagnostics: bool,
 }
 
 impl Default for Settings {
@@ -83,12 +85,14 @@ impl Default for Settings {
             version: Version::V4,
             strict: false,
             inlay: InlaySettings::default(),
+            extra_diagnostics: true,
         }
     }
 }
 
 impl Settings {
-    /// Applies a settings object `{ manifestPath, version, strict, inlayHints }` (unknown or missing keys
+    /// Applies a settings object `{ manifestPath, version, strict, inlayHints, extraDiagnostics }`
+    /// (unknown or missing keys
     /// keep their value; a relative manifest path is resolved against `base`).
     pub fn apply(&mut self, value: &serde_json::Value, base: Option<&Path>) {
         if let Some(m) = value.get("manifestPath") {
@@ -109,6 +113,12 @@ impl Settings {
         }
         if let Some(s) = value.get("strict").and_then(serde_json::Value::as_bool) {
             self.strict = s;
+        }
+        if let Some(x) = value
+            .get("extraDiagnostics")
+            .and_then(serde_json::Value::as_bool)
+        {
+            self.extra_diagnostics = x;
         }
         if let Some(h) = value.get("inlayHints") {
             self.inlay.apply(h);

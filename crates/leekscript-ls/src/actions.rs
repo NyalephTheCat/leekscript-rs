@@ -189,6 +189,25 @@ pub fn code_actions(
     out
 }
 
+/// The resolved `include` statements of a program: (including file, statement, included file).
+pub fn include_edges(e: &Entry) -> Vec<(usize, Span, usize)> {
+    let p = &e.prog;
+    let root = &e.project.root;
+    p.ast
+        .statements
+        .iter()
+        .filter_map(|st| {
+            let StmtKind::Include(inc) = &st.kind else {
+                return None;
+            };
+            let fi = p.locate(st.span.start as usize).0;
+            let t = crate::workspace::resolve_include(root, &p.files[fi].path, &inc.path.value)
+                .and_then(|t| p.file_index(&t))?;
+            Some((fi, st.span, t))
+        })
+        .collect()
+}
+
 /// The `include` statements of a program whose included files (with what they include) declare
 /// nothing the rest of the program uses and run nothing at load: (file, start, end), offsets
 /// in the file.
@@ -197,24 +216,9 @@ pub fn unused_includes(e: &Entry) -> Vec<(usize, usize, usize)> {
     if p.parse_error {
         return Vec::new();
     }
-    let root = &e.project.root;
     let n = p.files.len();
     let file_of = |at: u32| p.locate(at as usize).0;
-    // The include statements of each file, resolved.
-    let includes: Vec<(usize, Span, usize)> = p
-        .ast
-        .statements
-        .iter()
-        .filter_map(|st| {
-            let StmtKind::Include(inc) = &st.kind else {
-                return None;
-            };
-            let fi = file_of(st.span.start);
-            let t = crate::workspace::resolve_include(root, &p.files[fi].path, &inc.path.value)
-                .and_then(|t| p.file_index(&t))?;
-            Some((fi, st.span, t))
-        })
-        .collect();
+    let includes = include_edges(e);
     if includes.is_empty() {
         return Vec::new();
     }
