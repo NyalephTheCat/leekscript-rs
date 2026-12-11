@@ -2,7 +2,7 @@
   "name": "leekscript",
   "displayName": "LeekScript",
   "description": "LeekScript language support (syntax highlighting and the leekscript-rs language server).",
-  "version": "0.15.0",
+  "version": "0.16.0",
   "publisher": "nyaleph",
   "private": true,
   "license": "MIT OR Apache-2.0",
@@ -102,6 +102,12 @@
           "type": "boolean",
           "default": false,
           "markdownDescription": "Default strict mode for files without a `// @strict` pragma.",
+          "scope": "resource"
+        },
+        "leekscript.extraDiagnostics": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Report the editor's own diagnostics besides the compiler's: unused declarations, parameters, classes and includes (faded), unreachable code, names hiding another, `@param`s that do not match the parameters, circular includes. `lsc check` does not report them.",
           "scope": "resource"
         },
         "leekscript.inlayHints.variableTypes.enabled": {

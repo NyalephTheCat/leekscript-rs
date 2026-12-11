@@ -60,6 +60,7 @@ async function startClient(): Promise<void> {
       version: config.get<number>("version", 4),
       strict: config.get<boolean>("strict", false),
       inlayHints: config.get("inlayHints"),
+      extraDiagnostics: config.get<boolean>("extraDiagnostics", true),
     },
     synchronize: {
       configurationSection: SECTION,
