@@ -105,6 +105,7 @@ pub(crate) fn expr_children<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
         | Expr::Cast(x, _)
         | Expr::Low64(x)
         | Expr::As(x, _)
+        | Expr::ArgCast(x, ..)
         | Expr::CheckElem(x, _)
         | Expr::NonNull(x, _)
         | Expr::Unbox(x, _)

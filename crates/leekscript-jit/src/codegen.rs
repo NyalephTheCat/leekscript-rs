@@ -3494,6 +3494,7 @@ impl<'a, 'b> Gen<'a, 'b> {
             | Expr::Low64(x)
             | Expr::Unbox(x, _)
             | Expr::As(x, _)
+            | Expr::ArgCast(x, ..)
             | Expr::CheckElem(x, _)
             | Expr::NonNull(x, _) => {
                 let t = self.alloc(1);
