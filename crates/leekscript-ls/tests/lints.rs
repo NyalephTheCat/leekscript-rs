@@ -108,6 +108,26 @@ fn editor_diagnostics() {
         "{l:?}"
     );
     assert!(has(&l, "UNUSED_PARAMETER", pos(LIB, "p)", 0, 0)), "{l:?}");
+    // Its quick fix renames it.
+    let diag = s
+        .diagnostics("lib.ls")
+        .into_iter()
+        .find(|d| d.code == Some(NumberOrString::String("UNUSED_PARAMETER".into())))
+        .unwrap();
+    let r = s.request::<lsp_types::request::CodeActionRequest>(CodeActionParams {
+        text_document: TextDocumentIdentifier {
+            uri: s.uri("lib.ls"),
+        },
+        range: diag.range,
+        context: CodeActionContext {
+            diagnostics: vec![diag],
+            only: None,
+            trigger_kind: None,
+        },
+        work_done_progress_params: Default::default(),
+        partial_result_params: Default::default(),
+    });
+    assert!(r.to_string().contains("Rename to `_p`"), "{r}");
     // Circular includes, on both include statements.
     let a = codes(&s.diagnostics("a.ls"));
     assert!(has(&a, "CIRCULAR_INCLUDE", Position::new(0, 0)), "{a:?}");

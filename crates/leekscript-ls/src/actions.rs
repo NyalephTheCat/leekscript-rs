@@ -159,7 +159,7 @@ pub fn code_actions(
         for d in diagnostics {
             match code_of(d) {
                 "END_OF_INSTRUCTION_EXPECTED" => out.extend(missing_semicolon(&cx, d)),
-                "UNUSED_VARIABLE" => out.extend(unused_variable(&cx, d)),
+                "UNUSED_VARIABLE" | "UNUSED_PARAMETER" => out.extend(unused_variable(&cx, d)),
                 "UNUSED_FUNCTION" => out.extend(unused_function(&cx, d)),
                 UNUSED_INCLUDE => out.extend(unused_include(&cx, d)),
                 "UNKNOWN_VARIABLE_OR_FUNCTION" => {
