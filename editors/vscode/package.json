@@ -2,7 +2,7 @@
   "name": "leekscript",
   "displayName": "LeekScript",
   "description": "LeekScript language support (syntax highlighting and the leekscript-rs language server).",
-  "version": "0.24.0",
+  "version": "0.25.0",
   "publisher": "nyaleph",
   "private": true,
   "license": "MIT OR Apache-2.0",
@@ -89,6 +89,16 @@
       {
         "command": "leekscript.clearProfile",
         "title": "Clear Operation Profile",
+        "category": "LeekScript"
+      },
+      {
+        "command": "leekscript.chooseProgramRoot",
+        "title": "Choose the Program of This File…",
+        "category": "LeekScript"
+      },
+      {
+        "command": "leekscript.openProgramRoot",
+        "title": "Open the Program Root File",
         "category": "LeekScript"
       },
       {

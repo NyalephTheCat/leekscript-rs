@@ -6,6 +6,7 @@ import {
   ServerOptions,
 } from "vscode-languageclient/node";
 import * as profile from "./profile";
+import * as program from "./program";
 import * as site from "./site";
 
 const SECTION = "leekscript";
@@ -15,9 +16,12 @@ let watchers: vscode.FileSystemWatcher[] = [];
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   // Project configuration and the default manifest location; the server re-reads them on change.
+  // The sources too: files created, deleted or changed outside the editor change the include
+  // graph and the programs.
   watchers = [
     vscode.workspace.createFileSystemWatcher("**/leekscript.toml"),
     vscode.workspace.createFileSystemWatcher("**/.leekscript/manifest.json"),
+    vscode.workspace.createFileSystemWatcher("**/*.{ls,leek,lks}"),
   ];
   context.subscriptions.push(
     ...watchers,
@@ -65,7 +69,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }),
   );
   site.register(context, () => client);
+  program.register(context, () => client);
   await startClient();
+  program.schedule(() => client, 0);
 }
 
 export async function deactivate(): Promise<void> {
@@ -98,6 +104,7 @@ async function startClient(): Promise<void> {
       narrowing: config.get<boolean>("narrowing", true),
       gameDataPath: resolveManifestPath(config.get<string | null>("gameDataPath") ?? null),
       opCosts: config.get<boolean>("opCosts", true),
+      programRoots: program.pins(),
     },
     synchronize: {
       configurationSection: SECTION,

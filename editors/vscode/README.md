@@ -44,6 +44,16 @@ Without it the extension still highlights syntax but reports that the server cou
 The command **LeekScript: Restart Language Server** restarts the server, for example after
 rebuilding `lsc`.
 
+A file is analysed as part of the program that includes it (the file of the project that
+nothing includes and that reaches it through `include`s), so it knows the classes, functions
+and globals of its sibling files. The status bar shows that program (`sprout.ls`;
+`standalone` for a file nothing includes; `(+1)` when several programs include it) and its
+tooltip lists the programs, the files including this one and the project. Clicking it (or
+**LeekScript: Choose the Program of This File…**) picks the program to analyse the file with
+when several include it (kept per workspace), or opens the program's root or an including
+file; **LeekScript: Open the Program Root File** opens the root. The project is the folder of
+`leekscript.toml`, else the Git repository, else the workspace folder.
+
 **LeekScript: Profile Operations (lsc run)** runs the active file with `lsc run --profile-out`
 and **LeekScript: Load Operation Profile…** loads a profile (`lsc run --profile-out` or
 `lab profile --out` JSON): each line that ran gets a heat map with its operations, and the
