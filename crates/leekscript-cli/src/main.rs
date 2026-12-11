@@ -99,6 +99,10 @@ enum Command {
         /// the most (default 20) to standard error.
         #[arg(long, value_name = "N", num_args = 0..=1, default_missing_value = "20")]
         profile: Option<usize>,
+        /// Profile the operations and write the profile as JSON (per function and per line;
+        /// the editor extension shows it).
+        #[arg(long, value_name = "FILE")]
+        profile_out: Option<PathBuf>,
     },
     /// Compile a program (includes resolved) into a native plugin (shared library).
     Compile {
@@ -159,9 +163,17 @@ fn main() -> ExitCode {
             max_ops,
             seed,
             profile,
+            profile_out,
         } => match (file, plugin) {
-            (_, Some(plugin)) => run_plugin(&plugin, &lang, max_ops, seed, profile),
-            (Some(file), None) => run(&file, &lang, max_ops, seed, profile),
+            (_, Some(plugin)) => run_plugin(
+                &plugin,
+                &lang,
+                max_ops,
+                seed,
+                profile,
+                profile_out.as_deref(),
+            ),
+            (Some(file), None) => run(&file, &lang, max_ops, seed, profile, profile_out.as_deref()),
             (None, None) => Err("a file or --plugin is required".into()),
         },
         Command::Compile { file, lang, output } => compile_plugin(&file, &lang, &output),
@@ -475,6 +487,7 @@ fn run(
     max_ops: i64,
     seed: i64,
     profile: Option<usize>,
+    profile_out: Option<&Path>,
 ) -> Result<ExitCode, String> {
     let project = Project::open(file, lang.manifest.as_deref())?;
     let compiled = compile_file(&project, file, lang, &mut Vec::new())?;
@@ -494,7 +507,12 @@ fn run(
         eprintln!("the program did not compile");
         return Ok(ExitCode::FAILURE);
     };
-    run_turn(ai, max_ops, profile)
+    run_turn(
+        ai,
+        max_ops,
+        profile,
+        profile_out.map(|o| (o, Some(project.root.as_path()))),
+    )
 }
 
 /// Runs the program of a compiled plugin. `lsc` serves no host functions: the plugin is
@@ -505,6 +523,7 @@ fn run_plugin(
     max_ops: i64,
     seed: i64,
     profile: Option<usize>,
+    profile_out: Option<&Path>,
 ) -> Result<ExitCode, String> {
     let expected = match &lang.manifest {
         Some(m) => Some(project::load_manifest(m)?.hash()),
@@ -521,7 +540,7 @@ fn run_plugin(
         seed,
         ..AiOptions::default()
     });
-    run_turn(ai, max_ops, profile)
+    run_turn(ai, max_ops, profile, profile_out.map(|o| (o, None)))
 }
 
 /// Compiles a program into a plugin.
@@ -554,12 +573,25 @@ fn compile_plugin(file: &Path, lang: &LangArgs, output: &Path) -> Result<ExitCod
 }
 
 /// Runs one turn of an AI and prints its log, result and operations.
-fn run_turn(mut ai: Ai, max_ops: i64, profile: Option<usize>) -> Result<ExitCode, String> {
+/// `profile_out`: where to write the profile as JSON, and the project root its file names are
+/// relative to.
+fn run_turn(
+    mut ai: Ai,
+    max_ops: i64,
+    profile: Option<usize>,
+    profile_out: Option<(&Path, Option<&Path>)>,
+) -> Result<ExitCode, String> {
     let mut host = NoHost;
-    ai.set_profiling(profile.is_some());
+    ai.set_profiling(profile.is_some() || profile_out.is_some());
     let turn = ai.run_turn(&mut host, max_ops);
-    if let (Some(top), Some(p)) = (profile, ai.take_profile()) {
-        print_profile(&p, top);
+    if let Some(p) = ai.take_profile() {
+        if let Some(top) = profile {
+            print_profile(&p, top);
+        }
+        if let Some((out, root)) = profile_out {
+            std::fs::write(out, profile_json(&p, root))
+                .map_err(|e| format!("{}: {e}", out.display()))?;
+        }
     }
     for l in &turn.logs {
         print_log(l);
@@ -590,6 +622,65 @@ fn run_turn(mut ai: Ai, max_ops: i64, profile: Option<usize>) -> Result<ExitCode
     };
     println!("operations: {}", turn.ops);
     Ok(code)
+}
+
+/// A JSON string.
+fn json_str(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A profile as JSON: `{ root, total, files, functions: [{ name, file, line, calls, self,
+/// inclusive }], lines: [{ file, line, function, hits, self, inclusive }] }` (`file`: an
+/// index into `files`, names relative to `root`).
+fn profile_json(p: &leekscript_vm::profile::Profile, root: Option<&Path>) -> String {
+    let files: Vec<String> = p.files.iter().map(|f| json_str(f)).collect();
+    let functions: Vec<String> = p
+        .functions
+        .iter()
+        .map(|f| {
+            let file = p
+                .files
+                .iter()
+                .position(|x| *x == f.file)
+                .map_or("null".to_string(), |i| i.to_string());
+            format!(
+                "{{\"name\":{},\"file\":{file},\"line\":{},\"calls\":{},\"self\":{},\"inclusive\":{}}}",
+                json_str(&f.name),
+                f.line,
+                f.calls,
+                f.self_ops,
+                f.inclusive_ops
+            )
+        })
+        .collect();
+    let lines: Vec<String> = p
+        .lines
+        .iter()
+        .map(|l| {
+            format!(
+                "{{\"file\":{},\"line\":{},\"function\":{},\"hits\":{},\"self\":{},\"inclusive\":{}}}",
+                l.file, l.line, l.function, l.hits, l.self_ops, l.inclusive_ops
+            )
+        })
+        .collect();
+    format!(
+        "{{\"root\":{},\"total\":{},\"files\":[{}],\"functions\":[{}],\"lines\":[{}]}}\n",
+        root.map_or("null".to_string(), |r| json_str(&r.to_string_lossy())),
+        p.total,
+        files.join(","),
+        functions.join(","),
+        lines.join(",")
+    )
 }
 
 /// The `top` functions and lines of a profile by self operations, to standard error.
