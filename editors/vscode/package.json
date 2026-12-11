@@ -107,6 +107,11 @@
         "category": "LeekScript"
       },
       {
+        "command": "leekscript.site.mirror",
+        "title": "Mirror AI Folder to Leek Wars (Upload and Delete)",
+        "category": "LeekScript"
+      },
+      {
         "command": "leekscript.site.pull",
         "title": "Pull AI Folder from Leek Wars",
         "category": "LeekScript"

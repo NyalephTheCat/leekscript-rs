@@ -1,5 +1,7 @@
-// Leek Wars site sync: upload the AI folder (`ai/write`), pull it (`ai/read-many`), and show
-// the site's compile problems as diagnostics (`ai/get-farmer-tree`, `ai/write` results).
+// Leek Wars site sync: upload the AI folder (`ai/write`, which creates missing files too; a
+// mirror also deletes the site's files absent locally with `ai/delete`), pull it
+// (`ai/read-many`), and show the site's compile problems as diagnostics
+// (`ai/get-farmer-tree`, `ai/write` results).
 //
 // The API key is entered by the user and kept in VS Code's SecretStorage only: never in the
 // settings, a file or a log (the output channel names endpoints, never the key). Writes happen
@@ -50,7 +52,7 @@ async function slot(): Promise<void> {
 /** Calls the API. Errors never contain the key. */
 async function call(
   key: string,
-  method: "GET" | "POST",
+  method: "GET" | "POST" | "DELETE",
   endpoint: string,
   form?: Record<string, string>,
 ): Promise<any> {
@@ -79,7 +81,7 @@ async function call(
     }
     // Rate limited: the request did not run; retry after the delay the server asks.
     if (response.status === 429 || json?.error === "rate_limit") {
-      const wait = Math.min(10, Number(json?.retry_after) || 1);
+      const wait = Math.min(10, Number(json?.retry_after) || 1.5 * (attempt + 1));
       log(`rate limited, retrying in ${wait} s`);
       await sleep(wait * 1000);
       continue;
@@ -171,7 +173,13 @@ async function readMany(k: string, paths: string[]): Promise<Map<string, string>
   while (todo.length > 0) {
     const batch = todo.splice(0, READ_BATCH);
     const r = await call(k, "POST", "ai/read-many", { paths: JSON.stringify(batch) });
-    const files: any[] = r.files ?? [];
+    // A list of {path, code}, or a map from path to {code} (or to the code).
+    const files: any[] = Array.isArray(r.files)
+      ? r.files
+      : Object.entries(r.files ?? {}).map(([p, v]: [string, any]) => ({
+          path: p,
+          code: typeof v === "string" ? v : v?.code,
+        }));
     for (const f of files) {
       out.set(f.path, f.code ?? "");
     }
@@ -269,8 +277,17 @@ async function showProblems(
   return count;
 }
 
-/** `LeekScript: Upload AI Folder to Leek Wars` (`ai/write` on the changed files). */
-async function upload(client: LanguageClient | undefined): Promise<void> {
+/** Whether a `ai/write` result reports problems. */
+function hasProblems(result: any): boolean {
+  return Object.values<any>(result ?? {}).some((e) => (e?.problems ?? []).length > 0);
+}
+
+/**
+ * `LeekScript: Upload AI Folder to Leek Wars` (`ai/write` on the files that differ or are only
+ * local); `mirror`: also delete the site's LeekScript files that are not local (`ai/delete`),
+ * after their own confirmation.
+ */
+async function upload(client: LanguageClient | undefined, mirror: boolean): Promise<void> {
   const k = await key();
   if (!k) {
     return;
@@ -281,56 +298,93 @@ async function upload(client: LanguageClient | undefined): Promise<void> {
   }
   const remote = new Set(siteFiles(m.tree, m.folder).map((f) => f.path));
   const local = await localFiles(m.root);
-  const existing = [...local.keys()].filter((rel) => remote.has(`${m.folder}/${rel}`));
-  const missing = [...local.keys()].filter((rel) => !remote.has(`${m.folder}/${rel}`));
-  const codes = await readMany(k, existing.map((rel) => `${m.folder}/${rel}`));
-  const changed: { site: string; code: string }[] = [];
-  for (const rel of existing) {
-    const code = await readLocal(local.get(rel)!);
-    if (codes.get(`${m.folder}/${rel}`) !== code) {
-      changed.push({ site: `${m.folder}/${rel}`, code });
+  const site = (rel: string) => `${m.folder}/${rel}`;
+  const existing = [...local.keys()].filter((rel) => remote.has(site(rel)));
+  const codes = await readMany(k, existing.map(site));
+  const writes: { site: string; code: string; created: boolean }[] = [];
+  for (const [rel, uri] of local) {
+    const code = await readLocal(uri);
+    const created = !remote.has(site(rel));
+    if (created || codes.get(site(rel)) !== code) {
+      writes.push({ site: site(rel), code, created });
     }
   }
-  if (changed.length === 0) {
-    const note = missing.length ? ` (${missing.length} local files are not on the site)` : "";
-    void vscode.window.showInformationMessage(`LeekScript: the site is up to date${note}.`);
+  const localSites = new Set([...local.keys()].map(site));
+  const removed = mirror
+    ? [...remote].filter((p) => /\.(ls|leek|lks)$/.test(p) && !localSites.has(p)).sort()
+    : [];
+  if (writes.length === 0 && removed.length === 0) {
+    void vscode.window.showInformationMessage("LeekScript: the site is up to date.");
     return;
   }
-  const detail =
-    changed.map((c) => `• ${c.site}`).join("\n") +
-    (missing.length
-      ? `\n\nNot on the site (create them in the web editor first, an API key cannot):\n` +
-        missing.map((rel) => `• ${m.folder}/${rel}`).join("\n")
-      : "");
-  const choice = await vscode.window.showWarningMessage(
-    `Write ${changed.length} file${changed.length > 1 ? "s" : ""} to the Leek Wars folder "${m.folder}"?`,
-    { modal: true, detail },
-    "Write",
-  );
-  if (choice !== "Write") {
-    return;
+  if (writes.length > 0) {
+    const created = writes.filter((w) => w.created).length;
+    const choice = await vscode.window.showWarningMessage(
+      `Write ${writes.length} file${writes.length > 1 ? "s" : ""} to the Leek Wars folder "${m.folder}"` +
+        (created ? ` (${created} new)?` : "?"),
+      {
+        modal: true,
+        detail: writes.map((w) => `• ${w.site}${w.created ? " (new)" : ""}`).join("\n"),
+      },
+      "Write",
+    );
+    if (choice !== "Write") {
+      return;
+    }
   }
-  const results: any[] = [];
+  let deletes: string[] = [];
+  if (removed.length > 0) {
+    const choice = await vscode.window.showWarningMessage(
+      `Delete ${removed.length} file${removed.length > 1 ? "s" : ""} of the Leek Wars folder "${m.folder}" that are not in the local folder?`,
+      { modal: true, detail: removed.map((p) => `• ${p}`).join("\n") },
+      "Delete",
+    );
+    if (choice === "Delete") {
+      deletes = removed;
+    }
+  }
+  // The last result of each written file.
+  const results = new Map<string, any>();
   await vscode.window.withProgress(
     { location: vscode.ProgressLocation.Notification, title: "Uploading to Leek Wars", cancellable: true },
     async (progress, token) => {
-      for (const [i, c] of changed.entries()) {
+      const steps = writes.length + deletes.length;
+      const write = async (w: { site: string; code: string }) => {
+        progress.report({ message: w.site, increment: 100 / Math.max(1, steps) });
+        const r = await call(k, "POST", "ai/write", { path: w.site, code: w.code });
+        results.set(w.site, r?.result);
+        log(`wrote ${w.site}`);
+      };
+      for (const w of writes) {
         if (token.isCancellationRequested) {
-          break;
+          return;
         }
-        progress.report({ message: c.site, increment: 100 / changed.length });
-        const r = await call(k, "POST", "ai/write", { path: c.site, code: c.code });
-        if (r?.result) {
-          results.push(r.result);
+        await write(w);
+      }
+      // A file written before the files it includes may report them missing: those that
+      // reported problems are written again, now that every file exists.
+      const again = writes.filter((w) => hasProblems(results.get(w.site)));
+      for (const w of again) {
+        if (token.isCancellationRequested) {
+          return;
         }
-        log(`wrote ${c.site} (${i + 1}/${changed.length})`);
+        await write(w);
+      }
+      for (const p of deletes) {
+        if (token.isCancellationRequested) {
+          return;
+        }
+        progress.report({ message: `delete ${p}`, increment: 100 / Math.max(1, steps) });
+        await call(k, "DELETE", "ai/delete", { path: p });
+        log(`deleted ${p}`);
       }
     },
   );
   diagnostics?.clear();
-  const n = await showProblems(client, results, m.root, m.folder);
+  const n = await showProblems(client, [...results.values()], m.root, m.folder);
   void vscode.window.showInformationMessage(
-    `LeekScript: wrote ${changed.length} file${changed.length > 1 ? "s" : ""}` +
+    `LeekScript: wrote ${results.size} file${results.size === 1 ? "" : "s"}` +
+      (deletes.length ? `, deleted ${deletes.length}` : "") +
       (n ? `; the site reports ${n} problem${n > 1 ? "s" : ""}.` : "."),
   );
 }
@@ -431,7 +485,8 @@ export function register(context: vscode.ExtensionContext, client: () => Languag
     { dispose: () => output?.dispose() },
     vscode.commands.registerCommand("leekscript.site.setKey", guarded(setKey)),
     vscode.commands.registerCommand("leekscript.site.forgetKey", guarded(forgetKey)),
-    vscode.commands.registerCommand("leekscript.site.upload", guarded(() => upload(client()))),
+    vscode.commands.registerCommand("leekscript.site.upload", guarded(() => upload(client(), false))),
+    vscode.commands.registerCommand("leekscript.site.mirror", guarded(() => upload(client(), true))),
     vscode.commands.registerCommand("leekscript.site.pull", guarded(pull)),
     vscode.commands.registerCommand("leekscript.site.check", guarded(check)),
     vscode.commands.registerCommand("leekscript.site.clear", () => diagnostics?.clear()),

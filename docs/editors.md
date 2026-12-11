@@ -405,10 +405,13 @@ through the site's API with an API key:
 - **LeekScript: Set Leek Wars API Key** asks for the key and keeps it in VS Code's secret
   storage: never in the settings, a file or a log. **Forget Leek Wars API Key** removes it.
 - **LeekScript: Upload AI Folder to Leek Wars** reads the site's copies (`ai/read-many`),
-  lists the local files that differ and, after a confirmation, writes them (`ai/write`). The
-  problems the site reports for the written files become diagnostics (source "Leek Wars").
-  An API key cannot create files: those only present locally are listed, to create in the
-  web editor first.
+  lists the local files that differ or are new and, after a confirmation, writes them
+  (`ai/write`, which creates new files and folders). A file written before the files it
+  includes may report them missing: the files that reported problems are written once more
+  at the end. The problems the site reports become diagnostics (source "Leek Wars").
+- **LeekScript: Mirror AI Folder to Leek Wars (Upload and Delete)** uploads the same way, then
+  lists the site's LeekScript files that are not in the local folder and, after a second
+  confirmation, deletes them (`ai/delete`).
 - **LeekScript: Pull AI Folder from Leek Wars** reads the site's folder and, after a
   confirmation listing them, updates the local files that differ (and creates the missing
   ones).

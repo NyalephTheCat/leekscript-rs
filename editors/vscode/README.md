@@ -52,8 +52,9 @@ Operation Profile** removes them.
 
 **LeekScript: Set Leek Wars API Key** keeps a Leek Wars API key in VS Code's secret storage
 (never in the settings or a file). Then **Upload AI Folder to Leek Wars** writes the local
-files that differ from the site's (after a confirmation listing them; the site's problems
-become diagnostics), **Pull AI Folder from Leek Wars** updates the local files from the site
+files that differ from the site's or are new (after a confirmation listing them; the site's
+problems become diagnostics), **Mirror AI Folder to Leek Wars** also deletes the site's files
+absent locally (after a second confirmation listing them), **Pull AI Folder from Leek Wars** updates the local files from the site
 (after a confirmation), and **Show Leek Wars Compile Errors** marks the files the site cannot
 compile. The site folder is `leekscript.site.folder` (asked on first use). Requests start at
 most 5 per second.
