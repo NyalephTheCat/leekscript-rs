@@ -61,6 +61,10 @@ pub fn capabilities() -> lsp::ServerCapabilities {
                 ..Default::default()
             }),
         }),
+        execute_command_provider: Some(lsp::ExecuteCommandOptions {
+            commands: vec![LOAD_PROFILE.into(), CLEAR_PROFILES.into()],
+            work_done_progress_options: Default::default(),
+        }),
         code_lens_provider: Some(lsp::CodeLensOptions {
             resolve_provider: Some(false),
         }),
@@ -146,6 +150,14 @@ pub fn run(connection: Connection) -> Result<()> {
             .and_then(|i| i.refresh_support)
             .unwrap_or(false),
         next_request: 0,
+        lens_refresh: params
+            .capabilities
+            .workspace
+            .as_ref()
+            .and_then(|w| w.code_lens.as_ref())
+            .and_then(|i| i.refresh_support)
+            .unwrap_or(false),
+        lens_refresh_due: false,
     };
     server.init(&params);
     server.main_loop()
@@ -162,7 +174,18 @@ struct Server<'c> {
     inlay_refresh: bool,
     /// Counter of the requests sent to the client.
     next_request: i32,
+    /// Whether the client accepts `workspace/codeLens/refresh`.
+    lens_refresh: bool,
+    /// Code lenses changed (a profile was loaded): ask the client to refresh them.
+    lens_refresh_due: bool,
 }
+
+/// Server command: loads a profile (`lsc run --profile-out`, or a `lab profile --out` report)
+/// for the code lenses; arguments: its file, and the project root when the profile does not
+/// say.
+pub const LOAD_PROFILE: &str = "leekscript.server.loadProfile";
+/// Server command: forgets the loaded profiles.
+pub const CLEAR_PROFILES: &str = "leekscript.server.clearProfiles";
 
 fn params<P: DeserializeOwned>(v: Value) -> Result<P> {
     Ok(serde_json::from_value(v)?)
@@ -254,6 +277,12 @@ impl Server<'_> {
                     Err(e) => Response::new_err(id, ErrorCode::InternalError as i32, e),
                 };
                 self.conn.sender.send(Message::Response(resp))?;
+                if std::mem::take(&mut self.lens_refresh_due) && self.lens_refresh {
+                    self.next_request += 1;
+                    let id = RequestId::from(format!("leekscript-{}", self.next_request));
+                    let r = Request::new(id, req::CodeLensRefresh::METHOD.into(), ());
+                    self.conn.sender.send(Message::Request(r))?;
+                }
             }
             Message::Notification(n) => {
                 if n.method == notif::Exit::METHOD {
@@ -542,6 +571,29 @@ impl Server<'_> {
                 let p: lsp::DocumentRangeFormattingParams = params(r.params).map_err(err)?;
                 let path = path_of(&p.text_document.uri)?;
                 json(to(crate::edit::format_range(ws, &path, p.range)?))
+            }
+            req::ExecuteCommand::METHOD => {
+                let p: lsp::ExecuteCommandParams = params(r.params).map_err(err)?;
+                match p.command.as_str() {
+                    LOAD_PROFILE => {
+                        let file = p
+                            .arguments
+                            .first()
+                            .and_then(Value::as_str)
+                            .ok_or("missing profile file")?;
+                        let root = p.arguments.get(1).and_then(Value::as_str);
+                        let profile = crate::cost::Profile::load(
+                            std::path::Path::new(file),
+                            root.map(std::path::Path::new),
+                        )?;
+                        ws.profiles.retain(|pr| pr.root != profile.root);
+                        ws.profiles.insert(0, profile);
+                    }
+                    CLEAR_PROFILES => ws.profiles.clear(),
+                    c => return Err(format!("unknown command {c}")),
+                }
+                self.lens_refresh_due = true;
+                Ok(Value::Null)
             }
             req::CodeLensRequest::METHOD => {
                 let p: lsp::CodeLensParams = params(r.params).map_err(err)?;

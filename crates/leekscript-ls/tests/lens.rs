@@ -28,6 +28,8 @@ fn lenses(s: &mut Session, rel: &str) -> Vec<(u32, String, usize)> {
     });
     let l: Vec<CodeLens> = serde_json::from_value(r).unwrap();
     l.into_iter()
+        // Operation cost lenses (no command) aside.
+        .filter(|l| l.command.as_ref().is_some_and(|c| !c.command.is_empty()))
         .map(|l| {
             let c = l.command.unwrap();
             assert_eq!(c.command, "leekscript.showReferences");

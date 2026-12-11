@@ -34,7 +34,12 @@ pub mod code {
     pub const DOC_MISSING_PARAM: &str = "DOC_MISSING_PARAM";
     /// An include that leads back to its own file.
     pub const CIRCULAR_INCLUDE: &str = "CIRCULAR_INCLUDE";
+    /// A call of a costly host function in a loop.
+    pub const COSTLY_CALL_IN_LOOP: &str = "COSTLY_CALL_IN_LOOP";
 }
+
+/// Host functions from this fixed cost on are flagged in loops ([`code::COSTLY_CALL_IN_LOOP`]).
+pub const COSTLY_CALL: i64 = 1000;
 
 /// An editor diagnostic of a program.
 #[derive(Debug, Clone, PartialEq)]
@@ -209,6 +214,71 @@ pub fn lints(e: &Entry) -> Vec<Lint> {
             false,
             false,
         );
+    }
+
+    // Costly host functions called in loops (the loop's own function: not in a function or
+    // lambda declared in the loop).
+    if let Some(m) = e.manifest.as_deref() {
+        let mut depth: Vec<u32> = vec![0];
+        let mut hits: Vec<(Span, String, i64)> = Vec::new();
+        walk(&p.ast.statements, &mut |n, enter| {
+            let boundary = match n {
+                Node::Member(_) => true,
+                Node::Stmt(s) => matches!(s.kind, StmtKind::Function(_)),
+                Node::Expr(x) => matches!(x.kind, ExprKind::Function(_) | ExprKind::Lambda(_)),
+                _ => false,
+            };
+            if boundary {
+                if enter {
+                    depth.push(0);
+                } else {
+                    depth.pop();
+                }
+            }
+            let is_loop = matches!(
+                n,
+                Node::Stmt(s) if matches!(
+                    s.kind,
+                    StmtKind::While(_)
+                        | StmtKind::DoWhile(_)
+                        | StmtKind::For(_)
+                        | StmtKind::ForIn(_)
+                        | StmtKind::ForIt(_)
+                )
+            );
+            if is_loop && let Some(d) = depth.last_mut() {
+                if enter {
+                    *d += 1;
+                } else {
+                    *d = d.saturating_sub(1);
+                }
+            }
+            if enter
+                && depth.last().is_some_and(|d| *d > 0)
+                && let Node::Expr(x) = n
+                && let ExprKind::Call { callee, .. } = &x.kind
+                && let ExprKind::Ident(name) = &callee.kind
+                && matches!(
+                    p.index.occ_at(callee.span.start as usize).map(|o| &o.sym),
+                    Some(Sym::System(_))
+                )
+                && let Some(f) = m.functions.iter().find(|f| &f.name == name)
+                && f.cost >= COSTLY_CALL
+            {
+                hits.push((callee.span, name.clone(), f.cost));
+            }
+            true
+        });
+        for (span, name, cost) in hits {
+            push(
+                span,
+                DiagnosticSeverity::INFORMATION,
+                code::COSTLY_CALL_IN_LOOP,
+                format!("`{name}` costs {cost} operations per call, here in a loop"),
+                false,
+                false,
+            );
+        }
     }
 
     // Unreachable code.

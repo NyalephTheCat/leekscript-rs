@@ -26,6 +26,8 @@ struct Item {
     overridden: Vec<Location>,
     subclasses: Vec<Location>,
     countable: bool,
+    /// Operation costs: measured (profile), else estimated.
+    cost: Option<String>,
 }
 
 fn location(p: &Analysed, span: leekscript_syntax::Span) -> Location {
@@ -49,9 +51,15 @@ pub fn code_lenses(ws: &mut Workspace, path: &Path) -> Vec<CodeLens> {
         return Vec::new();
     }
     let mut items: BTreeMap<usize, Item> = BTreeMap::new();
+    let costs = ws.settings.op_costs;
+    let profiles = ws.profiles.clone();
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let profile = profiles.iter().find(|pr| canonical.starts_with(&pr.root));
     for (e, fi) in ws.programs_of(path) {
         let p = &e.prog;
         let a = &p.analysis;
+        let mut estimator = crate::cost::Estimator::new(p, e.manifest.as_deref());
+        let bodies = estimator.bodies();
         for o in p.index.occs.iter().filter(|o| o.decl) {
             let (file, start) = p.locate(o.span.start as usize);
             if file != fi {
@@ -82,6 +90,28 @@ pub fn code_lenses(ws: &mut Workspace, path: &Path) -> Vec<CodeLens> {
             let item = items.entry(start).or_default();
             item.range = p.span_range(o.span).1;
             item.countable = true;
+            // Operation costs of functions and methods.
+            let qualified = match &o.sym {
+                Sym::Function(n) => Some(n.clone()),
+                Sym::Member(c, n) if is_method(a, *c, n) => {
+                    Some(format!("{}.{n}", a.classes[*c].name))
+                }
+                _ => None,
+            };
+            if costs
+                && item.cost.is_none()
+                && let Some(q) = qualified
+            {
+                item.cost = profile
+                    .and_then(|pr| pr.function(&q, &canonical).map(|m| pr.label(&m)))
+                    .or_else(|| {
+                        bodies
+                            .get(&o.span.start)
+                            .map(|b| estimator.block(b))
+                            .filter(|x| x.fixed > 0 || x.per_iteration > 0)
+                            .map(|x| x.label())
+                    });
+            }
             for r in p.index.refs(&o.sym).filter(|r| !r.decl) {
                 add(&mut item.refs, location(p, r.span));
             }
@@ -148,6 +178,17 @@ pub fn code_lenses(ws: &mut Workspace, path: &Path) -> Vec<CodeLens> {
                 format!("overridden by {}", item.overridden.len()),
                 &item.overridden,
             ));
+        }
+        if let Some(c) = &item.cost {
+            out.push(CodeLens {
+                range: item.range,
+                command: Some(Command {
+                    title: c.clone(),
+                    command: String::new(),
+                    arguments: None,
+                }),
+                data: None,
+            });
         }
         if !item.subclasses.is_empty() {
             out.push(lens(

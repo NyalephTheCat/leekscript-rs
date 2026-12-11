@@ -79,6 +79,8 @@ pub struct Settings {
     pub extra_diagnostics: bool,
     /// Code lenses ([`crate::lens`]).
     pub code_lens: bool,
+    /// Operation costs in code lenses (estimates, or profiled when a profile is loaded).
+    pub op_costs: bool,
     /// Game data file (`data/get-all`); default: [`GameData::default_path`].
     pub game_data_path: Option<PathBuf>,
     /// Flow narrowing in the analysis (diagnostics, hover, completion); off: the reference
@@ -97,13 +99,14 @@ impl Default for Settings {
             code_lens: true,
             narrowing: true,
             game_data_path: None,
+            op_costs: true,
         }
     }
 }
 
 impl Settings {
     /// Applies a settings object `{ manifestPath, version, strict, inlayHints, extraDiagnostics,
-    /// codeLens, narrowing, gameDataPath }` (unknown or missing keys keep their value; a relative manifest path is
+    /// codeLens, narrowing, gameDataPath, opCosts }` (unknown or missing keys keep their value; a relative manifest path is
     /// resolved against `base`).
     pub fn apply(&mut self, value: &serde_json::Value, base: Option<&Path>) {
         if let Some(m) = value.get("manifestPath") {
@@ -136,6 +139,9 @@ impl Settings {
         }
         if let Some(x) = value.get("narrowing").and_then(serde_json::Value::as_bool) {
             self.narrowing = x;
+        }
+        if let Some(x) = value.get("opCosts").and_then(serde_json::Value::as_bool) {
+            self.op_costs = x;
         }
         if let Some(m) = value.get("gameDataPath") {
             self.game_data_path = m.as_str().filter(|s| !s.is_empty()).map(|s| {
@@ -192,6 +198,8 @@ pub struct Workspace {
     /// Include lists by file: text hash and include targets.
     includes: HashMap<PathBuf, (u64, Vec<PathBuf>)>,
     manifests: ManifestCache,
+    /// Operation profiles loaded by the editor (`lsc run --profile-out`), latest first.
+    pub profiles: Vec<crate::cost::Profile>,
     /// Game data: its file, modification time and contents.
     game: Option<(PathBuf, Option<SystemTime>, Option<Rc<GameData>>)>,
     /// Messages to show to the user (manifest or configuration problems), drained by the
