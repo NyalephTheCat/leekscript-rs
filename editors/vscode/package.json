@@ -2,7 +2,7 @@
   "name": "leekscript",
   "displayName": "LeekScript",
   "description": "LeekScript language support (syntax highlighting and the leekscript-rs language server).",
-  "version": "0.17.0",
+  "version": "0.18.0",
   "publisher": "nyaleph",
   "private": true,
   "license": "MIT OR Apache-2.0",
@@ -70,8 +70,21 @@
         "command": "leekscript.restartServer",
         "title": "Restart Language Server",
         "category": "LeekScript"
+      },
+      {
+        "command": "leekscript.showReferences",
+        "title": "Show References",
+        "category": "LeekScript"
       }
     ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "leekscript.showReferences",
+          "when": "false"
+        }
+      ]
+    },
     "configuration": {
       "title": "LeekScript",
       "properties": {
@@ -102,6 +115,12 @@
           "type": "boolean",
           "default": false,
           "markdownDescription": "Default strict mode for files without a `// @strict` pragma.",
+          "scope": "resource"
+        },
+        "leekscript.codeLens": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Show code lenses: reference counts above declarations, `overrides …` / `overridden by N` on methods and subclasses on classes (also needs `#editor.codeLens#`).",
           "scope": "resource"
         },
         "leekscript.extraDiagnostics": {

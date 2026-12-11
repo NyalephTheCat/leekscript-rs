@@ -23,6 +23,31 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       await stopClient();
       await startClient();
     }),
+    // Run by the server's code lenses: (uri, position, locations) in LSP form.
+    vscode.commands.registerCommand(
+      "leekscript.showReferences",
+      async (uri: string, position: unknown, locations: unknown[]) => {
+        const conv = client?.protocol2CodeConverter;
+        if (!conv) {
+          return;
+        }
+        const locs = (locations ?? []).map((l) => conv.asLocation(l as never));
+        const at = conv.asPosition(position as never);
+        const target = conv.asUri(uri);
+        if (locs.length === 1) {
+          await vscode.commands.executeCommand(
+            "editor.action.goToLocations",
+            target,
+            at,
+            locs,
+            "goto",
+            "",
+          );
+        } else {
+          await vscode.commands.executeCommand("editor.action.showReferences", target, at, locs);
+        }
+      },
+    ),
     vscode.workspace.onDidChangeConfiguration(async (event) => {
       // The server path is only read at start-up; the other settings reach the running server
       // through workspace/didChangeConfiguration.
@@ -61,6 +86,7 @@ async function startClient(): Promise<void> {
       strict: config.get<boolean>("strict", false),
       inlayHints: config.get("inlayHints"),
       extraDiagnostics: config.get<boolean>("extraDiagnostics", true),
+      codeLens: config.get<boolean>("codeLens", true),
     },
     synchronize: {
       configurationSection: SECTION,
