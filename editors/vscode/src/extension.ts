@@ -4,7 +4,6 @@ import {
   LanguageClient,
   LanguageClientOptions,
   ServerOptions,
-  TransportKind,
 } from "vscode-languageclient/node";
 
 const SECTION = "leekscript";
@@ -44,9 +43,11 @@ async function startClient(): Promise<void> {
   const config = vscode.workspace.getConfiguration(SECTION);
   const command = config.get<string>("serverPath") || "lsc";
 
+  // No `transport`: the client then speaks over stdio without adding `--stdio` to the
+  // arguments (lsc accepts it anyway).
   const serverOptions: ServerOptions = {
-    run: { command, args: ["lsp"], transport: TransportKind.stdio },
-    debug: { command, args: ["lsp"], transport: TransportKind.stdio },
+    run: { command, args: ["lsp"] },
+    debug: { command, args: ["lsp"] },
   };
 
   const clientOptions: LanguageClientOptions = {
