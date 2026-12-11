@@ -18,7 +18,7 @@ Commands:
 
 | Command | Purpose |
 |---|---|
-| `lsc check <files\|dirs> [--version N] [--strict] [--manifest FILE]` | Report diagnostics (official codes) in a compiler-like format; exit code 1 on errors. A directory checks its programs: the files no other file of it includes. |
+| `lsc check <files\|dirs> [--version N] [--strict] [--manifest FILE] [--root FILE \| --standalone]` | Report diagnostics (official codes) in a compiler-like format; exit code 1 on errors. Each file is checked as part of the programs including it (below), reporting its own diagnostics; a file nothing includes is a program, with all the diagnostics of the files it includes. A directory checks its files that way. `--root FILE` checks them in that program; `--standalone` checks each file on its own. |
 | `lsc fmt [--check] <files\|dirs\|->` | Format in place (`-`: stdin to stdout); `--check` only lists the files that would change (exit code 1). |
 | `lsc run <file> [--version N] [--strict] [--max-ops N] [--manifest FILE] [--profile [N]] [--profile-out FILE]` | Compile (includes resolved) and run the main block; prints the log, the result and the operation count (`--profile`: the N functions and lines that spent the most; `--profile-out`: the whole profile as JSON, which the editor shows; see [Operation profiles](profiling.md)). Host functions have no implementation here. |
 | `lsc lsp` | Start the language server on stdio (`--stdio` and `--clientProcessId=N`, passed by some clients, are accepted). |
@@ -28,10 +28,32 @@ Includes are resolved from the project root (below): `include("lib/x")` names th
 relative to the including file's folder (a leading `/` starts from the root), as written or
 with a `.leek` / `.ls` extension.
 
+### Programs
+
+Leek Wars runs one file per leek, its *program root*; the files it includes (directly or
+through other includes) are part of its program and see every class, function and global it
+declares, whichever file declares them and whether it is included before or after (class
+names are known to the whole program before its statements are read, so `Item? best = null`
+parses in a file included before the one declaring `Item`). A file is therefore checked and
+analysed through the programs of the roots that include it: the files of its project that no
+other file includes and that reach it. A file nothing includes is its own program.
+
+The language server and `lsc check` find the roots the same way, from the include graph of the
+project: every `.ls` / `.leek` file under the project root (hidden folders, `node_modules`
+and `target` aside), each file's includes read from its current text (unsaved editor changes
+included). When several roots include a file, the editor uses the largest program (then the
+first by path) for hover, completion and navigation and reports the diagnostics of all of
+them; a root can be chosen for the file (VS Code: the status bar item, or the server command
+`leekscript.server.setProgramRoot` with the file and root URIs); `lsc check --root FILE` does
+the same.
+
 ## Project configuration
 
 A `leekscript.toml` file is looked up in the source file's directory and then in each parent;
-the directory that holds it is the project root. Every key is optional:
+the directory that holds it is the project root. Without one, the project root is the Git
+repository holding the file (the nearest folder with a `.git`, the home folder aside), else
+the editor's workspace folder holding it (for `lsc`: the current folder when it holds the
+file), else the file's folder. Every key is optional:
 
 ```toml
 version = 4                              # default version for files without a // @version pragma
@@ -83,15 +105,21 @@ snapshot when one is available (otherwise they stay `arg0`, `arg1`, ...).
 ## Language server features
 
 - Diagnostics with the official error codes, aware of `include`d files, and the editor's own
-  (below); types narrowed by checks (below).
+  (below); types narrowed by checks (below). A file is analysed in its program (above):
+  classes, functions and globals of other files are known everywhere, in hover, definition,
+  references, rename, completion, signature help, semantic tokens and inlay hints, and an
+  edit (saved or not) of one file updates the diagnostics of the others.
 - Hover, with the declaration's documentation comment (below), and Leek Wars game data
   (below).
 - Go to definition and find references.
 - Navigation: workspace symbols, go to type definition, go to implementation, call hierarchy,
   document highlights, include links, folding and selection ranges (below).
-- Completion and signature help.
+- Completion and signature help; inside `include("…")`, the folders and sources of the
+  folder typed so far (`/` and `"` trigger it).
 - Document symbols.
-- Semantic tokens.
+- Semantic tokens: classes, functions, methods, properties (`static`, and `readonly` when
+  `final`), parameters, variables (globals `static`), host and library names
+  (`defaultLibrary`), constants (`readonly`), declarations.
 - Rename.
 - Formatting (the same formatter as `lsc fmt`, configured by `[format]`), of the whole file or
   of a selection (the statements, or class members, it touches), and on save (below).
@@ -281,12 +309,22 @@ Quick fixes, offered on the diagnostic they fix:
   `UNUSED_INCLUDE`); in a file included by several programs, only when it is unused in all.
 - **Add `include("…")`** for an unknown name declared in another file of the workspace (path
   relative to the file, after its last `include`).
+- **Change `nmae` to `name`**: for an unknown function, variable, member or static member,
+  the known names within a third of its length (one edit at least; case differences are
+  free), from what completion offers there.
+- **Create field / method `m` in class `C`**: for a member a user class lacks
+  (`this.m`, `x.m`; `C.m` gives a `static` one), added at the end of the class in whichever
+  file declares it. A called member becomes a method with parameters named after the
+  arguments (`it.weigh(3, w)` gives `weigh(arg1, w)`), a field assigned a value gets its
+  type (`string label`).
 
 Refactorings, on the cursor or selection:
 
 - **Declare the type**: `var n = 3` → `integer n = 3`; on a function header without a
   return type, **Declare the return type** (`function f() -> integer`). Only types that can
   be written.
+- **Declare the element types**: a bare `Array`, `Set` or `Map` declaration whose
+  initialiser's type is known (`Array cells = [1, 2]` → `Array<integer> cells`).
 - **Extract into variable**: the selected expression into `var value = …` before the
   statement.
 - **Extract into function**: selected statements (or an expression) into a new top-level
@@ -394,7 +432,10 @@ It registers the `leekscript` language for `.leek` (the official compiler's pack
 | `leekscript.trace.server` | `"off"` | LSP trace in the output channel (`messages`, `verbose`). |
 
 The command **LeekScript: Restart Language Server** restarts the server, for example after
-rebuilding `lsc`. **LeekScript: Profile Operations (lsc run)**, **Load Operation Profile…** and
+rebuilding `lsc`. The status bar shows the program of the active file (its root, `standalone`,
+or `(+N)` when several programs include it); clicking it (**LeekScript: Choose the Program of
+This File…**) chooses the program among them or opens the root or an including file, and
+**LeekScript: Open the Program Root File** opens the root. **LeekScript: Profile Operations (lsc run)**, **Load Operation Profile…** and
 **Clear Operation Profile** show operation profiles (above).
 
 ### Leek Wars site sync
@@ -429,8 +470,12 @@ VS Code shows inlay hints when `editor.inlayHints.enabled` is on (the default).
 
 The extension sends `manifestPath`, `version`, `strict`, `inlayHints`, `extraDiagnostics`,
 `codeLens`, `narrowing`, `gameDataPath` and `opCosts` as initialization options, and the
-whole `leekscript` section through `workspace/didChangeConfiguration` whenever it changes. It
-also notifies the server when a `leekscript.toml` or `.leekscript/manifest.json` file changes.
+whole `leekscript` section through `workspace/didChangeConfiguration` whenever it changes,
+and the program roots chosen per file (`programRoots`: file URI to root URI). It notifies the
+server when a `leekscript.toml`, `.leekscript/manifest.json` or source file changes on disk,
+and asks the program of the active file with the request `leekscript/programInfo` (`{ uri }`:
+the project, the roots with their number of files, the files including it, whether it is
+standalone, the root in use and the one chosen).
 
 ## Neovim
 
