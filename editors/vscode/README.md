@@ -2,7 +2,8 @@
 
 Syntax highlighting for LeekScript (`.leek`, `.ls`) and a client for the leekscript-rs language
 server (`lsc lsp`): diagnostics, hover, go to definition, references, completion, signature help,
-symbols, semantic tokens, rename, formatting and inlay hints (inferred types, parameter names,
+symbols, semantic tokens, rename, formatting (file, selection, on save with
+`"[leekscript]": { "editor.formatOnSave": true }`) and inlay hints (inferred types, parameter names,
 return types).
 
 Doxygen documentation comments (`/** … */`, `///`, `///<`) are highlighted (`@brief`, `@param name`,
