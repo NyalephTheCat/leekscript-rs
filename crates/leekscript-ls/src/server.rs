@@ -31,6 +31,36 @@ pub fn capabilities() -> lsp::ServerCapabilities {
         hover_provider: Some(lsp::HoverProviderCapability::Simple(true)),
         inlay_hint_provider: Some(lsp::OneOf::Left(true)),
         workspace_symbol_provider: Some(lsp::OneOf::Left(true)),
+        document_range_formatting_provider: Some(lsp::OneOf::Left(true)),
+        linked_editing_range_provider: Some(lsp::LinkedEditingRangeServerCapabilities::Simple(
+            true,
+        )),
+        workspace: Some(lsp::WorkspaceServerCapabilities {
+            workspace_folders: None,
+            file_operations: Some(lsp::WorkspaceFileOperationsServerCapabilities {
+                will_rename: Some(lsp::FileOperationRegistrationOptions {
+                    filters: vec![
+                        lsp::FileOperationFilter {
+                            scheme: Some("file".into()),
+                            pattern: lsp::FileOperationPattern {
+                                glob: "**/*.{ls,leek,lks}".into(),
+                                matches: Some(lsp::FileOperationPatternKind::File),
+                                options: None,
+                            },
+                        },
+                        lsp::FileOperationFilter {
+                            scheme: Some("file".into()),
+                            pattern: lsp::FileOperationPattern {
+                                glob: "**/*".into(),
+                                matches: Some(lsp::FileOperationPatternKind::Folder),
+                                options: None,
+                            },
+                        },
+                    ],
+                }),
+                ..Default::default()
+            }),
+        }),
         code_lens_provider: Some(lsp::CodeLensOptions {
             resolve_provider: Some(false),
         }),
@@ -91,7 +121,9 @@ pub fn capabilities() -> lsp::ServerCapabilities {
 
 /// Runs the server on a connection until `shutdown` / `exit`.
 pub fn run(connection: Connection) -> Result<()> {
-    let caps = serde_json::to_value(capabilities())?;
+    let mut caps = serde_json::to_value(capabilities())?;
+    // Not in lsp-types' ServerCapabilities.
+    caps["typeHierarchyProvider"] = serde_json::Value::Bool(true);
     let (id, init) = connection.initialize_start()?;
     connection.initialize_finish(
         id,
@@ -477,6 +509,39 @@ impl Server<'_> {
                 let p: lsp::InlayHintParams = params(r.params).map_err(err)?;
                 let path = path_of(&p.text_document.uri)?;
                 json(to(crate::inlay::inlay_hints(ws, &path, p.range)))
+            }
+            req::TypeHierarchyPrepare::METHOD => {
+                let p: lsp::TypeHierarchyPrepareParams = params(r.params).map_err(err)?;
+                let tp = p.text_document_position_params;
+                let path = path_of(&tp.text_document.uri)?;
+                json(to(crate::nav::prepare_type_hierarchy(
+                    ws,
+                    &path,
+                    tp.position,
+                )))
+            }
+            req::TypeHierarchySupertypes::METHOD => {
+                let p: lsp::TypeHierarchySupertypesParams = params(r.params).map_err(err)?;
+                json(to(crate::nav::supertypes(ws, &p.item)))
+            }
+            req::TypeHierarchySubtypes::METHOD => {
+                let p: lsp::TypeHierarchySubtypesParams = params(r.params).map_err(err)?;
+                json(to(crate::nav::subtypes(ws, &p.item)))
+            }
+            req::WillRenameFiles::METHOD => {
+                let p: lsp::RenameFilesParams = params(r.params).map_err(err)?;
+                json(to(crate::edit::will_rename(ws, &p.files)))
+            }
+            req::LinkedEditingRange::METHOD => {
+                let p: lsp::LinkedEditingRangeParams = params(r.params).map_err(err)?;
+                let tp = p.text_document_position_params;
+                let path = path_of(&tp.text_document.uri)?;
+                json(to(crate::edit::linked_editing(ws, &path, tp.position)))
+            }
+            req::RangeFormatting::METHOD => {
+                let p: lsp::DocumentRangeFormattingParams = params(r.params).map_err(err)?;
+                let path = path_of(&p.text_document.uri)?;
+                json(to(crate::edit::format_range(ws, &path, p.range)?))
             }
             req::CodeLensRequest::METHOD => {
                 let p: lsp::CodeLensParams = params(r.params).map_err(err)?;

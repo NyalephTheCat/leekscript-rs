@@ -30,6 +30,7 @@ pub mod actions;
 pub mod docgen;
 pub mod docs;
 pub mod doxygen;
+pub mod edit;
 pub mod features;
 pub mod index;
 pub mod inlay;

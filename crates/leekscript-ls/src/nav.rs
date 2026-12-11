@@ -159,6 +159,37 @@ fn classes_of(t: &Type, out: &mut Vec<ClassId>) {
     }
 }
 
+/// The type of the symbol of an occurrence (a class: its instances).
+fn occ_type(p: &Analysed, o: &crate::index::Occ) -> Option<Type> {
+    match &o.sym {
+        Sym::Class(c) => Some(Type::Instance(*c)),
+        Sym::Local(v) => p.index.var_types.get(v).cloned().or(o.ty.clone()),
+        Sym::Global(g) => p.index.global_types.get(g).cloned().or(o.ty.clone()),
+        Sym::Member(c, name) => {
+            let k = &p.analysis.classes[*c];
+            k.fields
+                .iter()
+                .chain(&k.static_fields)
+                .find(|f| &f.name == name)
+                .and_then(|f| f.declared.clone())
+                .or_else(|| {
+                    k.methods
+                        .iter()
+                        .chain(&k.static_methods)
+                        .find(|m| &m.name == name)
+                        .map(|m| p.analysis.funcs[m.func].ret.clone())
+                })
+                .or(o.ty.clone())
+        }
+        Sym::Function(name) => p
+            .analysis
+            .function_names
+            .get(name)
+            .map(|&f| p.analysis.funcs[f].ret.clone()),
+        _ => o.ty.clone(),
+    }
+}
+
 /// `textDocument/typeDefinition`: the classes of the type of the symbol at a position.
 pub fn type_definition(ws: &mut Workspace, path: &Path, pos: Position) -> Vec<Location> {
     for (e, fi) in ws.programs_of(path) {
@@ -166,33 +197,7 @@ pub fn type_definition(ws: &mut Workspace, path: &Path, pos: Position) -> Vec<Lo
         let Some(o) = p.index.occ_at(offset(e, fi, pos)) else {
             continue;
         };
-        let ty = match &o.sym {
-            Sym::Class(c) => Some(Type::Instance(*c)),
-            Sym::Local(v) => p.index.var_types.get(v).cloned().or(o.ty.clone()),
-            Sym::Global(g) => p.index.global_types.get(g).cloned().or(o.ty.clone()),
-            Sym::Member(c, name) => {
-                let k = &p.analysis.classes[*c];
-                k.fields
-                    .iter()
-                    .chain(&k.static_fields)
-                    .find(|f| &f.name == name)
-                    .and_then(|f| f.declared.clone())
-                    .or_else(|| {
-                        k.methods
-                            .iter()
-                            .chain(&k.static_methods)
-                            .find(|m| &m.name == name)
-                            .map(|m| p.analysis.funcs[m.func].ret.clone())
-                    })
-                    .or(o.ty.clone())
-            }
-            Sym::Function(name) => p
-                .analysis
-                .function_names
-                .get(name)
-                .map(|&f| p.analysis.funcs[f].ret.clone()),
-            _ => o.ty.clone(),
-        };
+        let ty = occ_type(p, o);
         let mut classes = Vec::new();
         if let Some(t) = ty {
             classes_of(&t, &mut classes);
@@ -756,4 +761,106 @@ pub fn outgoing_calls(
         }
     }
     calls
+}
+
+/// A type hierarchy item for a user class, at its declaration.
+fn type_item(p: &Analysed, c: ClassId) -> Option<lsp::TypeHierarchyItem> {
+    let decl = p.index.decls(&Sym::Class(c)).next()?;
+    let (file, selection) = p.span_range(decl.span);
+    let range = p
+        .index
+        .targets
+        .iter()
+        .find(|t| t.key == decl.span.start)
+        .map_or(selection, |t| p.span_range(t.item).1);
+    let a = &p.analysis;
+    Some(lsp::TypeHierarchyItem {
+        name: a.classes[c].name.clone(),
+        kind: SymbolKind::CLASS,
+        tags: None,
+        detail: a.classes[c]
+            .parent
+            .map(|k| format!("extends {}", a.classes[k].name))
+            .or_else(|| {
+                a.classes[c]
+                    .builtin_parent
+                    .as_ref()
+                    .map(|b| format!("extends {b}"))
+            }),
+        uri: path_to_uri(&p.files[file].path),
+        range,
+        selection_range: selection,
+        data: None,
+    })
+}
+
+/// `textDocument/prepareTypeHierarchy`: the class at a position (its name, a use, or the class
+/// of the variable there).
+pub fn prepare_type_hierarchy(
+    ws: &mut Workspace,
+    path: &Path,
+    pos: Position,
+) -> Option<Vec<lsp::TypeHierarchyItem>> {
+    for (e, fi) in ws.programs_of(path) {
+        let p = &e.prog;
+        let Some(o) = p.index.occ_at(offset(e, fi, pos)) else {
+            continue;
+        };
+        let class = match &o.sym {
+            Sym::Class(c) => Some(*c),
+            Sym::Member(c, _) => Some(*c),
+            _ => occ_type(p, o).and_then(|t| {
+                let mut v = Vec::new();
+                classes_of(&t, &mut v);
+                v.first().copied()
+            }),
+        };
+        if let Some(item) = class.and_then(|c| type_item(p, c)) {
+            return Some(vec![item]);
+        }
+    }
+    None
+}
+
+/// The class of a type hierarchy item, in the first program containing its file.
+fn item_class(ws: &mut Workspace, item: &lsp::TypeHierarchyItem) -> Option<(PathBuf, ClassId)> {
+    let path = crate::uri::uri_to_path(&item.uri)?;
+    match sym_at(ws, &path, item.selection_range.start)? {
+        (root, Sym::Class(c)) => Some((root, c)),
+        _ => None,
+    }
+}
+
+/// `typeHierarchy/supertypes`: the parent class.
+pub fn supertypes(
+    ws: &mut Workspace,
+    item: &lsp::TypeHierarchyItem,
+) -> Vec<lsp::TypeHierarchyItem> {
+    let Some((root, c)) = item_class(ws, item) else {
+        return Vec::new();
+    };
+    let Some(e) = ws.programs.get(&root) else {
+        return Vec::new();
+    };
+    let p = &e.prog;
+    p.analysis.classes[c]
+        .parent
+        .and_then(|k| type_item(p, k))
+        .into_iter()
+        .collect()
+}
+
+/// `typeHierarchy/subtypes`: the direct subclasses.
+pub fn subtypes(ws: &mut Workspace, item: &lsp::TypeHierarchyItem) -> Vec<lsp::TypeHierarchyItem> {
+    let Some((root, c)) = item_class(ws, item) else {
+        return Vec::new();
+    };
+    let Some(e) = ws.programs.get(&root) else {
+        return Vec::new();
+    };
+    let p = &e.prog;
+    (0..p.analysis.classes.len())
+        .filter(|&k| p.analysis.classes[k].parent == Some(c))
+        .filter_map(|k| type_item(p, k))
+        .collect()
 }
