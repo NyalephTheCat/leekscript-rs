@@ -80,6 +80,7 @@ snapshot when one is available (otherwise they stay `arg0`, `arg1`, ...).
 - Rename.
 - Formatting (the same formatter as `lsc fmt`, configured by `[format]`).
 - Inlay hints (below).
+- Code actions: quick fixes and refactorings (below).
 
 ### Inlay hints
 
@@ -106,6 +107,36 @@ options or `workspace/didChangeConfiguration`, under `inlayHints`):
 
 All are on by default. When a setting changes, the server asks the client to refresh its hints
 (`workspace/inlayHint/refresh`) if the client supports it.
+
+### Code actions
+
+Quick fixes, offered on the diagnostic they fix:
+
+- **Insert missing `;`** where the parser expected one.
+- **Remove unused variable / function**: the declaration with its documentation comment;
+  when the initialiser has effects (a call, an assignment), **Remove `x`, keep its value**
+  keeps it as a statement. Unused parameters can be **renamed to `_p`**.
+- **Remove unused include**: an `include` whose files (with what they include) declare nothing
+  the rest of the program uses and run nothing when loaded is shown faded (hint
+  `UNUSED_INCLUDE`); in a file included by several programs, only when it is unused in all.
+- **Add `include("…")`** for an unknown name declared in another file of the workspace (path
+  relative to the file, after its last `include`).
+
+Refactorings, on the cursor or selection:
+
+- **Declare the type**: `var n = 3` → `integer n = 3`; on a function header without a
+  return type, **Declare the return type** (`function f() -> integer`). Only types that can
+  be written.
+- **Extract into variable**: the selected expression into `var value = …` before the
+  statement.
+- **Extract into function**: selected statements (or an expression) into a new top-level
+  function `extracted`, with the outer variables they read as parameters; a variable they
+  declare and the rest uses is returned. Not offered when they assign an outer variable,
+  `return`, `break` or `continue`.
+- **Convert to `for (integer i in [a..b[)`**: a counting loop `for (var i = a; i < b; i++)`
+  whose body does not assign `i` (`<=` gives `[a..b]`).
+- **Convert to `switch`**: an `if` / `else if` chain comparing one variable to constants
+  (`x == 1 || x == 2` gives two `case`s; the final `else` becomes `default`).
 
 ### Documentation comments
 
