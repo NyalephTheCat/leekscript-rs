@@ -78,6 +78,9 @@ pub struct Settings {
     pub extra_diagnostics: bool,
     /// Code lenses ([`crate::lens`]).
     pub code_lens: bool,
+    /// Flow narrowing in the analysis (diagnostics, hover, completion); off: the reference
+    /// compiler's narrowing, as `lsc check`.
+    pub narrowing: bool,
 }
 
 impl Default for Settings {
@@ -89,13 +92,14 @@ impl Default for Settings {
             inlay: InlaySettings::default(),
             extra_diagnostics: true,
             code_lens: true,
+            narrowing: true,
         }
     }
 }
 
 impl Settings {
     /// Applies a settings object `{ manifestPath, version, strict, inlayHints, extraDiagnostics,
-    /// codeLens }` (unknown or missing keys keep their value; a relative manifest path is
+    /// codeLens, narrowing }` (unknown or missing keys keep their value; a relative manifest path is
     /// resolved against `base`).
     pub fn apply(&mut self, value: &serde_json::Value, base: Option<&Path>) {
         if let Some(m) = value.get("manifestPath") {
@@ -125,6 +129,9 @@ impl Settings {
         }
         if let Some(x) = value.get("codeLens").and_then(serde_json::Value::as_bool) {
             self.code_lens = x;
+        }
+        if let Some(x) = value.get("narrowing").and_then(serde_json::Value::as_bool) {
+            self.narrowing = x;
         }
         if let Some(h) = value.get("inlayHints") {
             self.inlay.apply(h);
@@ -390,6 +397,7 @@ impl Workspace {
                 .unwrap_or(self.settings.version),
             strict: project.config.strict.unwrap_or(self.settings.strict),
             manifest: manifest.as_deref(),
+            narrowing: self.settings.narrowing,
         };
         for root in &roots {
             let docs = &self.docs;

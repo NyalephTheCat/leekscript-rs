@@ -49,6 +49,9 @@ pub struct Options<'a> {
     pub strict: bool,
     /// Host manifest.
     pub manifest: Option<&'a HostManifest>,
+    /// Flow narrowing ([`leekscript_analysis::analyze_flow`]) instead of the reference
+    /// compiler's.
+    pub narrowing: bool,
 }
 
 /// A program (root file and its includes), parsed, analysed and indexed.
@@ -123,9 +126,11 @@ impl Analysed {
             })
             .collect();
         let p = &parsed.parsed;
-        let analysis = match options.manifest {
-            Some(m) => leekscript_analysis::analyze_with_host(p, sources.text(), &m.index()),
-            None => leekscript_analysis::analyze(p, sources.text()),
+        let index = options.manifest.map(HostManifest::index);
+        let analysis = match (&index, options.narrowing) {
+            (h, true) => leekscript_analysis::analyze_flow(p, sources.text(), h.as_ref()),
+            (Some(h), false) => leekscript_analysis::analyze_with_host(p, sources.text(), h),
+            (None, false) => leekscript_analysis::analyze(p, sources.text()),
         };
         let index = Index::build(&p.program, &analysis);
         let parse_error = p.diagnostics.iter().any(|d| d.severity == Severity::Error);

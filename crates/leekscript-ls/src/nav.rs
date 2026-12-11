@@ -163,8 +163,16 @@ fn classes_of(t: &Type, out: &mut Vec<ClassId>) {
 fn occ_type(p: &Analysed, o: &crate::index::Occ) -> Option<Type> {
     match &o.sym {
         Sym::Class(c) => Some(Type::Instance(*c)),
-        Sym::Local(v) => p.index.var_types.get(v).cloned().or(o.ty.clone()),
-        Sym::Global(g) => p.index.global_types.get(g).cloned().or(o.ty.clone()),
+        Sym::Local(v) => {
+            o.ty.clone()
+                .filter(|t| !t.is_any())
+                .or(p.index.var_types.get(v).cloned())
+        }
+        Sym::Global(g) => {
+            o.ty.clone()
+                .filter(|t| !t.is_any())
+                .or(p.index.global_types.get(g).cloned())
+        }
         Sym::Member(c, name) => {
             let k = &p.analysis.classes[*c];
             k.fields

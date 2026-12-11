@@ -330,21 +330,19 @@ fn hover_head(
                 leekscript_analysis::VarKind::Loop => "loop variable",
                 leekscript_analysis::VarKind::Local => "variable",
             };
-            let t = p
-                .index
-                .var_types
-                .get(var)
-                .or(ty)
+            // The type at this occurrence (narrowed by a check) when known.
+            let t = ty
+                .filter(|t| !t.is_any())
+                .or(p.index.var_types.get(var))
                 .map_or_else(|| show(&info.ty), show);
             format!("{}\n\n{kind}", code(&format!("var {}: {t}", info.name)))
         }
         Sym::Global(g) => {
             let info = &a.globals[*g];
-            let t = p
-                .index
-                .global_types
-                .get(g)
-                .or(ty)
+            // The type at this occurrence (narrowed by a check) when known.
+            let t = ty
+                .filter(|t| !t.is_any())
+                .or(p.index.global_types.get(g))
                 .map_or_else(|| show(&info.ty), show);
             code(&format!("global {}: {t}", info.name))
         }

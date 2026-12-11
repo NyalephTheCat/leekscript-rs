@@ -498,12 +498,20 @@ fn receiver(e: &Entry, fi: usize, text: &str, dot: usize) -> Option<Receiver> {
                     .map(|c| Receiver::Builtin(c, true));
             }
             Sym::Local(v) => {
-                if let Some(t) = p.index.var_types.get(v).or(o.ty.as_ref()) {
+                if let Some(t) =
+                    o.ty.as_ref()
+                        .filter(|t| !t.is_any())
+                        .or(p.index.var_types.get(v))
+                {
                     return receiver_of_type(t);
                 }
             }
             Sym::Global(gl) => {
-                if let Some(t) = p.index.global_types.get(gl).or(o.ty.as_ref()) {
+                if let Some(t) =
+                    o.ty.as_ref()
+                        .filter(|t| !t.is_any())
+                        .or(p.index.global_types.get(gl))
+                {
                     return receiver_of_type(t);
                 }
             }
