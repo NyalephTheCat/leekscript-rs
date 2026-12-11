@@ -1829,9 +1829,18 @@ impl<'s> Analyzer<'s> {
                 self.cond(&d.cond);
             }
             StmtKind::For(f) => {
-                self.expr(&f.init);
+                let init = self.expr(&f.init);
                 self.begin_scope();
                 self.for_binding(&f.binding, None);
+                // Strict mode: an untyped `var` loop variable has its initial value's type,
+                // as any other variable.
+                if self.strict
+                    && matches!(f.binding.decl, ForDecl::Var(_))
+                    && !init.is_any()
+                    && let Some(&v) = self.out.decls.get(&NodeId::of(&f.binding))
+                {
+                    self.out.vars[v].ty = init;
+                }
                 self.cond(&f.cond);
                 self.expr(&f.incr);
                 self.body(&f.body);
