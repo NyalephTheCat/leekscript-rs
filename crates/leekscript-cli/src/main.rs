@@ -66,6 +66,15 @@ enum Command {
         /// Do not print warnings.
         #[arg(long)]
         no_warnings: bool,
+        /// Check each file as a program of its own, even when other files of the project
+        /// include it (by default a file is checked as part of the programs including it,
+        /// as the editor does).
+        #[arg(long, conflicts_with = "root")]
+        standalone: bool,
+        /// Check the files as part of the program of this main file (when several programs
+        /// include them).
+        #[arg(long, value_name = "FILE")]
+        root: Option<PathBuf>,
     },
     /// Format files in place (`-`: standard input to standard output).
     Fmt {
@@ -150,7 +159,17 @@ fn main() -> ExitCode {
             paths,
             lang,
             no_warnings,
-        } => check(&paths, &lang, no_warnings),
+            standalone,
+            root,
+        } => check(
+            &paths,
+            &lang,
+            &CheckMode {
+                no_warnings,
+                standalone,
+                root,
+            },
+        ),
         Command::Fmt {
             paths,
             check,
@@ -305,31 +324,80 @@ fn compile_file(
     Ok(compile_with_includes(&text, &options, &mut resolver))
 }
 
-fn check(paths: &[PathBuf], lang: &LangArgs, no_warnings: bool) -> Result<ExitCode, String> {
+/// How `check` picks the programs.
+struct CheckMode {
+    no_warnings: bool,
+    standalone: bool,
+    root: Option<PathBuf>,
+}
+
+/// The diagnostics of a program to print: all of them (a program checked as such) or those
+/// of some of its files (files checked as part of it).
+#[derive(Default)]
+struct Shown {
+    all: bool,
+    files: Vec<String>,
+}
+
+fn check(paths: &[PathBuf], lang: &LangArgs, mode: &CheckMode) -> Result<ExitCode, String> {
     let style = Style {
         color: std::io::stdout().is_terminal(),
     };
     let (mut errors, mut warnings, mut programs) = (0, 0, 0);
+    let mut graph = leekscript_ls::graph::IncludeGraph::default();
+    let open = HashMap::new();
+    let pinned = mode
+        .root
+        .as_ref()
+        .map(|r| std::fs::canonicalize(r).map_err(|e| format!("{}: {e}", r.display())))
+        .transpose()?;
     for path in paths {
         let project = Project::open(path, lang.manifest.as_deref())?;
-        // A directory: its programs are the files no other file of it includes.
-        let mut files = source_files(path)?;
-        if path.is_dir() {
-            let mut included = Vec::new();
-            for f in &files {
-                compile_file(&project, f, lang, &mut included)?;
+        // Each file is checked through the programs including it (as the editor does): the
+        // files of the project nothing includes that reach it (itself when nothing does). A
+        // program checked for itself shows all its diagnostics, one checked for some of its
+        // files only theirs.
+        let mut by_root: std::collections::BTreeMap<PathBuf, Shown> = Default::default();
+        for f in source_files(path)? {
+            let f = std::fs::canonicalize(&f).map_err(|e| format!("{}: {e}", f.display()))?;
+            let roots = if mode.standalone {
+                vec![f.clone()]
+            } else if let Some(r) = &pinned {
+                vec![r.clone()]
+            } else {
+                graph.roots(&project.root, &f, &open).roots
+            };
+            for r in roots {
+                let shown = by_root.entry(r.clone()).or_default();
+                if r == f {
+                    shown.all = true;
+                } else {
+                    shown.files.push(project.name_of(&f)?);
+                    if !path.is_dir() {
+                        eprintln!(
+                            "note: {} is checked as part of the program {}",
+                            project.display_path(&project.name_of(&f)?),
+                            project.display_path(&project.name_of(&r)?)
+                        );
+                    }
+                }
             }
-            files.retain(|f| project.name_of(f).is_ok_and(|n| !included.contains(&n)));
         }
-        for f in &files {
+        for (root, shown) in &by_root {
             programs += 1;
-            let compiled = compile_file(&project, f, lang, &mut Vec::new())?;
+            let compiled = compile_file(&project, root, lang, &mut Vec::new())?;
             for d in &compiled.diagnostics {
+                if !shown.all {
+                    let (name, _) = compiled.locate(d);
+                    if !shown.files.iter().any(|f| f == name) {
+                        continue;
+                    }
+                }
                 if d.is_error() {
                     errors += 1;
                 } else {
                     warnings += 1;
-                    if no_warnings {
+                    if mode.no_warnings {
                         continue;
                     }
                 }

@@ -1,18 +1,16 @@
 //! Workspace state: open documents, projects, include graphs and analysed programs.
 
-use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::hash::{Hash, Hasher};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::SystemTime;
 
 use leekscript_host::HostManifest;
-use leekscript_syntax::token::{Keyword, TokenKind};
-use leekscript_syntax::{Version, resolve_relative};
+use leekscript_syntax::Version;
 
 use crate::gamedata::GameData;
-use crate::program::{Analysed, Options, name_of};
+use crate::graph::{IncludeGraph, Roots};
+use crate::program::{Analysed, Options};
 use crate::project::{ProjectConfig, load_manifest, resolve_manifest};
 
 /// Which inlay hints are shown.
@@ -182,6 +180,21 @@ pub struct Entry {
 
 type ManifestCache = HashMap<PathBuf, (Option<SystemTime>, Result<Rc<HostManifest>, String>)>;
 
+/// The program of a file, for the editor (`leekscript/programInfo`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProgramInfo {
+    /// The project root folder.
+    pub project: PathBuf,
+    /// Whether the listing of the project stopped at [`crate::graph::MAX_FILES`].
+    pub truncated: bool,
+    /// The program roots of the file.
+    pub roots: Roots,
+    /// The root the user chose, if any.
+    pub pinned: Option<PathBuf>,
+    /// The root of the program used for hover, completion and navigation.
+    pub active: Option<PathBuf>,
+}
+
 /// The server's state.
 #[derive(Debug, Default)]
 pub struct Workspace {
@@ -195,8 +208,12 @@ pub struct Workspace {
     pub programs: HashMap<PathBuf, Entry>,
     /// Last program of each root that parsed without error (for completion while typing).
     pub last_good: HashMap<PathBuf, Entry>,
-    /// Include lists by file: text hash and include targets.
-    includes: HashMap<PathBuf, (u64, Vec<PathBuf>)>,
+    /// The include graph of the projects.
+    pub graph: IncludeGraph,
+    /// The program roots of each analysed file, the primary one first.
+    pub roots: HashMap<PathBuf, Roots>,
+    /// The program root chosen by the user for a file (instead of the primary one).
+    pub pins: HashMap<PathBuf, PathBuf>,
     manifests: ManifestCache,
     /// Operation profiles loaded by the editor (`lsc run --profile-out`), latest first.
     pub profiles: Vec<crate::cost::Profile>,
@@ -217,13 +234,7 @@ pub fn resolve_include(root: &Path, from: &Path, raw: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// Whether a path is a LeekScript source.
-pub fn is_source(p: &Path) -> bool {
-    matches!(
-        p.extension().and_then(|e| e.to_str()),
-        Some("ls" | "leek" | "lks")
-    )
-}
+pub use crate::graph::is_source;
 
 impl Workspace {
     /// The current text of a file (open document, else disk).
@@ -240,8 +251,9 @@ impl Workspace {
         }
     }
 
-    /// The project of a file: the nearest `leekscript.toml`, else the workspace folder
-    /// containing it, else its directory.
+    /// The project of a file: the folder of the nearest `leekscript.toml`, else its
+    /// version-control root, else the workspace folder containing it, else its folder (see
+    /// [`crate::graph::default_root`]).
     pub fn project_of(&self, file: &Path) -> Project {
         if let Some((root, config)) = ProjectConfig::discover_checked(file) {
             let (config, config_error) = match config {
@@ -254,14 +266,7 @@ impl Workspace {
                 config_error,
             };
         }
-        let root = self
-            .folders
-            .iter()
-            .filter(|f| file.starts_with(f))
-            .max_by_key(|f| f.components().count())
-            .cloned()
-            .or_else(|| file.parent().map(Path::to_path_buf))
-            .unwrap_or_default();
+        let root = crate::graph::default_root(file, &self.folders);
         Project {
             root,
             config: ProjectConfig::default(),
@@ -316,182 +321,162 @@ impl Workspace {
         }
     }
 
-    /// The include targets of a file (by lexing it).
-    fn includes_of(&mut self, project: &Path, file: &Path) -> Vec<PathBuf> {
-        let Some(text) = self.read(file) else {
-            return Vec::new();
-        };
-        let mut h = DefaultHasher::new();
-        text.hash(&mut h);
-        let hash = h.finish();
-        if let Some((hh, v)) = self.includes.get(file)
-            && *hh == hash
-        {
-            return v.clone();
-        }
-        let lexed = leekscript_syntax::lexer::lex(&text, Version::V4);
-        let from = name_of(project, file);
-        let mut out = Vec::new();
-        for w in lexed.tokens.windows(3) {
-            if w[0].kind == TokenKind::Keyword(Keyword::Include)
-                && w[1].kind == TokenKind::LParen
-                && w[2].kind == TokenKind::Str
-                && w[2].text.len() >= 2
-            {
-                let raw = &w[2].text[1..w[2].text.len() - 1];
-                let name = resolve_relative(&from, raw);
-                let exact = project.join(&name);
-                let found = [format!("{name}.leek"), format!("{name}.ls")]
-                    .into_iter()
-                    .map(|n| project.join(n))
-                    .find(|p| !exact.is_file() && p.is_file());
-                out.push(found.unwrap_or(exact));
-            }
-        }
-        self.includes
-            .insert(file.to_path_buf(), (hash, out.clone()));
-        out
+    /// Source files of a project directory (bounded walk, hidden and build folders skipped),
+    /// with the open documents under it.
+    pub fn project_files(&mut self, root: &Path) -> Vec<PathBuf> {
+        self.graph.files(root, &self.docs)
     }
 
-    /// Source files of a project directory (bounded walk, hidden and build folders skipped).
-    pub fn project_files(&self, root: &Path) -> Vec<PathBuf> {
-        let mut out = BTreeSet::new();
-        let mut stack = vec![(root.to_path_buf(), 0)];
-        while let Some((dir, depth)) = stack.pop() {
-            let Ok(rd) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for e in rd.flatten() {
-                let p = e.path();
-                let name = e.file_name();
-                let name = name.to_string_lossy();
-                if name.starts_with('.') || name == "node_modules" || name == "target" {
-                    continue;
-                }
-                match e.file_type() {
-                    Ok(t) if t.is_dir() && depth < 12 => stack.push((p, depth + 1)),
-                    Ok(t) if t.is_file() && is_source(&p) => {
-                        out.insert(p);
-                    }
-                    _ => {}
-                }
-                if out.len() > 5000 {
-                    return out.into_iter().collect();
-                }
-            }
-        }
-        for d in self.docs.keys() {
-            if d.starts_with(root) && is_source(d) {
-                out.insert(d.clone());
-            }
-        }
-        out.into_iter().collect()
-    }
-
-    /// The root files whose program contains `file`: the files of its project that no other
-    /// file includes and that reach it through includes (itself when none does).
-    pub fn owners(&mut self, file: &Path) -> (Project, Vec<PathBuf>) {
+    /// The program roots of `file` in its project (see [`crate::graph::Roots`]).
+    pub fn owners(&mut self, file: &Path) -> (Project, Roots) {
         let project = self.project_of(file);
-        let mut files = self.project_files(&project.root);
-        if !files.iter().any(|f| f == file) {
-            files.push(file.to_path_buf());
-        }
-        let mut graph: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
-        let mut included = HashSet::new();
-        for f in &files {
-            let inc = self.includes_of(&project.root, f);
-            for i in &inc {
-                if i != f {
-                    included.insert(i.clone());
-                }
-            }
-            graph.insert(f.clone(), inc);
-        }
-        let mut owners = Vec::new();
-        for f in files.iter().filter(|f| !included.contains(*f)) {
-            let mut seen = HashSet::new();
-            let mut stack = vec![f.clone()];
-            while let Some(x) = stack.pop() {
-                if !seen.insert(x.clone()) {
-                    continue;
-                }
-                if let Some(next) = graph.get(&x) {
-                    stack.extend(next.iter().cloned());
-                }
-            }
-            if seen.contains(file) {
-                owners.push(f.clone());
-            }
-        }
-        if owners.is_empty() {
-            owners.push(file.to_path_buf());
-        }
-        (project, owners)
+        let roots = self.graph.roots(&project.root, file, &self.docs);
+        (project, roots)
     }
 
-    /// Analyses the programs containing `file`; returns their roots.
-    pub fn analyze(&mut self, file: &Path) -> Vec<PathBuf> {
-        let (project, roots) = self.owners(file);
+    /// The analysis options of a project.
+    fn options_for(&mut self, project: &Project) -> (Option<Rc<HostManifest>>, Version, bool) {
         if let Some(e) = &project.config_error {
             let e = format!("LeekScript: invalid configuration: {e}");
             self.report(e);
         }
-        let manifest = self.manifest_for(&project);
+        let manifest = self.manifest_for(project);
+        let version = project
+            .config
+            .language_version()
+            .unwrap_or(self.settings.version);
+        let strict = project.config.strict.unwrap_or(self.settings.strict);
+        (manifest, version, strict)
+    }
+
+    /// Parses and analyses the program rooted at `root` (open documents first, then disk).
+    fn analyze_root(&mut self, project: &Project, root: &Path) {
+        let (manifest, version, strict) = self.options_for(project);
         let options = Options {
-            version: project
-                .config
-                .language_version()
-                .unwrap_or(self.settings.version),
-            strict: project.config.strict.unwrap_or(self.settings.strict),
+            version,
+            strict,
             manifest: manifest.as_deref(),
             narrowing: self.settings.narrowing,
         };
+        let docs = &self.docs;
+        let mut read = |p: &Path| -> Option<String> {
+            docs.get(p)
+                .cloned()
+                .or_else(|| std::fs::read_to_string(p).ok())
+        };
+        let Some(prog) = Analysed::new(root, &project.root, &options, &mut read) else {
+            self.programs.remove(root);
+            self.last_good.remove(root);
+            return;
+        };
+        let entry = Entry {
+            prog,
+            manifest: manifest.clone(),
+            project: project.clone(),
+        };
+        if let Some(old) = self.programs.remove(root)
+            && !old.prog.parse_error
+        {
+            self.last_good.insert(root.to_path_buf(), old);
+        }
+        if !entry.prog.parse_error {
+            self.last_good.remove(root);
+        }
+        // The programs of files this one includes are stale: they are no longer roots.
+        for f in entry.prog.files.iter().skip(1) {
+            if f.path != root {
+                self.programs.remove(&f.path);
+                self.last_good.remove(&f.path);
+            }
+        }
+        self.programs.insert(root.to_path_buf(), entry);
+    }
+
+    /// Analyses the programs containing `file` (those of its program roots); returns their
+    /// roots. Programs that contained it but are no longer its roots are dropped (their root
+    /// is now included by another file) or analysed again (it no longer reaches the file).
+    pub fn analyze(&mut self, file: &Path) -> Vec<PathBuf> {
+        let (project, found) = self.owners(file);
+        let mut roots = found.roots;
+        let stale: Vec<PathBuf> = self
+            .programs
+            .iter()
+            .filter(|(r, e)| !roots.contains(r) && e.prog.file_index(file).is_some())
+            .map(|(r, _)| r.clone())
+            .collect();
+        for r in stale {
+            let (p, of_r) = self.owners(&r);
+            if of_r.standalone() && p.root == project.root {
+                roots.push(r);
+            } else {
+                self.programs.remove(&r);
+                self.last_good.remove(&r);
+            }
+        }
         for root in &roots {
-            let docs = &self.docs;
-            let mut read = |p: &Path| -> Option<String> {
-                docs.get(p)
-                    .cloned()
-                    .or_else(|| std::fs::read_to_string(p).ok())
-            };
-            let Some(prog) = Analysed::new(root, &project.root, &options, &mut read) else {
-                self.programs.remove(root);
-                continue;
-            };
-            let entry = Entry {
-                prog,
-                manifest: manifest.clone(),
-                project: project.clone(),
-            };
-            if let Some(old) = self.programs.remove(root)
-                && !old.prog.parse_error
-            {
-                self.last_good.insert(root.clone(), old);
-            }
-            if !entry.prog.parse_error {
-                self.last_good.remove(root);
-            }
-            self.programs.insert(root.clone(), entry);
+            self.analyze_root(&project, root);
         }
         roots
     }
 
-    /// The analysed programs containing a file (analysing them if needed), with the file's
-    /// index in each.
-    pub fn programs_of(&mut self, file: &Path) -> Vec<(&Entry, usize)> {
-        if !self
-            .programs
-            .values()
-            .any(|e| e.prog.file_index(file).is_some())
-        {
-            self.analyze(file);
-        }
+    /// The analysed programs containing a file, with its index in each, without analysing:
+    /// the program of the root the user chose for the file when there is one, else all of
+    /// them, the largest first (then by root path).
+    pub fn entries_of(&self, file: &Path) -> Vec<(&Entry, usize)> {
         let mut v: Vec<(&Entry, usize)> = self
             .programs
             .values()
             .filter_map(|e| e.prog.file_index(file).map(|i| (e, i)))
             .collect();
-        v.sort_by(|a, b| a.0.prog.root.cmp(&b.0.prog.root));
+        if let Some(pin) = self.pins.get(file)
+            && v.iter().any(|(e, _)| &e.prog.root == pin)
+        {
+            v.retain(|(e, _)| &e.prog.root == pin);
+        }
+        v.sort_by(|a, b| {
+            b.0.prog
+                .files
+                .len()
+                .cmp(&a.0.prog.files.len())
+                .then_with(|| a.0.prog.root.cmp(&b.0.prog.root))
+        });
         v
+    }
+
+    /// The analysed programs containing a file (analysing them if needed), with the file's
+    /// index in each, as [`Workspace::entries_of`] orders them.
+    pub fn programs_of(&mut self, file: &Path) -> Vec<(&Entry, usize)> {
+        let pinned_missing = self
+            .pins
+            .get(file)
+            .is_some_and(|p| !self.programs.contains_key(p));
+        if pinned_missing
+            || !self
+                .programs
+                .values()
+                .any(|e| e.prog.file_index(file).is_some())
+        {
+            self.analyze(file);
+        }
+        self.entries_of(file)
+    }
+
+    /// What the editor shows about the program of a file: its project, its roots (the
+    /// primary one first) and the root in use.
+    pub fn program_info(&mut self, file: &Path) -> ProgramInfo {
+        let (project, roots) = self.owners(file);
+        let truncated = self.graph.truncated(&project.root);
+        let active = self
+            .programs_of(file)
+            .first()
+            .map(|(e, _)| e.prog.root.clone());
+        ProgramInfo {
+            project: project.root,
+            truncated,
+            pinned: self.pins.get(file).cloned(),
+            active,
+            roots,
+        }
     }
 
     /// For completion: the program containing `file`, preferring one that parsed (the last

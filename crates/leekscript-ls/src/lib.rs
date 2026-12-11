@@ -24,7 +24,13 @@
 //!
 //! A file included by another is analysed through the program of every root file that
 //! reaches it (the files of the project that nothing includes), so that it sees the names the
-//! root declares; its diagnostics are those of these programs.
+//! root declares (classes declared in sibling files included before or after it, their
+//! fields and methods, functions and globals); its diagnostics are those of these programs.
+//! The include graph ([`graph`]) is cached per file and shared with `lsc check`. The project
+//! of a file is the folder of its `leekscript.toml`, else its version-control root, else
+//! the workspace folder holding it. When several roots include a file, hover, completion and
+//! navigation use the largest program unless the user chose a root
+//! (`leekscript.server.setProgramRoot`); `leekscript/programInfo` tells the editor which.
 
 pub mod actions;
 pub mod cost;
@@ -34,6 +40,7 @@ pub mod doxygen;
 pub mod edit;
 pub mod features;
 pub mod gamedata;
+pub mod graph;
 pub mod index;
 pub mod inlay;
 pub mod lens;

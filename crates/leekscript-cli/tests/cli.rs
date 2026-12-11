@@ -50,6 +50,48 @@ fn check_reports_diagnostics_with_includes() {
 }
 
 #[test]
+fn check_a_file_through_the_programs_including_it() {
+    let dir = folder("roots");
+    for (rel, text) in [
+        (
+            "main.ls",
+            "include(\"core/core.ls\")\ninclude(\"search/brain.ls\")\n",
+        ),
+        ("core/core.ls", "include(\"item.ls\")\n"),
+        ("core/item.ls", "class Item { integer cost = 1 }\n"),
+        (
+            "search/brain.ls",
+            "function best(Array<Item> items) -> Item? {\n\tItem? b = null\n\tfor (Item it in items) { b = it }\n\treturn b\n}\n",
+        ),
+        ("preview.ls", "include(\"search/brain.ls\")\n"),
+    ] {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+    // brain.ls alone does not know Item: `Item? b` does not parse.
+    let alone = lsc(&dir, &["check", "--standalone", "search/brain.ls"]);
+    assert_eq!(alone.status.code(), Some(1), "{}", stdout(&alone));
+    // Through main.ls it does; preview.ls (which does not include item.ls) also includes it.
+    let out = lsc(&dir, &["check", "search/brain.ls", "--root", "main.ls"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        err.contains("checked as part of the program main.ls"),
+        "{err}"
+    );
+    let both = lsc(&dir, &["check", "search/brain.ls"]);
+    let err = String::from_utf8_lossy(&both.stderr).into_owned();
+    assert!(err.contains("2 program(s) checked"), "{err}");
+    assert!(err.contains("preview.ls"), "{err}");
+    // The folder: its programs are main.ls and preview.ls.
+    let out = lsc(&dir, &["check", "search"]);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(err.contains("2 program(s) checked"), "{err}");
+    std::fs::remove_dir_all(&dir).expect("clean");
+}
+
+#[test]
 fn fmt_check_and_write() {
     let dir = folder("fmt");
     std::fs::write(dir.join("a.leek"), "var a=1\nif(a){return a}\n").unwrap();

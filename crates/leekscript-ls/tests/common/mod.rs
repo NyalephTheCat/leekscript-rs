@@ -28,6 +28,17 @@ impl Session {
     /// Writes `files` (relative path, text) into a fresh folder named after `name`, starts
     /// the server with `options` as initialization options and opens every `.ls` file.
     pub fn start(name: &str, files: &[(&str, &str)], options: Value) -> Session {
+        let s = Session::start_closed(name, files, options);
+        for (rel, _) in files {
+            if rel.ends_with(".ls") {
+                s.open(rel);
+            }
+        }
+        s
+    }
+
+    /// Like [`Session::start`], opening no file.
+    pub fn start_closed(name: &str, files: &[(&str, &str)], options: Value) -> Session {
         let dir = std::env::temp_dir().join(format!("leekscript-ls-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -53,12 +64,31 @@ impl Session {
         });
         assert!(init["capabilities"].is_object(), "{init}");
         s.send(notification::<notif::Initialized>(InitializedParams {}));
-        for (rel, _) in files {
-            if rel.ends_with(".ls") {
-                s.open(rel);
+        s
+    }
+
+    /// Sends a request by method name and waits for its result (`{"error": message}` on
+    /// error).
+    pub fn raw_request(&mut self, method: &str, params: Value) -> Value {
+        self.next += 1;
+        let id = self.next;
+        self.send(Message::Request(lsp_server::Request::new(
+            id.into(),
+            method.to_string(),
+            params,
+        )));
+        loop {
+            match self.conn.receiver.recv().unwrap() {
+                Message::Response(r) if r.id == id.into() => {
+                    if let Some(e) = r.error {
+                        return json!({ "error": e.message });
+                    }
+                    return r.result.unwrap_or(Value::Null);
+                }
+                Message::Notification(n) => self.notes.push(n),
+                _ => {}
             }
         }
-        s
     }
 
     /// Sends a message.
@@ -139,12 +169,15 @@ impl Session {
     /// The latest diagnostics published for a file.
     pub fn diagnostics(&mut self, rel: &str) -> Vec<Diagnostic> {
         let uri = self.uri(rel);
-        // A request round trip guarantees the analysis has run and been published.
-        self.request::<req::DocumentSymbolRequest>(DocumentSymbolParams {
-            text_document: TextDocumentIdentifier { uri: uri.clone() },
-            work_done_progress_params: Default::default(),
-            partial_result_params: Default::default(),
-        });
+        // Two request round trips guarantee the analysis has run (before the first answer)
+        // and its diagnostics have been published (after it, so before the second answer).
+        for _ in 0..2 {
+            self.request::<req::DocumentSymbolRequest>(DocumentSymbolParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            });
+        }
         let mut out = None;
         for n in &self.notes {
             if n.method == "textDocument/publishDiagnostics" {

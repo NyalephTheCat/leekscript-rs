@@ -132,15 +132,9 @@ pub fn diagnostics(ws: &Workspace, roots: &[PathBuf]) -> Vec<(PathBuf, Vec<lsp::
     for path in files {
         let mut seen = HashSet::new();
         let mut diags = Vec::new();
-        let mut entries: Vec<&Entry> = ws
-            .programs
-            .values()
-            .filter(|e| e.prog.file_index(&path).is_some())
-            .collect();
-        entries.sort_by(|a, b| a.prog.root.cmp(&b.prog.root));
-        for e in entries {
+        let entries = ws.entries_of(&path);
+        for &(e, fi) in &entries {
             let p = &e.prog;
-            let fi = p.file_index(&path).unwrap_or(0);
             for d in p.diagnostics.iter().filter(|d| d.file == fi) {
                 let f = &p.files[fi];
                 let mut end = d.end;
@@ -180,13 +174,10 @@ pub fn diagnostics(ws: &Workspace, roots: &[PathBuf]) -> Vec<(PathBuf, Vec<lsp::
         // The editor's own diagnostics: unused things only when every program containing
         // the file reports them.
         if ws.settings.extra_diagnostics {
-            let mut owners = Vec::new();
-            for (root, e) in &ws.programs {
-                if let Some(fi) = e.prog.file_index(&path) {
-                    owners.push((root, e, fi));
-                }
-            }
-            owners.sort_by(|a, b| a.0.cmp(b.0));
+            let owners: Vec<(&PathBuf, &Entry, usize)> = entries
+                .iter()
+                .map(|&(e, fi)| (&e.prog.root, e, fi))
+                .collect();
             let mut per: Vec<Vec<crate::lints::Lint>> = Vec::new();
             for (root, e, fi) in &owners {
                 let all = lints_by

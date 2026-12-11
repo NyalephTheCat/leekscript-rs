@@ -66,12 +66,15 @@ impl Client {
 
     /// Waits for the diagnostics of `uri` (the latest published).
     fn diagnostics(&mut self, uri: &Uri) -> Vec<Diagnostic> {
-        // A request round trip guarantees the analysis has run and been published.
-        self.request::<req::DocumentSymbolRequest>(DocumentSymbolParams {
-            text_document: TextDocumentIdentifier { uri: uri.clone() },
-            work_done_progress_params: Default::default(),
-            partial_result_params: Default::default(),
-        });
+        // Two request round trips guarantee the analysis has run (before the first answer)
+        // and its diagnostics have been published (after it, so before the second answer).
+        for _ in 0..2 {
+            self.request::<req::DocumentSymbolRequest>(DocumentSymbolParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            });
+        }
         let mut out = None;
         for n in &self.notes {
             if n.method == "textDocument/publishDiagnostics" {

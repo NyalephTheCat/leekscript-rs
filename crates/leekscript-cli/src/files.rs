@@ -9,7 +9,8 @@ use leekscript_syntax::{Version, resolve_relative};
 /// Extensions of LeekScript files.
 pub const EXTENSIONS: [&str; 2] = ["leek", "ls"];
 
-/// The project of a file: root folder (where `leekscript.toml` is, else the file's folder),
+/// The project of a file: root folder (where `leekscript.toml` is, else the version-control
+/// root, else the current folder when it holds the file, else the file's folder),
 /// configuration and host manifest.
 pub struct Project {
     /// Root folder: program and include names are relative to it.
@@ -26,14 +27,19 @@ impl Project {
         let path = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let (root, config) = match ProjectConfig::discover_checked(&path) {
             Some((root, config)) => (root, config?),
+            // As the language server: the version-control root, else the current folder
+            // (the workspace) when it holds the path, else the path's folder.
             None => {
-                let dir = if path.is_dir() {
-                    path.clone()
-                } else {
-                    path.parent()
-                        .map_or_else(|| path.clone(), Path::to_path_buf)
-                };
-                (dir, ProjectConfig::default())
+                let home = std::env::var_os("HOME").map(PathBuf::from);
+                let cwd: Vec<PathBuf> = std::env::current_dir()
+                    .and_then(std::fs::canonicalize)
+                    .into_iter()
+                    .filter(|d| d.parent().is_some() && Some(d) != home.as_ref())
+                    .collect();
+                (
+                    leekscript_ls::graph::default_root(&path, &cwd),
+                    ProjectConfig::default(),
+                )
             }
         };
         let manifest = project::resolve_manifest(manifest, Some(&root), Some(&config))

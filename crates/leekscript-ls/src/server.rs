@@ -66,6 +66,7 @@ pub fn capabilities() -> lsp::ServerCapabilities {
                 LOAD_PROFILE.into(),
                 CLEAR_PROFILES.into(),
                 DESCRIBE_ERROR.into(),
+                SET_PROGRAM_ROOT.into(),
             ],
             work_done_progress_options: Default::default(),
         }),
@@ -162,6 +163,9 @@ pub fn run(connection: Connection) -> Result<()> {
             .and_then(|i| i.refresh_support)
             .unwrap_or(false),
         lens_refresh_due: false,
+        last_diagnostics: std::collections::HashMap::new(),
+        to_publish: BTreeSet::new(),
+        timing: std::env::var_os("LEEKSCRIPT_LS_TIMING").is_some(),
     };
     server.init(&params);
     server.main_loop()
@@ -182,6 +186,12 @@ struct Server<'c> {
     lens_refresh: bool,
     /// Code lenses changed (a profile was loaded): ask the client to refresh them.
     lens_refresh_due: bool,
+    /// Roots of the programs analysed whose diagnostics are not published yet.
+    to_publish: BTreeSet<PathBuf>,
+    /// The diagnostics last published for each file (unchanged ones are not sent again).
+    last_diagnostics: std::collections::HashMap<PathBuf, Vec<lsp::Diagnostic>>,
+    /// Log the time each analysis takes to standard error (`LEEKSCRIPT_LS_TIMING` set).
+    timing: bool,
 }
 
 /// Server command: loads a profile (`lsc run --profile-out`, or a `lab profile --out` report)
@@ -193,6 +203,13 @@ pub const LOAD_PROFILE: &str = "leekscript.server.loadProfile";
 pub const DESCRIBE_ERROR: &str = "leekscript.server.describeError";
 /// Server command: forgets the loaded profiles.
 pub const CLEAR_PROFILES: &str = "leekscript.server.clearProfiles";
+/// Server command: the program root to analyse a file with when several roots include it;
+/// arguments: the file's URI and the root's URI (`null`: back to the largest program).
+pub const SET_PROGRAM_ROOT: &str = "leekscript.server.setProgramRoot";
+/// Server request: the program of a file (`{ uri }`): its project, its roots (the largest
+/// first, with their number of files), the files including it directly, the root in use and
+/// the one the user chose.
+pub const PROGRAM_INFO: &str = "leekscript/programInfo";
 
 fn params<P: DeserializeOwned>(v: Value) -> Result<P> {
     Ok(serde_json::from_value(v)?)
@@ -214,6 +231,21 @@ impl Server<'_> {
         if let Some(o) = &p.initialization_options {
             let base = self.ws.folders.first().cloned();
             self.ws.settings.apply(o, base.as_deref());
+            // `programRoots`: { file URI: root URI }, the roots the user chose.
+            if let Some(m) = o.get("programRoots").and_then(Value::as_object) {
+                for (file, root) in m {
+                    let (Some(f), Some(r)) = (
+                        file.parse().ok().as_ref().and_then(uri_to_path),
+                        root.as_str()
+                            .and_then(|r| r.parse().ok())
+                            .as_ref()
+                            .and_then(uri_to_path),
+                    ) else {
+                        continue;
+                    };
+                    self.ws.pins.insert(f, r);
+                }
+            }
         }
     }
 
@@ -232,6 +264,18 @@ impl Server<'_> {
                 }
             }
             self.safe_flush()?;
+            self.safe_publish()?;
+        }
+    }
+
+    /// [`Server::publish`], surviving a panic.
+    fn safe_publish(&mut self) -> Result<()> {
+        match self.guarded("diagnostics", |s| s.publish())? {
+            Ok(r) => r,
+            Err(_) => {
+                self.to_publish.clear();
+                Ok(())
+            }
         }
     }
 
@@ -284,6 +328,8 @@ impl Server<'_> {
                     Err(e) => Response::new_err(id, ErrorCode::InternalError as i32, e),
                 };
                 self.conn.sender.send(Message::Response(resp))?;
+                // The diagnostics of what the request analysed, once it is answered.
+                self.safe_publish()?;
                 if std::mem::take(&mut self.lens_refresh_due) && self.lens_refresh {
                     self.next_request += 1;
                     let id = RequestId::from(format!("leekscript-{}", self.next_request));
@@ -357,6 +403,8 @@ impl Server<'_> {
                 for c in p.changes {
                     if let Some(path) = uri_to_path(&c.uri) {
                         if is_source(&path) {
+                            let listing = c.typ != lsp::FileChangeType::CHANGED;
+                            self.ws.graph.changed(&path, listing);
                             self.dirty.insert(path);
                         } else {
                             config = true;
@@ -382,6 +430,7 @@ impl Server<'_> {
             .collect();
         self.ws.programs.clear();
         self.ws.last_good.clear();
+        self.ws.graph.clear();
         self.dirty.extend(files);
     }
 
@@ -390,6 +439,7 @@ impl Server<'_> {
         if self.dirty.is_empty() {
             return Ok(());
         }
+        let started = std::time::Instant::now();
         let dirty = std::mem::take(&mut self.dirty);
         let mut roots = Vec::new();
         for f in &dirty {
@@ -404,16 +454,72 @@ impl Server<'_> {
                 continue;
             }
             if !f.exists() && !self.ws.docs.contains_key(f) {
+                // Deleted: its own program goes, the programs including it report it missing.
                 self.ws.programs.remove(f);
+                self.ws.last_good.remove(f);
+                let including: Vec<PathBuf> = self
+                    .ws
+                    .programs
+                    .iter()
+                    .filter(|(_, e)| e.prog.file_index(f).is_some())
+                    .map(|(r, _)| r.clone())
+                    .collect();
+                for r in including {
+                    roots.extend(self.ws.analyze(&r));
+                }
                 continue;
             }
             roots.extend(self.ws.analyze(f));
         }
+        // Open files left out of every program (an include of them was removed): their own.
+        let orphans: Vec<PathBuf> = self
+            .ws
+            .docs
+            .keys()
+            .filter(|d| {
+                is_source(d)
+                    && !self
+                        .ws
+                        .programs
+                        .values()
+                        .any(|e| e.prog.file_index(d).is_some())
+            })
+            .cloned()
+            .collect();
+        for d in orphans {
+            roots.extend(self.ws.analyze(&d));
+        }
         roots.sort();
         roots.dedup();
+        if self.timing {
+            eprintln!(
+                "leekscript-ls: {} program(s) analysed in {:?}",
+                roots.len(),
+                started.elapsed()
+            );
+        }
+        self.to_publish.extend(roots);
+        Ok(())
+    }
+
+    /// Publishes the diagnostics of the programs analysed since the last call (after the
+    /// pending requests are answered: the editor's own diagnostics take a while on large
+    /// programs).
+    fn publish(&mut self) -> Result<()> {
+        if self.to_publish.is_empty() {
+            return Ok(());
+        }
+        let started = std::time::Instant::now();
+        let roots: Vec<PathBuf> = std::mem::take(&mut self.to_publish).into_iter().collect();
         let mut now = BTreeSet::new();
+        let mut sent = 0;
         for (path, diags) in features::diagnostics(&self.ws, &roots) {
             now.insert(path.clone());
+            if self.last_diagnostics.get(&path) == Some(&diags) {
+                continue;
+            }
+            sent += 1;
+            self.last_diagnostics.insert(path.clone(), diags.clone());
             self.notify::<notif::PublishDiagnostics>(lsp::PublishDiagnosticsParams {
                 uri: path_to_uri(&path),
                 diagnostics: diags,
@@ -436,6 +542,7 @@ impl Server<'_> {
             .collect();
         for p in stale {
             self.published.remove(&p);
+            self.last_diagnostics.remove(&p);
             self.notify::<notif::PublishDiagnostics>(lsp::PublishDiagnosticsParams {
                 uri: path_to_uri(&p),
                 diagnostics: Vec::new(),
@@ -448,6 +555,13 @@ impl Server<'_> {
                 typ: lsp::MessageType::WARNING,
                 message: m,
             })?;
+        }
+        if self.timing {
+            eprintln!(
+                "leekscript-ls: diagnostics of {} program(s) in {:?} ({sent} file(s) sent)",
+                roots.len(),
+                started.elapsed()
+            );
         }
         Ok(())
     }
@@ -597,6 +711,24 @@ impl Server<'_> {
                         ws.profiles.insert(0, profile);
                     }
                     CLEAR_PROFILES => ws.profiles.clear(),
+                    SET_PROGRAM_ROOT => {
+                        let uri = |i: usize| {
+                            p.arguments
+                                .get(i)
+                                .and_then(Value::as_str)
+                                .and_then(|u| u.parse::<lsp::Uri>().ok())
+                                .as_ref()
+                                .and_then(uri_to_path)
+                        };
+                        let file = uri(0).ok_or("missing file")?;
+                        match uri(1) {
+                            Some(root) => ws.pins.insert(file.clone(), root),
+                            None => ws.pins.remove(&file),
+                        };
+                        // Its diagnostics now come from the chosen program only.
+                        self.dirty.insert(file);
+                        return Ok(Value::Null);
+                    }
                     DESCRIBE_ERROR => {
                         let n = p
                             .arguments
@@ -683,6 +815,28 @@ impl Server<'_> {
             req::CallHierarchyOutgoingCalls::METHOD => {
                 let p: lsp::CallHierarchyOutgoingCallsParams = params(r.params).map_err(err)?;
                 json(to(crate::nav::outgoing_calls(ws, &p.item)))
+            }
+            PROGRAM_INFO => {
+                let uri: lsp::Uri = r
+                    .params
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .and_then(|u| u.parse().ok())
+                    .ok_or("missing uri")?;
+                let path = path_of(&uri)?;
+                let info = ws.program_info(&path);
+                let uri_of = |p: &PathBuf| path_to_uri(p).as_str().to_string();
+                Ok(serde_json::json!({
+                    "project": uri_of(&info.project),
+                    "truncated": info.truncated,
+                    "roots": info.roots.roots.iter().zip(&info.roots.sizes).map(|(r, n)| {
+                        serde_json::json!({ "uri": uri_of(r), "files": n })
+                    }).collect::<Vec<_>>(),
+                    "includedBy": info.roots.includers.iter().map(uri_of).collect::<Vec<_>>(),
+                    "standalone": info.roots.standalone(),
+                    "active": info.active.as_ref().map(uri_of),
+                    "pinned": info.pinned.as_ref().map(uri_of),
+                }))
             }
             other => Err(format!("unsupported request {other}")),
         }
