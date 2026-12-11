@@ -2,7 +2,8 @@
 
 Syntax highlighting for LeekScript (`.leek`, `.ls`) and a client for the leekscript-rs language
 server (`lsc lsp`): diagnostics, hover, go to definition, references, completion, signature help,
-symbols, semantic tokens, rename and formatting.
+symbols, semantic tokens, rename, formatting and inlay hints (inferred types, parameter names,
+return types).
 
 Doxygen documentation comments (`/** … */`, `///`, `///<`) are highlighted (`@brief`, `@param name`,
 `@return`, `@note`, `@code … @endcode`, …) and shown as formatted Markdown in hovers, signature
@@ -26,6 +27,10 @@ Without it the extension still highlights syntax but reports that the server cou
 | `leekscript.manifestPath` | `null` | Host manifest JSON (functions and constants of the host, e.g. the Leek Wars fight functions). Relative paths resolve against the workspace folder. When unset, the server uses `manifest` in `leekscript.toml`, then `.leekscript/manifest.json` in the project root. |
 | `leekscript.version` | `4` | Language version (1 to 5) for files without a `// @version:N` pragma. |
 | `leekscript.strict` | `false` | Strict mode for files without a `// @strict` pragma. |
+| `leekscript.inlayHints.variableTypes.enabled` | `true` | Inferred types after `var` names and loop variables. |
+| `leekscript.inlayHints.parameterNames.enabled` | `true` | Parameter names before call arguments. |
+| `leekscript.inlayHints.parameterNames.suppressWhenArgumentMatchesName` | `true` | Hide the name when the argument already says it (`move(cell)`). |
+| `leekscript.inlayHints.returnTypes.enabled` | `true` | Inferred return types of functions and lambdas without a declared one. |
 | `leekscript.trace.server` | `"off"` | Log the LSP traffic in the "LeekScript" output channel (`messages`, `verbose`). |
 
 The command **LeekScript: Restart Language Server** restarts the server, for example after

@@ -59,6 +59,7 @@ async function startClient(): Promise<void> {
       manifestPath: resolveManifestPath(config.get<string | null>("manifestPath") ?? null),
       version: config.get<number>("version", 4),
       strict: config.get<boolean>("strict", false),
+      inlayHints: config.get("inlayHints"),
     },
     synchronize: {
       configurationSection: SECTION,

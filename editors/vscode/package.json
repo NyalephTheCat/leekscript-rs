@@ -2,7 +2,7 @@
   "name": "leekscript",
   "displayName": "LeekScript",
   "description": "LeekScript language support (syntax highlighting and the leekscript-rs language server).",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "publisher": "nyaleph",
   "private": true,
   "license": "MIT OR Apache-2.0",
@@ -102,6 +102,30 @@
           "type": "boolean",
           "default": false,
           "markdownDescription": "Default strict mode for files without a `// @strict` pragma.",
+          "scope": "resource"
+        },
+        "leekscript.inlayHints.variableTypes.enabled": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Show the inferred type after the name of `var` declarations (`var x: integer = 1`) and `var` loop variables.",
+          "scope": "resource"
+        },
+        "leekscript.inlayHints.parameterNames.enabled": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Show parameter names before the arguments of calls to user functions, methods, constructors and host functions.",
+          "scope": "resource"
+        },
+        "leekscript.inlayHints.parameterNames.suppressWhenArgumentMatchesName": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Hide the parameter name when the argument already names it (`move(cell)` for a parameter `cell`, `fromCell`, `cells`).",
+          "scope": "resource"
+        },
+        "leekscript.inlayHints.returnTypes.enabled": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Show the inferred return type of functions, methods and lambdas without a declared one.",
           "scope": "resource"
         },
         "leekscript.trace.server": {
