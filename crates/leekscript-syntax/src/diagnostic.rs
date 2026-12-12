@@ -167,6 +167,20 @@ pub enum ErrorCode {
     EndOfInstructionExpected,
     /// `END_OF_SCRIPT_UNEXPECTED`.
     EndOfScriptUnexpected,
+    /// `ENUM_DUPLICATE_VALUE`: two constants of a v5 enum have the same value (v5).
+    EnumDuplicateValue,
+    /// `ENUM_INVALID_VALUE`: a v5 enum value that is not an integer or string literal (v5).
+    EnumInvalidValue,
+    /// `ENUM_MIXED_VALUES`: integer and string values mixed in a v5 enum (v5).
+    EnumMixedValues,
+    /// `ENUM_NOT_EXHAUSTIVE`: a `match` / `switch` over a v5 enum forgets constants (v5).
+    EnumNotExhaustive,
+    /// `ENUM_RESTRICTED`: a field, constructor, `new` or `extends` on a v5 enum (v5).
+    EnumRestricted,
+    /// `ENUM_TYPE_MISMATCH`: a v5 enum mixed with its base type or another enum (v5).
+    EnumTypeMismatch,
+    /// `ENUM_UNKNOWN_VALUE`: a method of a v5 enum called on a value that is no constant (v5).
+    EnumUnknownValue,
     /// `EXTENDS_LOOP`.
     ExtendsLoop,
     /// `FIELD_ALREADY_EXISTS`.
@@ -436,6 +450,13 @@ impl ErrorCode {
         Self::EndOfClassExpected,
         Self::EndOfInstructionExpected,
         Self::EndOfScriptUnexpected,
+        Self::EnumDuplicateValue,
+        Self::EnumInvalidValue,
+        Self::EnumMixedValues,
+        Self::EnumNotExhaustive,
+        Self::EnumRestricted,
+        Self::EnumTypeMismatch,
+        Self::EnumUnknownValue,
         Self::ExtendsLoop,
         Self::FieldAlreadyExists,
         Self::FieldMayNotExist,
@@ -599,6 +620,13 @@ impl ErrorCode {
             Self::EndOfClassExpected => "END_OF_CLASS_EXPECTED",
             Self::EndOfInstructionExpected => "END_OF_INSTRUCTION_EXPECTED",
             Self::EndOfScriptUnexpected => "END_OF_SCRIPT_UNEXPECTED",
+            Self::EnumDuplicateValue => "ENUM_DUPLICATE_VALUE",
+            Self::EnumInvalidValue => "ENUM_INVALID_VALUE",
+            Self::EnumMixedValues => "ENUM_MIXED_VALUES",
+            Self::EnumNotExhaustive => "ENUM_NOT_EXHAUSTIVE",
+            Self::EnumRestricted => "ENUM_RESTRICTED",
+            Self::EnumTypeMismatch => "ENUM_TYPE_MISMATCH",
+            Self::EnumUnknownValue => "ENUM_UNKNOWN_VALUE",
             Self::ExtendsLoop => "EXTENDS_LOOP",
             Self::FieldAlreadyExists => "FIELD_ALREADY_EXISTS",
             Self::FieldMayNotExist => "FIELD_MAY_NOT_EXIST",
@@ -748,6 +776,13 @@ impl ErrorCode {
             Self::EndOfClassExpected => Some(44),
             Self::EndOfInstructionExpected => Some(11),
             Self::EndOfScriptUnexpected => Some(10),
+            Self::EnumDuplicateValue => Some(188),
+            Self::EnumInvalidValue => Some(186),
+            Self::EnumMixedValues => Some(187),
+            Self::EnumNotExhaustive => Some(189),
+            Self::EnumRestricted => Some(190),
+            Self::EnumTypeMismatch => Some(191),
+            Self::EnumUnknownValue => Some(192),
             Self::FunctionNameExpected => Some(6),
             Self::FunctionNameUnavailable => Some(1),
             Self::FunctionOnlyInMainBlock => Some(19),

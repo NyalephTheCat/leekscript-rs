@@ -226,8 +226,8 @@ pub fn to_big(ctx: &mut Ctx, v: &Value) -> Result<BigInt, RuntimeError> {
     let b = to_big_uncharged(v)?;
     if !matches!(v, Value::Big(_)) {
         // Oracle: converting a non-big operand creates a big integer, charged like any
-        // creation (`5L + 5` costs 4 more than `5L + 5L` minus a literal).
-        ctx.charge(4 + crate::render::java_bit_length(&b) as i64 / 1000)?;
+        // creation (bigops::CREATION_COST, LeekScript bcc97d9).
+        ctx.charge(crate::bigops::CREATION_COST)?;
     }
     Ok(b)
 }

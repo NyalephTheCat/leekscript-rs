@@ -794,6 +794,19 @@ impl<'a> Layout<'a> {
         let close = self.matching_close();
         self.brace_contents(close, |f| {
             let mut first = true;
+            // v5 enum constants: on their own line, the members on the following lines (a
+            // line break ends the constants).
+            if let Some(last) = c.enum_constants.as_ref().and_then(|cs| cs.last()) {
+                f.line_before(f.next_start(), true);
+                first = false;
+                f.tokens_until(last.span.end as usize);
+                if f.peek()
+                    .is_some_and(|t| matches!(t.kind, TokenKind::Comma | TokenKind::Semi))
+                {
+                    f.tok(Sep::None);
+                }
+                f.trailing_comments();
+            }
             for m in &c.members {
                 let start = m.span.start as usize;
                 f.line_before(f.next_start().min(start), first);

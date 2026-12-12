@@ -14,8 +14,8 @@ method: `code` = all, `code_v4` = v4 only, `code_v4_` = v4 and later, `code_v1_4
 | `ops` | the exact operation count |
 | `almost` | a number within a tolerance |
 
-At commit `87f304f` (the one the official fight generator pins, decision L-002): 6,952 cases
-(797 non-literal ones skipped). The output (`conformance/cases.json`) is local and never committed (decision D-004:
+At commit `bcc97d9` (the one the official fight generator pins, decision L-002): 7,187 cases
+(non-literal ones skipped). The output (`conformance/cases.json`) is local and never committed (decision D-004:
 upstream material is fetched, not redistributed).
 
 ## Java oracle
@@ -37,11 +37,11 @@ agree / runs compared), at commit time:
 
 | version | outcome | diagnostic codes | + positions | + parameters | ops (successful runs) | log |
 |---|---|---|---|---|---|---|
-| v1 | 99.96% | 99.36% | 98.64% | 97.87% | 100% | 100% |
-| v2 | 99.94% | 98.73% | 98.21% | 97.24% | 100% | 100% |
-| v3 | 99.94% | 98.79% | 98.31% | 97.41% | 100% | 100% |
-| v4 | 99.96% | 98.91% | 98.59% | 97.41% | 99.87% | 99.98% |
-| v5 | 99.98% | 98.76% | 98.41% | 97.04% | 99.87% | 100% |
+| v1 | 99.96% | 99.36% | 98.64% | 97.88% | 99.96% | 100% |
+| v2 | 99.94% | 98.73% | 98.22% | 97.25% | 100% | 99.97% |
+| v3 | 99.94% | 98.76% | 98.29% | 97.39% | 100% | 99.97% |
+| v4 | 99.96% | 98.88% | 98.56% | 97.39% | 99.87% | 99.96% |
+| v5 | 99.98% | 98.71% | 98.17% | 96.49% | 99.86% | 99.98% |
 
 Known differences: the last bit of `pow` (and the other functions HotSpot computes with CPU
 stubs, stdlib §3 "Precision"); the v1 element alias above; secondary diagnostics the official

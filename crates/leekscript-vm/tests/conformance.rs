@@ -23,7 +23,9 @@
 //!
 //! Environment: `CONFORMANCE_DUMP=<file>` writes every mismatch as JSON Lines (with the
 //! oracle's response), and the oracle disagreements to `<file>.<aspect>`;
-//! `CONFORMANCE_FILTER=<substring>` restricts the run to matching case ids.
+//! `CONFORMANCE_FILTER=<substring>` restricts the run to matching case ids;
+//! `CONFORMANCE_CASES=<file>` and `CONFORMANCE_ORACLE=<file>` read other cases and oracle
+//! responses (probe sets: the minimum rates are then not asserted).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -396,20 +398,24 @@ fn kind_of(expect: &Value) -> &'static str {
 
 fn run_all() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let Ok(text) = std::fs::read_to_string(root.join("conformance/cases.json")) else {
+    let cases_path = std::env::var("CONFORMANCE_CASES")
+        .map_or_else(|_| root.join("conformance/cases.json"), PathBuf::from);
+    let oracle_path = std::env::var("CONFORMANCE_ORACLE")
+        .map_or_else(|_| root.join("conformance/oracle.jsonl"), PathBuf::from);
+    let custom = std::env::var("CONFORMANCE_CASES").is_ok();
+    let Ok(text) = std::fs::read_to_string(&cases_path) else {
         eprintln!("conformance: conformance/cases.json not found, skipping");
         return;
     };
     let cases: Vec<Value> = serde_json::from_str(&text).expect("valid cases.json");
-    let oracle: HashMap<String, Value> =
-        std::fs::read_to_string(root.join("conformance/oracle.jsonl"))
-            .map(|t| {
-                t.lines()
-                    .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-                    .filter_map(|v| Some((v["id"].as_str()?.to_string(), v)))
-                    .collect()
-            })
-            .unwrap_or_default();
+    let oracle: HashMap<String, Value> = std::fs::read_to_string(&oracle_path)
+        .map(|t| {
+            t.lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .filter_map(|v| Some((v["id"].as_str()?.to_string(), v)))
+                .collect()
+        })
+        .unwrap_or_default();
     let filter = std::env::var("CONFORMANCE_FILTER").ok();
     let dump = std::env::var("CONFORMANCE_DUMP").ok();
     let mut dump_lines = String::new();
@@ -553,7 +559,7 @@ fn run_all() {
     for (c, n) in cats.iter().take(40) {
         println!("  {n:>5}  {c}");
     }
-    if filter.is_none() {
+    if filter.is_none() && !custom {
         let rate = |v: u32| overall.get(&v).map_or(100.0, Tally::rate);
         for (v, min) in MIN_RATES {
             assert!(rate(v) >= min, "v{v} pass rate regressed: {:.2}%", rate(v));

@@ -435,6 +435,26 @@ pub struct ClassDecl {
     pub extends: Option<Ident>,
     /// Members in order.
     pub members: Vec<ClassMember>,
+    /// v5 `enum Name { A, B = 2 … }`: the constants (`None` for a class).
+    pub enum_constants: Option<Vec<EnumConstant>>,
+}
+
+impl ClassDecl {
+    /// Whether this is a v5 enum declaration.
+    pub fn is_enum(&self) -> bool {
+        self.enum_constants.is_some()
+    }
+}
+
+/// A constant of a v5 enum: `NAME` or `NAME = value`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumConstant {
+    /// Constant name.
+    pub name: Ident,
+    /// Written value (an integer or string literal; checked by the analysis).
+    pub value: Option<Expr>,
+    /// Range of the constant.
+    pub span: Span,
 }
 
 /// A class member.

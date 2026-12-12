@@ -275,6 +275,11 @@ impl<'a, 'p, 'h> Body<'a, 'p, 'h> {
     // -----------------------------------------------------------------------------------------
     // Bookkeeping
 
+    /// The error of an integer division or remainder by zero for the program's version.
+    pub fn division_by_zero(&self) -> RuntimeError {
+        RuntimeError::division_by_zero_in(self.vm.s.ctx.v(5))
+    }
+
     /// Records the error that ends the body (taken by [`Body::take_error`]).
     #[inline]
     pub fn set_error(&mut self, e: RuntimeError) {

@@ -72,11 +72,13 @@ pub(crate) fn long_double_cmp(l: i64, d: f64) -> Ordering {
     }
 }
 
-fn numeric_cmp(a: &Value, b: &Value) -> Ordering {
+/// `exact`: an integer against a real exactly (v5); otherwise as reals (v1–4; oracle,
+/// upstream c0918bf).
+fn numeric_cmp(a: &Value, b: &Value, exact: bool) -> Ordering {
     match (a, b) {
         (Value::Int(x), Value::Int(y)) => x.cmp(y),
-        (Value::Int(x), Value::Real(y)) => long_double_cmp(*x, *y),
-        (Value::Real(x), Value::Int(y)) => long_double_cmp(*y, *x).reverse(),
+        (Value::Int(x), Value::Real(y)) if exact => long_double_cmp(*x, *y),
+        (Value::Real(x), Value::Int(y)) if exact => long_double_cmp(*y, *x).reverse(),
         (Value::Big(x), Value::Big(y)) => x.value.cmp(&y.value),
         (Value::Big(x), Value::Int(y)) => x.value.cmp(&(*y).into()),
         (Value::Int(x), Value::Big(y)) => num_bigint::BigInt::from(*x).cmp(&y.value),
@@ -85,7 +87,7 @@ fn numeric_cmp(a: &Value, b: &Value) -> Ordering {
 }
 
 /// The default sort order (stdlib §1.9): type ids first, then within the type.
-pub fn sort_order(a: &Value, b: &Value) -> Ordering {
+pub fn sort_order(a: &Value, b: &Value, exact: bool) -> Ordering {
     let (ta, tb) = (a.type_id(), b.type_id());
     if ta != tb {
         return ta.cmp(&tb);
@@ -94,13 +96,13 @@ pub fn sort_order(a: &Value, b: &Value) -> Ordering {
         (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
         (Value::Str(x), Value::Str(y)) => x.units().cmp(y.units()),
         (Value::Array(x), Value::Array(y)) => x.len().cmp(&y.len()),
-        _ if a.is_number() => numeric_cmp(a, b),
+        _ if a.is_number() => numeric_cmp(a, b, exact),
         _ => Ordering::Equal,
     }
 }
 
 /// The min/max order (stdlib §1.9), a non-symmetric relation.
-pub fn minmax_cmp(a: &Value, b: &Value) -> i32 {
+pub fn minmax_cmp(a: &Value, b: &Value, exact: bool) -> i32 {
     let ord = |o: Ordering| match o {
         Ordering::Less => -1,
         Ordering::Equal => 0,
@@ -120,7 +122,7 @@ pub fn minmax_cmp(a: &Value, b: &Value) -> i32 {
             _ => -1,
         },
         Value::Int(_) | Value::Real(_) | Value::Big(_) => match b {
-            Value::Int(_) | Value::Real(_) | Value::Big(_) => ord(numeric_cmp(a, b)),
+            Value::Int(_) | Value::Real(_) | Value::Big(_) => ord(numeric_cmp(a, b, exact)),
             Value::Bool(_) | Value::Null => 1,
             _ => -1,
         },
@@ -134,14 +136,14 @@ pub fn minmax_cmp(a: &Value, b: &Value) -> i32 {
 }
 
 /// Minimum (`want = -1`) or maximum (`want = 1`) under the min/max order.
-pub fn pick_minmax(values: &[Value], want: i32) -> Value {
+pub fn pick_minmax(values: &[Value], want: i32, exact: bool) -> Value {
     let mut it = values.iter();
     let Some(first) = it.next() else {
         return Value::Null;
     };
     let mut cur = first.clone();
     for v in it {
-        let c = minmax_cmp(v, &cur);
+        let c = minmax_cmp(v, &cur, exact);
         if (want < 0 && c < 0) || (want > 0 && c > 0) {
             cur = v.clone();
         }
@@ -404,10 +406,11 @@ pub fn sort(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
         return Ok(Value::Null);
     }
     let mut items = a.to_vec();
+    let exact = h.ctx().v(5);
     if order == 1 {
-        sort_values(&mut items, |x, y| Ok(ord_i32(sort_order(y, x))))?;
+        sort_values(&mut items, |x, y| Ok(ord_i32(sort_order(y, x, exact))))?;
     } else {
-        sort_values(&mut items, |x, y| Ok(ord_i32(sort_order(x, y))))?;
+        sort_values(&mut items, |x, y| Ok(ord_i32(sort_order(x, y, exact))))?;
     }
     a.replace_all(items)?;
     Ok(Value::Null)
@@ -438,8 +441,9 @@ pub fn array_sort(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeErro
     };
     let mut items = a.to_vec();
     h.ctx().charge(sort_cost(items.len()))?;
+    let exact = h.ctx().v(5);
     match f {
-        None => sort_values(&mut items, |x, y| Ok(ord_i32(sort_order(x, y))))?,
+        None => sort_values(&mut items, |x, y| Ok(ord_i32(sort_order(x, y, exact))))?,
         Some(f) => sort_values(&mut items, |x, y| {
             let r = h.call(&f, &[x.clone(), y.clone()])?;
             comparator_sign(h.ctx(), &r)
@@ -460,7 +464,13 @@ pub fn search(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
         let Some(start) = int_param(h, args, 2)? else {
             return Ok(Value::Int(0));
         };
-        // Clamped before any narrowing (a start of 2^32 is past the end).
+        // v5: clamped before any narrowing (a start of 2^32 is past the end); up to v4 converted
+        // to int first (oracle, upstream c0918bf).
+        let start = if h.ctx().v(5) {
+            start
+        } else {
+            i64::from(start as i32)
+        };
         let start = start.clamp(0, items.len() as i64) as usize;
         // v5: the same equality as `search(a, v)` (`1 == 1.0`); before, Java `equals`.
         let loose = h.ctx().v(5);
@@ -570,7 +580,7 @@ pub fn array_min(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError
     };
     let items = a.to_vec();
     h.ctx().charge(1 + 2 * items.len() as i64)?;
-    Ok(pick_minmax(&items, -1))
+    Ok(pick_minmax(&items, -1, h.ctx().v(5)))
 }
 
 /// `arrayMax(a)`.
@@ -580,7 +590,7 @@ pub fn array_max(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError
     };
     let items = a.to_vec();
     h.ctx().charge(1 + 2 * items.len() as i64)?;
-    Ok(pick_minmax(&items, 1))
+    Ok(pick_minmax(&items, 1, h.ctx().v(5)))
 }
 
 /// `arraySlice(a, start[, end[, stride]])`: `C(1 + resultSize)`.

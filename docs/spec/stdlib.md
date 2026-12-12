@@ -428,8 +428,8 @@ Versions `(real) → integer`, `(integer) → integer`, `(big) → integer`
 (`LeekFunctions.java:83-86`, `NumberClass.java:148-168`; generator: §1.11)
 * `rand() → real`: one `nextDouble()`, in [0, 1).
 * `randInt(a, b) → integer`: uniform in **[min(a, b), max(a, b))**: `getInt` when both ends fit in
-  32 bits, else `getLong` (`min + trunc(nextDouble() × span)`, LeekScript `87f304f`; before, the
-  bounds were cut to 32 bits). Quirks: `randInt(5, 5)` returns **0** (empty range, no draw); ranges
+  32 bits, else `getLong` (`min + trunc(nextDouble() × span)`) in v5; up to v4 the bounds are cut
+  to 32 bits first (LeekScript `bcc97d9`). Quirks: `randInt(5, 5)` returns **0** (empty range, no draw); ranges
   whose span overflows also return 0.
 * `randReal(a, b) → real`: if a > b the bounds are swapped; result `lo + nextDouble() × (hi − lo)`,
   in [lo, hi). Available v1+ (current name).
@@ -661,8 +661,8 @@ Returns a **sorted copy**; `a` is unchanged (`ArrayLeekValue.java:629-662`).
 `ArrayLeekValue.java:531-564`.
 * 2 arguments: index of the first element **strictly equal** (`===`) to `v`, or **−1**.
   Structural for nested arrays (`search([[1]], [1])` finds it).
-* 3 arguments: scan from `start` clamped to `[0, size]` (before any narrowing: a start of 2³² is
-  past the end) using **native** equality (§1.8) until v4, strict equality in v5 (LeekScript
+* 3 arguments: scan from `start` clamped to `[0, size]` (v5: before any narrowing, a start of 2³²
+  is past the end; up to v4 converted to int first, 2³² is 0) using **native** equality (§1.8) until v4, strict equality in v5 (LeekScript
   `87f304f`); index or −1. Quirk: until v4 the two forms use different equalities (e.g. with 3
   arguments `1` does not match `1.0` and `[1]` matches only the same array). `arrayRemoveAll`
   and `mapRemoveAll` follow the same rule (v5: strict equality).
@@ -1105,10 +1105,8 @@ Builds a JSON tree (`AI.java:2253-2285`) then serialises it compactly (no spaces
   units (keys that render identically collapse, the later one wins) (`MapLeekValue.java:630-646`).
 * plain objects → JSON objects with field names sorted (`ObjectLeekValue.java:568-586`).
 * class instances → every declared field (own class first, then superclasses, in declaration
-  order), unsorted (`AI.java:307-334`), private ones included; until v4 followed by `"id"`, the
-  instance's object number (objects — arrays, maps, sets, intervals, `{}` objects, instances —
-  are numbered from 0 in creation order per AI), unless a field is named `id`; v5: the public
-  fields only, no id (LeekScript `87f304f`, oracle).
+  order), unsorted (`AI.java:307-334`), private ones included until v4; v5: the public fields
+  only. No internal object id in any version (LeekScript `bcc97d9`, oracle).
 * legacy arrays (v1–3): if keys are exactly 0..n−1 in order → JSON array, else JSON object with
   `key.toString()` names in sequence order (`LegacyArrayLeekValue.java:565-589`).
 * real intervals → `{}`. **Open:** sets, integer intervals, functions and classes are handed to
@@ -1167,6 +1165,16 @@ RAM section of the operations document) and compiled code; in Java it decreases 
 host garbage collector frees objects, so the value is **not deterministic** in the reference.
 Max RAM default 12 500 000 units (100 MB). (`SystemClass.java:23-29`, `AI.java:98,105,466-482`)
 
+### 11.5b `getUsedDebug() → integer`, `getMaxDebug() → integer`
+The size of the AI's log so far and its budget (oracle, upstream bcc97d9). Each entry counts
+20 plus its text in UTF-16 units (a logged error or warning: its parameters and its stack
+trace); `getMaxDebug()`
+is 500 000. A console line that overflows the remaining budget is cut and ends with ` [...]`,
+filling it exactly; later entries are dropped and `getUsedDebug() == getMaxDebug()`. Cost 1,
+all versions; the `System.getUsedDebug()` / `System.getMaxDebug()` forms are v5 only (v2–4:
+CLASS_STATIC_MEMBER_DOES_NOT_EXIST). A user function, variable or global with the same name takes priority. In a
+fight the generator reports the budget of the farmer's log (shared by the farmer's entities).
+
 ### 11.6 `getDate() → string`, `getTime() → string`, `getTimestamp() → integer`
 Formatted from the AI's clock date: in a fight, the moment the fight state was created (constant
 during the fight, `gen:state/State.java:186,1853`); otherwise the current time. `getDate` →
@@ -1181,11 +1189,20 @@ with `/`). Used as a function value, they look up the calling LeekScript positio
 (line 0 / `""` if none) (`SystemClass.java:82-102`, `test:TestSystem.java:25-63`).
 
 ### 11.8 `fileRead(path) → string`
-`path` must be a **string literal**; the compiler resolves it like an include (relative to the
-calling file) and embeds the file's raw text, which the call returns unchanged. A non-literal
-path or using `fileRead` as a value is `FILE_PATH_EXPECTED`; a missing file `FILE_NOT_FOUND`;
-an oversized file `FILE_TOO_LARGE` (compile errors) (`SystemClass.java:105-107`,
-`test:TestJSON.java:136-140`). No version gate is registered (tests cover v4+).
+A **string literal** path is resolved by the compiler like an include (relative to the calling
+file) and the file's raw text embedded, which the call returns unchanged; a missing file is
+`FILE_NOT_FOUND`, an oversized one `FILE_TOO_LARGE` (compile errors) (`SystemClass.java:105-107`,
+`test:TestJSON.java:136-140`). Using `fileRead` as a value, or a path whose type cannot be a
+string (`fileRead(12)`), is `FILE_PATH_EXPECTED`. No version gate is registered.
+
+A path computed at run time (LeekScript `bcc97d9`, oracle) is the value's string form, looked up
+relative to the calling file among the owner's files: a new path costs 1 000 operations, then
+the file's length; a path already read is free (cached, failures included). A missing file logs
+the warning FILE_NOT_FOUND(path) once and yields null (the string `"null"` in v1–3); over 64 KB
+for a file or 256 KB in all, FILE_TOO_LARGE likewise. After 100 different paths, one console
+warning ("fileRead / getLoadout : plus de 100 fichiers différents demandés pendant le combat,
+les suivants sont refusés") and null for the following ones. Host functions with a file argument
+(`getLoadout`) read the same way. A snippet has no files (every computed path is missing).
 
 ## 12. Colour functions (`standardClass` "Color")
 
@@ -1297,8 +1314,8 @@ setSize setToArray setUnion · intervalAverage intervalCombine intervalContains
 intervalIntersection intervalIsBounded intervalIsClosed intervalIsEmpty intervalIsLeftBounded
 intervalIsLeftClosed intervalIsRightBounded intervalIsRightClosed intervalMax intervalMin
 intervalSize intervalToArray intervalToSet · clone debug debugC debugE debugW fileRead getDate
-getInstructionsCount getMaxOperations getMaxRAM getOperations getSourceFile getSourceLine
-getTime getTimestamp getUsedRAM jsonDecode jsonEncode typeOf.
+getInstructionsCount getMaxDebug getMaxOperations getMaxRAM getOperations getSourceFile getSourceLine
+getTime getTimestamp getUsedDebug getUsedRAM jsonDecode jsonEncode typeOf.
 
 Registered but absent from the official list (also specified): `trim`, `unknown`, `color`,
 `assocReverse`, the v5 set helpers (`setSum setAverage setMin setMax setEvery setSome setFold

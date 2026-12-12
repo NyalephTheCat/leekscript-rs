@@ -345,9 +345,10 @@ v1: division by a value whose real is 0 logs DIVISION_BY_ZERO and yields null (`
 1. Big operand → big division (truncating).
 2. Otherwise `longint(x) / longint(y)` with Java long division: truncation toward zero;
    `MIN \ -1` = MIN (no trap).
-3. Divisor 0 (integer or big) → **fatal** DIVISION_BY_ZERO without parameters (LeekScript
-   `87f304f` maps Java's arithmetic "by zero" exceptions to it; before, AI_INTERRUPTED). There is no
-   logged DIVISION_BY_ZERO in v2+.
+3. Divisor 0 (integer or big) → **fatal** error without parameters: DIVISION_BY_ZERO in v5,
+   UNKNOWN_ERROR in v1–4 (LeekScript `bcc97d9`, `9889326`: existing AIs keep their behaviour). In
+   v5 it is a Java exception: a call made by dynamic dispatch (`a.m()` on an untyped `a`) that
+   raises it logs it and yields null (§6.5). There is no logged DIVISION_BY_ZERO in v2+.
 4. The big form applies only when an operand is **statically** a big integer (§4.7 rule 3).
 
 ### 4.5 `%` (`AI.java:1839-1854`)
@@ -365,9 +366,11 @@ v1: division by a value whose real is 0 logs DIVISION_BY_ZERO and yields null (`
    an exponent beyond the int range becomes the largest int of the same parity (`(-1L) ** 2³²` = 1,
    `0L ** 2³²` = 0, `2L ** 2³²` is OUT_OF_MEMORY).
 2. Either operand real → `Math.pow(real(x), real(y))`.
-3. Otherwise → `trunc(Math.pow((double) longint(x), (double) longint(y)))`, except that a result
+3. Otherwise → `trunc(Math.pow((double) longint(x), (double) longint(y)))`; in v5 only, a result
    whose magnitude is between 2^53 and 2^63 is computed exactly when it fits in 64 bits
-   (`3 ** 39` = 4052555153018976267; LeekScript `87f304f`). Consequences: overflow **saturates** at
+   (`3 ** 39` = 4052555153018976267 in v5, 4052555153018976256 in v1–4; LeekScript `bcc97d9`).
+   Up to v4 a big-integer exponent beyond the int range is converted to int first
+   (`2L ** 4294967296` = 1). Consequences: overflow **saturates** at
    ±(2^63−1)/−2^63 instead of wrapping (`2 ** 63` = 9223372036854775807); `2 ** -1` = 0; `0 ** 0` = 1; `(-8) ** (1/3)`-like cases follow
    Java `Math.pow` (NaN for negative base with non-integral exponent).
 4. Literal special cases: `null ** null` compiles to 1, `null ** n` to `pow(0, n)`.
@@ -399,8 +402,9 @@ v1: division by a value whose real is 0 logs DIVISION_BY_ZERO and yields null (`
 
 1. Both integers → i64 comparison.
 2. Either is big: if both are "integer-like" (integer, big, boolean) → exact comparison; otherwise
-   compare `real(x)` and `real(y)`. The library's orders (sort, min/max) compare an integer and a
-   real exactly (`compareNumbers`, LeekScript `87f304f`: `9007199254740993 > 9007199254740992.0`).
+   compare `real(x)` and `real(y)`. In v5 the library's orders (sort, min/max) compare an integer
+   and a real exactly (`9007199254740993` after `9007199254740992.0`); up to v4 as doubles
+   (LeekScript `bcc97d9`).
 3. Both numbers → compare as doubles (an i64 beyond 2^53 is rounded first).
 4. Otherwise → compare `real(x)` with `real(y)`. Consequently **strings compare by numeric value
    or by length**, not lexicographically: `"abc" < "abd"` is false (3 < 3), `"b" < "aa"` is true;
@@ -636,7 +640,10 @@ rendering and **never shrinks**:
   and classes are visible everywhere. Name clashes are compile errors (v2–4).
 * `return` from the main block ends the turn's execution; its value is the program result.
   A function without `return` (or with a bare `return`) returns the default value of its declared
-  return type (null if untyped) (`FunctionBlock.java:722-724`).
+  return type (null if untyped) (`FunctionBlock.java:722-724`). A returned value is converted
+  to the declared return type, except in an anonymous function or lambda whose returns are all
+  statically of that type: then none is (calling a typed function element, `t[0](c)`, returns
+  its result as is; LeekScript `bcc97d9`, TestFunction.java:251).
 
 ### 6.2 Conditions and loops
 
@@ -758,7 +765,11 @@ Instances are generated Java classes, one per user class, extending their parent
    implicit call when the body starts with `super(…)` (`ClassDeclarationInstruction.java:906-908`,
    `LeekFunctionCall.java:1420-1431`).
 4. If no arity matches (only reachable dynamically), log UNKNOWN_CONSTRUCTOR(name, n) and return the
-   allocated instance.
+   allocated instance. A constructor body that raises a Java exception (a division by zero up to
+   v4) logs it and the selection goes on with the next lower arity (LeekScript `bcc97d9`, oracle).
+   A null argument for an `integer`, `real` or `boolean` parameter of the selected constructor
+   matches nothing: UNKNOWN_CONSTRUCTOR(name, n) is logged and the instance keeps its field
+   defaults (TestClass.java:800); a literal null passes a container parameter (:802).
 5. Built-in class values construct defaults: `new Integer()` → 0, `new Real()`/`new Number()` → 0.0,
    `new String()` → `""`, `new Boolean()` → false, `new Null()` → null, `new Array()`/`Map`/`Set`/
    `Object` → empty; `Value`, `JSON`, `System`, `Function`, `Class`, `Interval` called as a class
@@ -783,7 +794,10 @@ resolved on the class value.
    conversion; a non-convertible value logs IMPOSSIBLE_CAST and yields null (`AI.java:2461-2508`).
 3. `o.m(args)`: a method with that name and exact argument count is called (visibility checked,
    PRIVATE_METHOD/PROTECTED_METHOD(receiver's class, m) logged); otherwise, if a field `m` exists, its value is executed;
-   otherwise log UNKNOWN_FIELD(object, m), null. On an anonymous object a missing `m` logs
+   otherwise log UNKNOWN_FIELD(object, m), null. A v5 library method called on an untyped
+   receiver is chosen by its arguments too: an `integer` parameter given anything but an
+   integer or null finds no method (`s.charAt(1.5)`: UNKNOWN_FIELD, null; TestMethods.java:299).
+   On an anonymous object a missing `m` logs
    UNKNOWN_METHOD(`Object`, `m(x, …)`) (one `x` per argument) instead (oracle). An error raised
    inside a method body propagates — except, when the receiver's static type is not exactly a
    user class (`var s`, a nullable or container-element receiver), an error the reference raises
@@ -810,6 +824,18 @@ reading a method as a value (`o["m"]`, `o.m`, `C.m`) fails (logged, null) when n
 readable, and otherwise checks the overload chosen at each call (the error names the declaring
 class and the overload `m_<arity>`). Until v4, brackets on a class value read with the class's own
 rights (`A["s"]` reads a private static field).
+
+**Fields masked by Java variables** (v2–4, LeekScript `bcc97d9`, oracle): the generated Java of a
+method names a field `f` and a LeekScript local `x` both by their Java names (`u_x`), so in a
+non-static method (and its anonymous functions and lambdas) a field named `u_<n>` is masked by
+an in-scope local `<n>` (a parameter, a loop variable, a local of the enclosing method):
+`this.u_x`, `u_x` and `this['u_x']` read the local (cost 1); `this.u_x = v`, `u_x = v`,
+`u_x += v` and `u_x++` write it, while `this.u_x += v`, `this.u_x++` and `this['u_x'] = v` write
+the field; `++this.u_x` is CANT_ASSIGN_VALUE. Inside an anonymous function or lambda the Java
+parameters `ai`, `thiz` and `values` mask fields of those names: reading `ai` (or `this.ai`) is a
+fatal UNKNOWN_ERROR except in a comparison (`ai == x` is false) and `typeOf(ai)` (0); `thiz` reads
+null; `values` is UNKNOWN_ERROR. Writing a captured local through a mask, or `ai`, inside an
+anonymous function does not compile (COMPILE_JAVA). Static methods and v5 are not affected.
 
 **Class values**: `C.name`, `C.fields`, `C.staticFields`, `C.methods`, `C.staticMethods` (arrays of
 names), `C.super` (parent class value or null), static fields (visibility-checked like instance
@@ -840,7 +866,8 @@ assignment (`test:TestArray.java:340-361`). Strict mode: same index computation 
 
 **Slices** `a[s:e:k]` (any of the three omissible; v4+) (`ArrayLeekValue.java:823-863`): returns a
 new array.
-1. `k = longint(k)`, absent → 1; `k == 0` → 1.
+1. `k = longint(k)`, absent → 1; `k == 0` → 1. Up to v4 `k` is then converted to int, and one
+   that becomes 0 (2³²) is an UNKNOWN_ERROR (LeekScript `bcc97d9`).
 2. Start: absent → 0 if k > 0 else size − 1; else `integer(s)`, plus size if negative, then clamped
    to ≥ 0 (k > 0) or ≤ size − 1 (k < 0).
 3. End: absent → size if k > 0 else −1; else `integer(e)`, plus size if negative, then clamped to
@@ -897,8 +924,9 @@ then new elements.
 6. **Slicing** `i[s:e:k]` (`IntegerIntervalLeekValue.java:468-502`,
    `RealIntervalLeekValue.java:339-374`): empty interval → `[]`; real interval unbounded → log
    CANNOT_ITERATE_UNBOUNDED_INTERVAL, null; `step = real(k)` (0 → 1); `count = trunc32((to − from) /
-   |step|) + 1` computed in 64 bits (the span `to − from` in the bounds' type; LeekScript `87f304f`,
-   before: 32 bits); s/e are positions in `0..count` (`longint`; negative counts from the end, then
+   |step|) + 1` computed in 64 bits in v5 (the span `to − from` in the bounds' type); up to v4 the
+   count and the positions are ints, so a count beyond 2^31 overflows and the slice is empty
+   (`[1..5000000000][0:2]` = `[]`, LeekScript `bcc97d9`); s/e are positions in `0..count` (`longint`; negative counts from the end, then
    clamped); for
    step ≥ 0 element p is `from + p × step`, for step < 0 it is `to + p × step`; elements are **always
    reals** and the openness of the bounds is ignored (`[1..10][2:4:2]` = `[5.0, 7.0]`,
@@ -1014,7 +1042,8 @@ parameters.
    * `randInt(a, b)`: (lo, hi) = (min(a, b), max(a, b) − 1); when both fit in 32 bits, `getInt(lo,
      hi)`: if `hi − lo + 1 ≤ 0` (i32 arithmetic) return **0**, else `lo + nextInt(hi − lo + 1)`;
      otherwise `getLong(lo, hi)`: 0 if `hi − lo + 1 ≤ 0`, else `lo + trunc(nextDouble × (hi − lo +
-     1))` (LeekScript `87f304f`). So the upper bound is exclusive and `randInt(5, 5)` = 0.
+     1))` (v5). Up to v4 both bounds are first converted to int (32 bits; `randInt(2^32, 2^33)` =
+     0; LeekScript `bcc97d9`). So the upper bound is exclusive and `randInt(5, 5)` = 0.
    * `randReal(a, b)`/`randFloat`: lo + nextDouble × (hi − lo) with lo/hi ordered.
    * `shuffle` (and `arrayRandom`): seed' = `getInt(0, 2^31 − 2)` (one `nextInt(2^31 − 1)`), then Java
      `Collections.shuffle` with a fresh `Random(seed')`: for i from size down to 2, swap elements i−1

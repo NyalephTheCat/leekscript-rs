@@ -71,6 +71,8 @@ pub fn substring(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError
     let Some(len) = int_param(h, args, 2)? else {
         return Ok(Value::from(""));
     };
+    // Oracle (bcc97d9): up to v4 the length is an int (32 bits).
+    let len = if h.ctx().v(5) { len } else { len as i32 as i64 };
     h.ctx().charge(1 + len.max(0) / 10)?;
     if start < 0 || start >= l || len < 0 || start as i128 + len as i128 > l as i128 {
         return Ok(Value::Null);

@@ -90,11 +90,12 @@ pub(crate) extern "C" fn h_fail(b: *mut u8, packed: i64, code: i64) {
             let (file, line) = unpack_line(packed);
             b.line(file, line);
         }
-        b.set_error(if code == 0 {
+        let e = if code == 0 {
             RuntimeError::too_much_operations()
         } else {
-            RuntimeError::division_by_zero()
-        });
+            b.division_by_zero()
+        };
+        b.set_error(e);
     });
 }
 

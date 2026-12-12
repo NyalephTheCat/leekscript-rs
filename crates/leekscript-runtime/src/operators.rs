@@ -257,7 +257,7 @@ pub fn intdiv(ctx: &mut Ctx, x: &Value, y: &Value) -> Result<Value, RuntimeError
     let a = longint(ctx, x)?;
     let b = longint(ctx, y)?;
     if b == 0 {
-        return Err(RuntimeError::division_by_zero());
+        return Err(RuntimeError::division_by_zero_in(ctx.v(5)));
     }
     Ok(Value::Int(a.wrapping_div(b)))
 }
@@ -277,16 +277,31 @@ pub fn rem(ctx: &mut Ctx, x: &Value, y: &Value) -> Result<Value, RuntimeError> {
     let a = longint(ctx, x)?;
     let b = longint(ctx, y)?;
     if b == 0 {
-        return Err(RuntimeError::division_by_zero());
+        return Err(RuntimeError::division_by_zero_in(ctx.v(5)));
     }
     Ok(Value::Int(a.wrapping_rem(b)))
 }
 
 /// `x ** y` (semantics §4.6).
 pub fn pow(ctx: &mut Ctx, x: &Value, y: &Value) -> Result<Value, RuntimeError> {
+    pow_with(ctx, x, y, true)
+}
+
+/// `x ** y`; `int_exponent`: up to v4, a big-integer power converts its exponent to int (the
+/// operator does, the `pow` function does not; oracle bcc97d9).
+pub fn pow_with(
+    ctx: &mut Ctx,
+    x: &Value,
+    y: &Value,
+    int_exponent: bool,
+) -> Result<Value, RuntimeError> {
     if is_big(x) || is_big(y) {
         let base = to_big(ctx, x)?;
-        let e = longint(ctx, y)?;
+        let mut e = longint(ctx, y)?;
+        if !ctx.v(5) && int_exponent {
+            // Oracle (upstream c0918bf): up to v4 the exponent is converted to int.
+            e = i64::from(e as i32);
+        }
         if e < 0 {
             return bigops::make(ctx, BigInt::zero());
         }
@@ -308,6 +323,12 @@ pub fn pow(ctx: &mut Ctx, x: &Value, y: &Value) -> Result<Value, RuntimeError> {
     }
     let a = longint(ctx, x)?;
     let b = longint(ctx, y)?;
+    if !ctx.v(5) {
+        // Oracle (upstream c0918bf): up to v4 the double power, truncated. The double is
+        // the exact power correctly rounded when it fits in 64 bits (as the JVM's `pow`
+        // gives it: `7 ** 22` = 3909821048582988288).
+        return Ok(Value::Int(trunc(long_pow(a, b) as f64)));
+    }
     Ok(Value::Int(long_pow(a, b)))
 }
 
@@ -447,11 +468,11 @@ pub fn compare(ctx: &mut Ctx, x: &Value, y: &Value) -> Result<Option<Ordering>, 
     if (is_big(x) || is_big(y))
         && let (Some(a), Some(b)) = (integer_like(x), integer_like(y))
     {
-        // Oracle: the non-big operand is converted to a big integer (creation `C(4)`):
-        // `5L > 2` costs 4 more than `5L > 2L` minus a literal.
+        // Oracle: the non-big operand is converted to a big integer (a creation,
+        // `bigops::CREATION_COST`).
         for v in [x, y] {
             if !is_big(v) {
-                ctx.charge(4)?;
+                ctx.charge(crate::bigops::CREATION_COST)?;
             }
         }
         bigops::charge_compare(ctx, &a, &b)?;

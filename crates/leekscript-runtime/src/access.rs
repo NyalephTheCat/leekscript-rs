@@ -210,6 +210,14 @@ pub fn slice_indices(
     if k == 0 {
         k = 1;
     }
+    if !h.ctx().v(5) {
+        // Oracle (upstream c0918bf): up to v4 the stride is converted to int, and one that
+        // becomes 0 (2^32) is an unknown error.
+        k = i64::from(k as i32);
+        if k == 0 {
+            return Err(RuntimeError::new(ErrorCode::UnknownError));
+        }
+    }
     let size = size as i64;
     let s = if start.is_null() {
         if k > 0 { 0 } else { size - 1 }
@@ -318,12 +326,25 @@ pub fn interval_slice(
         step = 1.0;
     }
     // 64-bit positions: beyond 2^31 values a 32-bit size would saturate.
-    let count = trunc(span / step.abs()).wrapping_add(1);
+    let v5 = h.ctx().v(5);
+    let count = if v5 {
+        trunc(span / step.abs()).wrapping_add(1)
+    } else {
+        // Oracle (upstream c0918bf): up to v4 the size and positions are ints (a size beyond
+        // 2^31 overflows to a negative one: an empty slice).
+        i64::from(
+            (trunc(span / step.abs()).clamp(i32::MIN as i64, i32::MAX as i64) as i32)
+                .wrapping_add(1),
+        )
+    };
     let clamp_pos = |h: &mut dyn Host, v: &Value, dflt: i64| -> Result<i64, RuntimeError> {
         if v.is_null() {
             return Ok(dflt);
         }
         let mut p = longint(h.ctx(), v)?;
+        if !v5 {
+            p = i64::from(p as i32);
+        }
         if p < 0 {
             p = p.wrapping_add(count);
         }

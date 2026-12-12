@@ -181,11 +181,8 @@ impl Encoder {
                         fields.push((f.name.encode_utf16().collect::<Vec<u16>>(), val));
                     }
                 }
-                // Before v5 the instance's internal id follows, unless a field is named `id`.
-                let id: Vec<u16> = "id".encode_utf16().collect();
-                if !v5 && !fields.iter().any(|(k, _)| *k == id) {
-                    fields.push((id, Value::Int(inst.id)));
-                }
+                // Oracle (upstream c0918bf): the instance's internal id is no longer written, in
+                // any version.
                 self.object(h, fields)?;
             }
             // Spec §10.1: real intervals → `{}`; integer intervals (Open) are treated alike.

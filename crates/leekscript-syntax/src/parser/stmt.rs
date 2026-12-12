@@ -292,6 +292,7 @@ impl Parser<'_> {
                 Keyword::Else => self.parse_else(),
                 Keyword::Switch => self.parse_switch(),
                 Keyword::Class if self.in_main_block() => self.parse_class(Vec::new()),
+                Keyword::Enum if self.enum_starts() => self.parse_enum(Vec::new()),
                 Keyword::Break | Keyword::Continue => self.parse_jump(),
                 Keyword::Function if !self.peek(1).is_op("<") => self.parse_function(Vec::new()),
                 Keyword::Export => self.parse_export(Vec::new()),
@@ -848,12 +849,135 @@ impl Parser<'_> {
             type_params,
             extends,
             members,
+            enum_constants: None,
         };
         self.push_decl(Stmt {
             kind: StmtKind::Class(Box::new(decl)),
             span,
         });
         Ok(())
+    }
+
+    /// A v5 enum declaration starts here (`enum Name`, in the main block).
+    fn enum_starts(&self) -> bool {
+        self.version.at_least(5) && self.in_main_block() && self.peek(1).kind == TokenKind::Ident
+    }
+
+    /// v5 `enum Name { A, B = 2, C [;] members }`: constants separated by commas (a trailing
+    /// comma is allowed), then methods after a `;` or on the following lines.
+    fn parse_enum(&mut self, annotations: Vec<Annotation>) -> PResult<()> {
+        let start = annotations
+            .first()
+            .map(|a| a.span)
+            .unwrap_or(self.cur().span);
+        self.bump();
+        let name = self.bump();
+        if self.is_reserved_token(&name) {
+            self.error_p(
+                ErrorCode::VariableNameUnavailable,
+                name.span,
+                vec![name.text.clone()],
+            );
+        }
+        if self.cur().kind != TokenKind::LBrace {
+            let span = self.cur().span;
+            return Err(self.fatal(ErrorCode::OpeningCurlyBracketExpected, span));
+        }
+        self.bump();
+        let mut constants = Vec::new();
+        let mut members = Vec::new();
+        loop {
+            let t = self.cur().clone();
+            if t.kind == TokenKind::RBrace {
+                self.bump();
+                break;
+            }
+            if t.kind == TokenKind::Eof {
+                let span = self.eof_span();
+                return Err(self.fatal(ErrorCode::EndOfClassExpected, span));
+            }
+            if !self.enum_constant_ahead() {
+                if t.kind == TokenKind::Semi {
+                    self.bump();
+                }
+                self.classes.push(ClassCtx { has_parent: false });
+                let result = self.parse_members();
+                self.classes.pop();
+                members = result?;
+                break;
+            }
+            self.bump();
+            let value = if self.cur().is_op("=") {
+                self.bump();
+                Some(self.read_expr(ExprFlags::default())?)
+            } else {
+                None
+            };
+            constants.push(EnumConstant {
+                name: Ident {
+                    name: t.text.clone(),
+                    span: t.span,
+                },
+                value,
+                span: self.span_from(t.span),
+            });
+            match self.cur().kind {
+                TokenKind::Comma => {
+                    self.bump();
+                }
+                TokenKind::RBrace => {}
+                TokenKind::Semi => {
+                    self.bump();
+                    self.classes.push(ClassCtx { has_parent: false });
+                    let result = self.parse_members();
+                    self.classes.pop();
+                    members = result?;
+                    break;
+                }
+                _ if self.newline_between(self.pos - 1, self.pos) => {
+                    self.classes.push(ClassCtx { has_parent: false });
+                    let result = self.parse_members();
+                    self.classes.pop();
+                    members = result?;
+                    break;
+                }
+                _ => {
+                    let span = self.cur().span;
+                    return Err(self.fatal(ErrorCode::EndOfClassExpected, span));
+                }
+            }
+        }
+        let span = self.span_from(start);
+        let decl = ClassDecl {
+            annotations,
+            name: Ident {
+                name: name.text,
+                span: name.span,
+            },
+            type_params: Vec::new(),
+            extends: None,
+            members,
+            enum_constants: Some(constants),
+        };
+        self.push_decl(Stmt {
+            kind: StmtKind::Class(Box::new(decl)),
+            span,
+        });
+        Ok(())
+    }
+
+    /// An enum constant starts here: a name followed by `,`, `=`, `;`, `}` or a line break.
+    fn enum_constant_ahead(&self) -> bool {
+        let t = self.cur();
+        if t.kind != TokenKind::Ident {
+            return false;
+        }
+        let n = self.peek(1);
+        matches!(
+            n.kind,
+            TokenKind::Comma | TokenKind::Semi | TokenKind::RBrace | TokenKind::Eof
+        ) || n.is_op("=")
+            || self.newline_between(self.pos, self.pos + 1)
     }
 
     fn parse_members(&mut self) -> PResult<Vec<ClassMember>> {
@@ -1204,6 +1328,7 @@ impl Parser<'_> {
             TokenKind::Keyword(Keyword::Class) if self.in_main_block() => {
                 self.parse_class(annotations)
             }
+            TokenKind::Keyword(Keyword::Enum) if self.enum_starts() => self.parse_enum(annotations),
             TokenKind::Keyword(Keyword::Export) if self.version.at_least(5) => {
                 self.parse_export(annotations)
             }
@@ -1829,6 +1954,9 @@ impl Parser<'_> {
             TokenKind::Keyword(Keyword::Global) => self.parse_global(annotations)?,
             TokenKind::Keyword(Keyword::Function) => self.parse_function(annotations)?,
             TokenKind::Keyword(Keyword::Class) => self.parse_class(annotations)?,
+            TokenKind::Keyword(Keyword::Enum) if self.enum_starts() => {
+                self.parse_enum(annotations)?
+            }
             _ => {
                 let mark = self.mark();
                 match self.try_type(true) {

@@ -34,10 +34,10 @@ via `BytecodeWriter`); its test harness requires identical operation counts from
 (`TEST/TestCommon.java:445-456`). This spec follows the Java-source generator; bytecode citations are
 given where they clarify.
 
-**Target version.** The behaviour described here is that of LeekScript `87f304f` (2026-12-08), the
+**Target version.** The behaviour described here is that of LeekScript `bcc97d9` (2026-12-12), the
 commit the official fight generator pins; the Java oracle of this repository is built from it. Rules
-introduced since the reading that produced the citations (`14f4d10`) are marked *(87f)* and were
-established with the oracle.
+introduced since the reading that produced the citations (`14f4d10`) are marked *(87f)* (commit
+`87f304f`) or *(bcc)* (commit `bcc97d9`) and were established with the oracle.
 
 **Open (global): provenance.** The checkout is a fork that contains features absent from the historical
 public game (v5, compile-time constant folding §2.6, A* "searched cell" metering §4.4, typed content checks,
@@ -387,7 +387,7 @@ v1 variables and parameters, captured variables, v1 globals, foreach loop variab
 | Conversion string → number (`integer`, `real`, `longint`, `number` coercions) | `C(len)` unless the string is `"true"`, `"false"` or empty | `AI.java:1385-1530` |
 | Loose equality `eq` (v1-3 `==`, `!=`, switch chains, legacy `inArray`) | string vs string: `C(min(len₁, len₂))`; number vs non-trivial string: `C(len)`; array vs array: see container `eq` | `AI.java:1125-1240` |
 | Strict equality (v4+ `==`, `===`, `search`, `inArray`) | free for same-kind primitives, except two strings *(87f)*: two distinct string objects of the same length cost `C(⌊len / 64⌋)` (nothing below 64, nothing for the same object — literals of equal text are one object); containers of equal kind go through `eq` | `AI.java:1252-1273` |
-| Big integer against big integer *(87f)*: `==`, `!=`, `eq`, `<`, `<=`, `>`, `>=` | `C(⌊min(bitsA, bitsB) / 512⌋)` (nothing below 512 bits); a non-big integer operand of an ordering is first converted (creation `C(4)`) | |
+| Big integer against big integer *(87f)*: `==`, `!=`, `eq`, `<`, `<=`, `>`, `>=` | `C(⌊min(bitsA, bitsB) / 512⌋)` (nothing below 512 bits); a non-big integer operand of an ordering is first converted (creation `C(16)`) | |
 | Java equality (`search(a, v, from)`, `arrayRemoveAll`, `mapRemoveAll`, `mapContains` before v5; legacy key lookups) *(87f)* | identity is free; two strings `U(⌊len / 64⌋)` when distinct and of the same length; two big integers `U(⌊min bits / 512⌋)` | |
 | Ordering `< <= > >=` | free for numbers; operands converted with `real()` otherwise (string → `C(len)`) | `AI.java:1279-1328` |
 | Container equality: array | `C(1)`; if sizes equal and non-zero `C(n)`; elements compared with `eq` | `ArrayLeekValue.java:1117-1132` |
@@ -600,7 +600,7 @@ charge (§3.2).
 | `jsonEncode(v)` | while building: `C(10)` per value node visited (shared sub-values re-encoded each time); then `C(10 · max(0, len(json) − nodes))`; failure → error log + attempted `C(100)` | `AI.java:2253-2258`, `JSONClass.java:12-39` |
 | `jsonDecode(s)` | `C(10 · len(s))` before parsing; parse failure → log + attempted `C(100)` | `JSONClass.java:41-60` |
 | `toFixed` | fixed 40 + `C(len(result) / 3)` in the decimal formatting path | `NumberClass.java:304-306` |
-| big integers | creation `C(4 + ⌊bits/1000⌋)`; comparisons *(87f)* `C(⌊min bits / 512⌋)` (§3.2); shifts by their effective direction *(87f)*: a right shift (`x >> n`, or `x << -n`) always `C(1 + …)`, a left shift `C(1 + …)` below 4000 and `C(shift/2000 + …)` from 4000 (`x >> -n` is a left shift); an exponent beyond the int range becomes the largest int of the same parity (`(-1L) ** 2³²` is 1, `0L ** 2³²` is 0, `2L ** 2³²` is `OUT_OF_MEMORY`); rendering *(87f)*: `U(10)`, beyond 66 bits `U(100 + bits/128)`, plus on the value's first rendering only `U(max(0, bits·⌊√bits⌋/4096 − bits/128))` (the cropped text is then kept); add/sub `C(1 + ⌊bits/1000⌋)` per operand; mul/div/mod/remainder `C(mulCost)`; `**` trivial `C(1 + …)` else `C(mulCost(r/2, r/2))` with r = exponent × base bits; `and` `C(⌊b/128⌋ + ⌊b/1000⌋)` per operand, `or` /512, `xor`/`not` /256; shifts `C(1 + …)` or `C(shift/2000 + …)` for ≥ 4000; `setBit` 1 or `1 + bits/128`; to-string (above); radix string `C(2 + ⌊bits²/400⌋/radix + …)`; `bitCount` `C(1 + bits/256)`, `trailingZeros` `C(1 + bits/512)`. mulCost(a, b) = `1 + max(1, a/64) · max(1, b/64) / 8`. "…" = `⌊bits/1000⌋` of the receiver. Results over 2²⁰ bits → `OUT_OF_MEMORY`. | `BigIntegerValue.java:75-200`, `:313-414`, `NumberClass.java:190-200` |
+| big integers | *(bcc97d9, by size in 64-bit words, `w(x) = ⌈bits/64⌉`)* creation `C(16)`; comparisons *(87f)* `C(⌊min bits / 512⌋)` (§3.2); an exponent beyond the int range becomes the largest int of the same parity (`(-1L) ** 2³²` is 1, `0L ** 2³²` is 0, `2L ** 2³²` is `OUT_OF_MEMORY`); rendering *(87f)*: `U(10)`, beyond 66 bits `U(100 + bits/128)`, plus on the value's first rendering only `U(max(0, bits·⌊√bits⌋/4096 − bits/128))` (the cropped text is then kept); add/sub/and/or/xor/not `C(1 + 3·max(w))` over the operands; mul `C(mulCost)`; div/mod/remainder `C(max(mulCost, 1 + 3·w(dividend)))`; `**` trivial `C(1 + ⌊bits/1000⌋)` else `C(mulCost(r/2, r/2))` with r = exponent × base bits; shifts `C(1 + w(result))`; `setBit` 1 when unchanged, else `C(1 + 2·w(result))`; to-string (above); radix string `C(2 + ⌊bits²/400⌋/radix + …)`; `bitCount` `C(1 + bits/256)`, `trailingZeros` `C(1 + bits/512)`. mulCost(a, b) = `1 + ⌊max(1, a/64) · max(1, b/64) · 4 / 8⌋`. "…" = `⌊bits/1000⌋` of the receiver. Results over 2²⁰ bits → `OUT_OF_MEMORY`. | `BigIntegerValue.java:75-200`, `:313-414`, `NumberClass.java:190-200` |
 
 ### 3.12 v5 typed content checks
 
@@ -639,7 +639,7 @@ type (`integer | null`) is not (oracle).
 | Cost | Functions |
 |---|---|
 | 0 | `clone`, `substring`, `replace`, `indexOf`, `split`, `toLower`, `toUpper`, `startsWith`, `endsWith`, `contains`, all Array functions not listed below, all Map functions not listed below, all Set functions not listed below, `intervalToArray`, `intervalToSet`, `jsonEncode`, `jsonDecode`, loadout functions |
-| 1 | `typeOf`, `abs`, `min`, `max`, `ceil`, `floor`, `round`, `signum`, `bitCount`, `trailingZeros`, `bitLength`, `setBit`, `testBit`, `leadingZeros`, `bitReverse`, `byteReverse`, `rotateLeft`, `rotateRight`, `realBits`, `isFinite`, `isInfinite`, `isNaN`, `length`, `codePointAt`, `count`, `arrayGet`, `arrayClear`, `mapSize`, `mapClear`, `mapContainsKey`, `setClear`, `setContains`, `setSize`, `setIsEmpty`, `intervalMin`, `intervalMax`, `intervalSize`, `intervalIsEmpty`, `intervalIsBounded`, `intervalIsRightBounded`, `intervalIsLeftBounded`, `intervalIsClosed`, `intervalIsRightClosed`, `intervalIsLeftClosed`, `getBlue`, `getOperations`, `getMaxOperations`, `getInstructionsCount`, `getUsedRAM`, `getMaxRAM`, `fileRead`, `getSourceLine`, `getSourceFile` |
+| 1 | `typeOf`, `abs`, `min`, `max`, `ceil`, `floor`, `round`, `signum`, `bitCount`, `trailingZeros`, `bitLength`, `setBit`, `testBit`, `leadingZeros`, `bitReverse`, `byteReverse`, `rotateLeft`, `rotateRight`, `realBits`, `isFinite`, `isInfinite`, `isNaN`, `length`, `codePointAt`, `count`, `arrayGet`, `arrayClear`, `mapSize`, `mapClear`, `mapContainsKey`, `setClear`, `setContains`, `setSize`, `setIsEmpty`, `intervalMin`, `intervalMax`, `intervalSize`, `intervalIsEmpty`, `intervalIsBounded`, `intervalIsRightBounded`, `intervalIsLeftBounded`, `intervalIsClosed`, `intervalIsRightClosed`, `intervalIsLeftClosed`, `getBlue`, `getOperations`, `getMaxOperations`, `getInstructionsCount`, `getUsedRAM`, `getMaxRAM`, `getUsedDebug`, `getMaxDebug`, `fileRead`, `getSourceLine`, `getSourceFile` |
 | 2 | `exp`, `hypot`, `randInt`, `push`, `pop`, `isEmpty`, `mapIsEmpty`, `mapGet`, `mapRemove`, `setRemove`, `intervalContains`, `getRed`, `getGreen` |
 | 3 | `number`, `cos`, `sin`, `acos`, `asin`, `atan`, `toRadians`, `toDegrees`, `sqrt`, `rand`, `randFloat`, `randReal`, `bitsToReal`, `mapReplace`, `mapPut`, `setPut`, `intervalAverage`, `intervalIntersection`, `intervalCombine` |
 | 4 | `tan`, `atan2`, `log`, `charAt` |

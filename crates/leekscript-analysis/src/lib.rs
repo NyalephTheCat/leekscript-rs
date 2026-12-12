@@ -198,6 +198,48 @@ pub struct ClassInfo {
     pub init_func: FuncId,
     /// The function context used for static field initialisers.
     pub static_init_func: FuncId,
+    /// v5 enums: the constants (`None` for a class).
+    pub enum_info: Option<EnumInfo>,
+}
+
+/// The constants of a v5 enum, in declaration order.
+#[derive(Debug, Clone, Default)]
+pub struct EnumInfo {
+    /// Constants: name and value.
+    pub constants: Vec<(String, EnumValue)>,
+}
+
+impl EnumInfo {
+    /// Whether the enum's values are strings.
+    pub fn is_string(&self) -> bool {
+        matches!(self.constants.first(), Some((_, EnumValue::Str(_))))
+    }
+
+    /// The base type of the values (`integer` or `string`).
+    pub fn base(&self) -> Type {
+        if self.is_string() {
+            Type::Str
+        } else {
+            Type::Int
+        }
+    }
+
+    /// The value of a constant.
+    pub fn value(&self, name: &str) -> Option<&EnumValue> {
+        self.constants
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v)
+    }
+}
+
+/// The value of an enum constant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnumValue {
+    /// An integer.
+    Int(i64),
+    /// A string.
+    Str(String),
 }
 
 /// What an identifier (or `this`, `class`, `super`) designates.
@@ -268,9 +310,28 @@ pub struct Analysis {
     pub it_vars: HashMap<NodeId, VarId>,
     /// v5 strict mode: incompatible container elements make container casts incompatible.
     pub strict_container_elements: bool,
+    /// v5: expressions whose value is known to be a constant of an enum (the enum's class):
+    /// enum-typed variables, parameters and returns, constants, `fromValue`/`fromName`.
+    pub enum_exprs: HashMap<NodeId, ClassId>,
+    /// v2–4 Java name collisions (oracle bcc97d9): field accesses of `this` that read and write
+    /// something else (keyed by the `Ident`, `Member` or `Index` expression node).
+    pub java_shadow: HashMap<NodeId, JavaShadow>,
     /// v1–3 function names turned into variables by a plain assignment somewhere in the
     /// program (legacy spec §1.5.4): the global holding them and its initial function.
     pub redefined: Vec<(GlobalId, Redefined)>,
+}
+
+/// What a v2–4 field access of `this` really reaches (see [`Analysis::java_shadow`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JavaShadow {
+    /// The field `u_<n>`: the in-scope local `<n>`.
+    Local(VarId),
+    /// The field `ai` inside an anonymous function: the AI object.
+    Ai,
+    /// The field `thiz` inside an anonymous function: null.
+    Thiz,
+    /// The field `values` inside an anonymous function: reading it fails.
+    Values,
 }
 
 /// The function a redefined name initially holds (legacy spec §1.5.4).

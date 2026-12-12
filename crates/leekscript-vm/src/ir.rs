@@ -45,6 +45,8 @@ pub struct Program {
     pub classes: Vec<Class>,
     /// Number of globals.
     pub globals: usize,
+    /// The value of each global before its declaration runs (empty: all null).
+    pub global_defaults: Vec<Value>,
     /// Source file names, indexed like [`Stmt::Line`]'s file (traces).
     pub files: Vec<String>,
 }

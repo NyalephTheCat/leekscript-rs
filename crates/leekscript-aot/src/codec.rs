@@ -286,6 +286,10 @@ impl Writer {
             self.class(c)?;
         }
         self.us(p.globals);
+        self.us(p.global_defaults.len());
+        for v in &p.global_defaults {
+            self.value(v)?;
+        }
         self.strings(&p.files);
         Ok(())
     }
@@ -1163,10 +1167,14 @@ impl<'a> Reader<'a> {
         let funcs = (0..n).map(|_| self.func()).collect::<R<Vec<_>>>()?;
         let n = self.len()?;
         let classes = (0..n).map(|_| self.class()).collect::<R<Vec<_>>>()?;
+        let globals = self.us()?;
+        let n = self.len()?;
+        let global_defaults = (0..n).map(|_| self.value()).collect::<R<Vec<_>>>()?;
         Ok(Program {
             funcs,
             classes,
-            globals: self.us()?,
+            globals,
+            global_defaults,
             files: self.strings()?,
         })
     }

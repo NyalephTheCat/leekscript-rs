@@ -61,6 +61,8 @@ pub enum ErrorCode {
     WrongArgumentType,
     /// Unmapped host exception (fatal).
     UnknownError,
+    /// v5: a method of an enum called on a value that is none of its constants (fatal).
+    EnumUnknownValue,
     /// Operation budget exhausted (fatal).
     TooMuchOperations,
     /// RAM budget exhausted, string or big integer too large (fatal).
@@ -81,6 +83,10 @@ pub enum ErrorCode {
     IntervalInfiniteClosed,
     /// v5 strict mode: missing map key (fatal).
     MapKeyNotFound,
+    /// A file read at run time does not exist (logged warning).
+    FileNotFound,
+    /// A file read at run time is too large (logged warning).
+    FileTooLarge,
 }
 
 impl ErrorCode {
@@ -111,6 +117,7 @@ impl ErrorCode {
             ErrorCode::ArrayOutOfBound => 96,
             ErrorCode::WrongArgumentType => 98,
             ErrorCode::UnknownError => 99,
+            ErrorCode::EnumUnknownValue => 192,
             ErrorCode::TooMuchOperations => 101,
             ErrorCode::OutOfMemory => 103,
             ErrorCode::CannotAssignFinalField => 107,
@@ -121,6 +128,9 @@ impl ErrorCode {
             ErrorCode::CannotIterateUnboundedInterval => 140,
             ErrorCode::IntervalInfiniteClosed => 142,
             ErrorCode::MapKeyNotFound => 182,
+            ErrorCode::FileNotFound => 162,
+            // Not observed (assumed next to FILE_PATH_EXPECTED, 163).
+            ErrorCode::FileTooLarge => 164,
         }
     }
 
@@ -151,6 +161,7 @@ impl ErrorCode {
             ErrorCode::ArrayOutOfBound => "ARRAY_OUT_OF_BOUND",
             ErrorCode::WrongArgumentType => "WRONG_ARGUMENT_TYPE",
             ErrorCode::UnknownError => "UNKNOWN_ERROR",
+            ErrorCode::EnumUnknownValue => "ENUM_UNKNOWN_VALUE",
             ErrorCode::TooMuchOperations => "TOO_MUCH_OPERATIONS",
             ErrorCode::OutOfMemory => "OUT_OF_MEMORY",
             ErrorCode::CannotAssignFinalField => "CANNOT_ASSIGN_FINAL_FIELD",
@@ -161,6 +172,8 @@ impl ErrorCode {
             ErrorCode::CannotIterateUnboundedInterval => "CANNOT_ITERATE_UNBOUNDED_INTERVAL",
             ErrorCode::IntervalInfiniteClosed => "INTERVAL_INFINITE_CLOSED",
             ErrorCode::MapKeyNotFound => "MAP_KEY_NOT_FOUND",
+            ErrorCode::FileNotFound => "FILE_NOT_FOUND",
+            ErrorCode::FileTooLarge => "FILE_TOO_LARGE",
         }
     }
 }
@@ -228,6 +241,32 @@ impl RuntimeError {
     /// reference maps Java's arithmetic "by zero" exceptions to it, without parameters).
     pub fn division_by_zero() -> Self {
         RuntimeError::new(ErrorCode::DivisionByZero)
+    }
+
+    /// An integer division or remainder by zero in a program of version 5 or more
+    /// (`DIVISION_BY_ZERO`) or older (`UNKNOWN_ERROR`; oracle, upstream 9889326).
+    pub fn division_by_zero_in(v5: bool) -> Self {
+        // A Java exception either way: a dynamic call that raises it logs it and yields null.
+        if v5 {
+            Self::host(ErrorCode::DivisionByZero, Vec::new())
+        } else {
+            Self::host(
+                ErrorCode::UnknownError,
+                vec!["java.lang.ArithmeticException: / by zero".into()],
+            )
+        }
+    }
+
+    /// [`RuntimeError::division_by_zero_in`] for a big-integer division or remainder.
+    pub fn big_division_by_zero_in(v5: bool) -> Self {
+        if v5 {
+            Self::host(ErrorCode::DivisionByZero, Vec::new())
+        } else {
+            Self::host(
+                ErrorCode::UnknownError,
+                vec!["java.lang.ArithmeticException: BigInteger divide by zero".into()],
+            )
+        }
     }
 
     /// `TOO_MUCH_OPERATIONS`.
@@ -302,36 +341,84 @@ pub enum LogEntry {
     },
 }
 
-/// Size budget of the AI log, in characters (semantics §8.1.3).
+/// Size budget of the AI log (`getMaxDebug()`), in UTF-16 units: 20 per entry plus its text.
 pub const LOG_CHAR_BUDGET: usize = 500_000;
 
 /// The AI log: console lines and logged system errors.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Log {
     /// Entries in order.
     pub entries: Vec<LogEntry>,
-    /// Characters accounted so far against [`LOG_CHAR_BUDGET`].
-    pub chars: usize,
+    /// Size used so far (`getUsedDebug()`), at most [`Log::max`].
+    pub used: usize,
+    /// The budget (`getMaxDebug()`).
+    pub max: usize,
+    /// The budget was exceeded: later entries are dropped.
+    pub exhausted: bool,
+}
+
+impl Default for Log {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            used: 0,
+            max: LOG_CHAR_BUDGET,
+            exhausted: false,
+        }
+    }
+}
+
+fn units(s: &str) -> usize {
+    s.encode_utf16().count()
 }
 
 impl Log {
-    /// Appends an entry unless the character budget is exhausted (then it is silently dropped).
-    ///
-    // Spec §8.1.3: "the log has a 500 000-character budget; once exhausted entries are silently
-    // dropped". The unit counted is not detailed: we count the console text length, and for
-    // system entries the parameters plus the trace.
+    /// Accounts `size`; false (and the budget marked full) when it does not fit.
+    fn add(&mut self, size: usize) -> bool {
+        if self.used + size > self.max {
+            self.exhausted = true;
+            self.used = self.max;
+            return false;
+        }
+        self.used += size;
+        true
+    }
+
+    /// Appends an entry within the size budget (oracle, upstream "getUsedDebug"): 20 per entry
+    /// plus its text (a system entry: its trace and parameters). A console line that overflows the
+    /// remaining budget is cut and ends with ` [...]`, filling it; once full, entries are
+    /// dropped.
     pub fn push(&mut self, entry: LogEntry) {
-        let size = match &entry {
-            LogEntry::Console { text, .. } => text.chars().count(),
-            LogEntry::System { params, trace, .. } => {
-                params.iter().map(|p| p.chars().count()).sum::<usize>() + trace.chars().count()
-            }
-        };
-        if self.chars >= LOG_CHAR_BUDGET {
+        if self.exhausted {
             return;
         }
-        self.chars += size;
-        self.entries.push(entry);
+        match entry {
+            LogEntry::Console {
+                level,
+                mut text,
+                color,
+            } => {
+                let len = units(&text);
+                if self.used != self.max && self.used + 20 + len > self.max {
+                    let keep = self.max.saturating_sub(self.used + 20 + 6);
+                    let cut: Vec<u16> = text.encode_utf16().take(keep).collect();
+                    text = format!("{} [...]", String::from_utf16_lossy(&cut));
+                }
+                if self.add(20 + units(&text)) {
+                    self.entries.push(LogEntry::Console { level, text, color });
+                }
+            }
+            LogEntry::System { .. } => {
+                let LogEntry::System { params, trace, .. } = &entry else {
+                    unreachable!()
+                };
+                // Oracle: 20, the trace and the parameters.
+                let size = 20 + units(trace) + params.iter().map(|p| units(p)).sum::<usize>();
+                if self.add(size) {
+                    self.entries.push(entry);
+                }
+            }
+        }
     }
 
     /// Number of system error entries logged so far.

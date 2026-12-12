@@ -39,7 +39,10 @@ pub mod timsort;
 pub mod value;
 
 pub use budget::{Ops, Ram};
-pub use ctx::{BuiltinClasses, Clock, Ctx, Host, Version, log_error, log_warning};
+pub use ctx::{
+    BuiltinClasses, Clock, Ctx, EmptyFolder, FileRead, FileSource, Files, Host, Version, log_error,
+    log_warning,
+};
 pub use error::{ErrorCode, Log, LogEntry, LogLevel, RuntimeError};
 pub use legacy::LegacyArray;
 pub use lstr::LStr;

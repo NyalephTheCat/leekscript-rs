@@ -482,6 +482,8 @@ pub static FUNCTIONS: &[FnDef] = &[
     .cls("System"),
     f("getUsedRAM", 0, 0, 1, system::get_used_ram).cls("System"),
     f("getMaxRAM", 0, 0, 1, system::get_max_ram).cls("System"),
+    f("getUsedDebug", 0, 0, 1, system::get_used_debug).cls("System"),
+    f("getMaxDebug", 0, 0, 1, system::get_max_debug).cls("System"),
     f("getDate", 0, 0, 50, system::get_date).cls("System"),
     f("getTime", 0, 0, 50, system::get_time).cls("System"),
     f("getTimestamp", 0, 0, 5, system::get_timestamp).cls("System"),

@@ -1565,7 +1565,8 @@ the same sequence. They are listed in each rule. **Open:** duplicate counts are 
 20. System function (`:1700-1750`): version above its max → `REMOVED_FUNCTION_REPLACEMENT`
     `[maxVersion, version, replacement]` or `REMOVED_FUNCTION` `[maxVersion, version]` (E); below
     its min → `FUNCTION_NOT_AVAILABLE` `[minVersion, version]` (E); v3+ and arity out of range →
-    `INVALID_PARAMETER_COUNT` (E); `fileRead` with a non-literal path → `FILE_PATH_EXPECTED`,
+    `INVALID_PARAMETER_COUNT` (E); `fileRead` with a path that cannot be a string → `FILE_PATH_EXPECTED`
+    (a computed string path is read at run time, LeekScript `bcc97d9`), a literal
     missing file → `FILE_NOT_FOUND`, too large → `FILE_TOO_LARGE` (E). All at the name token.
 21. Argument types against overload versions of the same arity (`:1809-1902`): per argument,
     INCOMPATIBLE → `WRONG_ARGUMENT_TYPE` (E strict / W; at the argument; params `[1-based index,

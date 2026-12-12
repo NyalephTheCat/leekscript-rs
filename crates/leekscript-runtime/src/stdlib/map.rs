@@ -273,7 +273,7 @@ pub fn min(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
         return Ok(Value::Null);
     };
     h.ctx().charge(1 + 3 * m.len() as i64)?;
-    Ok(pick_minmax(&m.values(), -1))
+    Ok(pick_minmax(&m.values(), -1, h.ctx().v(5)))
 }
 
 /// `mapMax(m)`: `C(1 + 3n)`.
@@ -282,7 +282,7 @@ pub fn max(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
         return Ok(Value::Null);
     };
     h.ctx().charge(1 + 3 * m.len() as i64)?;
-    Ok(pick_minmax(&m.values(), 1))
+    Ok(pick_minmax(&m.values(), 1, h.ctx().v(5)))
 }
 
 fn map_and_fn(h: &mut dyn Host, args: &[Value]) -> Result<Option<(Rc<Map>, Value)>, RuntimeError> {

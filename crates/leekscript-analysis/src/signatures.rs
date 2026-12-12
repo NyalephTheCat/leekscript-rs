@@ -123,6 +123,8 @@ pub fn signatures(name: &str) -> Vec<Sig> {
         | "getInstructionsCount"
         | "getUsedRAM"
         | "getMaxRAM"
+        | "getUsedDebug"
+        | "getMaxDebug"
         | "getTimestamp" => vec![sig(&[], Int)],
         "getDate" | "getTime" => vec![sig(&[], Str)],
         "bitCount" | "trailingZeros" | "bitLength" | "leadingZeros" => vec![sig(&[Int], Int)],

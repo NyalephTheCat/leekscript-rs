@@ -291,8 +291,12 @@ fn division_modulo_power() {
         intdiv(c, &Value::Int(-7), &Value::Int(2)).unwrap(),
         Value::Int(-3)
     ));
-    // Division by zero: DIVISION_BY_ZERO without parameters (semantics §4.4).
+    // Division by zero (semantics §4.4): v1–4 the Java exception, UNKNOWN_ERROR; v5
+    // DIVISION_BY_ZERO without parameters.
     let e = intdiv(c, &Value::Int(7), &Value::Int(0)).unwrap_err();
+    assert_eq!(e.code, ErrorCode::UnknownError);
+    let mut v5 = leekscript_runtime::Ctx::new(leekscript_runtime::Version::V5);
+    let e = intdiv(&mut v5, &Value::Int(7), &Value::Int(0)).unwrap_err();
     assert_eq!(e.code, ErrorCode::DivisionByZero);
     assert!(e.params.is_empty());
     assert!(matches!(
@@ -353,7 +357,7 @@ fn big_integer_arithmetic() {
     let m = rem(&mut h.ctx, &big(&TestHost::v4(), "-7"), &Value::Int(2)).unwrap();
     assert_eq!(h.s(&m), "-1");
     let e = intdiv(&mut h.ctx, &big(&TestHost::v4(), "1"), &Value::Int(0)).unwrap_err();
-    assert_eq!(e.code, ErrorCode::DivisionByZero);
+    assert_eq!(e.code, ErrorCode::UnknownError);
     let shr = bit_op(
         &mut h.ctx,
         BitOp::UShr,

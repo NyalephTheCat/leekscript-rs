@@ -399,6 +399,8 @@ pub(crate) struct Compiler<M: Module> {
     body_sig: Signature,
     /// The program is of version 2 or 3 (legacy arrays and library).
     pub(crate) legacy: bool,
+    /// The program is of version 4 or less (integer power through the double power).
+    pub(crate) pre5: bool,
 }
 
 /// The references of ahead-of-time code to the program it was generated from: IR nodes and
@@ -505,6 +507,7 @@ impl Compiler<JITModule> {
             helpers,
             body_sig,
             legacy: false,
+            pre5: false,
         })
     }
 
@@ -544,6 +547,7 @@ impl Compiler<ObjectModule> {
             helpers: Vec::new(),
             body_sig,
             legacy: false,
+            pre5: false,
         })
     }
 
@@ -611,6 +615,7 @@ impl<M: Module> Compiler<M> {
             let b = FunctionBuilder::new(&mut self.ctx.func, &mut self.fctx);
             let mut g = Gen::new(b, &mut self.module, &self.helpers, prog, facts, aot);
             g.legacy = self.legacy;
+            g.pre5 = self.pre5;
             g.function(fi);
             let layout = Layout {
                 id,
@@ -722,6 +727,8 @@ struct Gen<'a, 'b> {
     params: Vec<(usize, u32)>,
     /// A program of version 2 or 3.
     legacy: bool,
+    /// A program of version 4 or less.
+    pre5: bool,
 }
 
 fn cl_type(k: Kind) -> types::Type {
@@ -787,6 +794,7 @@ impl<'a, 'b> Gen<'a, 'b> {
             lay: native::layout().copied(),
             params: Vec::new(),
             legacy: false,
+            pre5: false,
         }
     }
 
@@ -2860,6 +2868,14 @@ impl<'a, 'b> Gen<'a, 'b> {
             BinOp::Shl => ins.ishl(a, b),
             BinOp::Shr => ins.sshr(a, b),
             BinOp::UShr => ins.ushr(a, b),
+            // Oracle (upstream c0918bf): v1–4 keep the double power truncated
+            // (`3 ** 39` = 4052555153018976256).
+            BinOp::Pow if self.pre5 => {
+                let fa = self.b.ins().fcvt_from_sint(types::F64, a);
+                let fb = self.b.ins().fcvt_from_sint(types::F64, b);
+                let d = self.raw_call(H::JavaPow, &[fa, fb]).expect("result");
+                self.b.ins().fcvt_to_sint_sat(types::I64, d)
+            }
             BinOp::Pow => self.raw_call(H::LongPow, &[a, b]).expect("result"),
             _ => {
                 let zero = self.b.ins().icmp_imm_s(IntCC::Equal, b, 0);

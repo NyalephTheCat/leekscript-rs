@@ -63,6 +63,16 @@ pub fn get_used_ram(h: &mut dyn Host, _args: &[Value]) -> Result<Value, RuntimeE
     Ok(Value::Int(h.ctx().ram.used() * 8))
 }
 
+/// `getUsedDebug()`: the size of the log so far (20 per entry plus its text).
+pub fn get_used_debug(h: &mut dyn Host, _args: &[Value]) -> Result<Value, RuntimeError> {
+    Ok(Value::Int(h.ctx().log.used as i64))
+}
+
+/// `getMaxDebug()`: the log's size budget.
+pub fn get_max_debug(h: &mut dyn Host, _args: &[Value]) -> Result<Value, RuntimeError> {
+    Ok(Value::Int(h.ctx().log.max as i64))
+}
+
 /// `getMaxRAM()`: bytes.
 pub fn get_max_ram(h: &mut dyn Host, _args: &[Value]) -> Result<Value, RuntimeError> {
     Ok(Value::Int(h.ctx().ram.limit() * 8))
@@ -134,9 +144,66 @@ pub fn get_source_file_value(h: &mut dyn Host, args: &[Value]) -> Result<Value, 
     get_source_file(h, args)
 }
 
-/// `fileRead(path)`: resolved at compile time by the compiler; at run time this returns null.
-pub fn file_read(_h: &mut dyn Host, _args: &[Value]) -> Result<Value, RuntimeError> {
-    Ok(Value::Null)
+/// `fileRead(path)` with a path computed at run time (a literal path is replaced by the file's
+/// text at compile time). Oracle (bcc97d9): `C(1000)` per new path, then the text's length;
+/// a missing or too large file is a logged warning (once per path) and null; past 100
+/// different paths, one console warning and null. Versions 1–3 return the string `"null"`.
+pub fn file_read(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
+    let path = crate::render::to_lstr(h, &arg(args, 0))?.to_string_lossy();
+    let from = h.source_position().map(|(_, f)| f).unwrap_or_default();
+    read_file(h, &from, &path)
+}
+
+/// A run-time file read (`fileRead`, host functions with a file argument): the file's text, or
+/// null (`"null"` in versions 1–3) after the failure's report.
+pub fn read_file(h: &mut dyn Host, from: &str, path: &str) -> Result<Value, RuntimeError> {
+    let mut files = std::mem::take(&mut h.ctx().files);
+    let r = {
+        let ops = &mut h.ctx().ops;
+        files.read(from, path, &mut |n| ops.charge(n))
+    };
+    h.ctx().files = files;
+    let null = |h: &mut dyn Host| {
+        if h.ctx().v(4) {
+            Value::Null
+        } else {
+            Value::from("null")
+        }
+    };
+    match r? {
+        crate::ctx::FileRead::Found(t) => {
+            h.ctx().charge(t.chars().count() as i64)?;
+            Ok(Value::from(&*t))
+        }
+        crate::ctx::FileRead::NotFound => {
+            crate::ctx::log_warning(
+                h,
+                crate::error::ErrorCode::FileNotFound,
+                &[Value::from(path)],
+            )?;
+            Ok(null(h))
+        }
+        crate::ctx::FileRead::TooLarge => {
+            crate::ctx::log_warning(
+                h,
+                crate::error::ErrorCode::FileTooLarge,
+                &[Value::from(path)],
+            )?;
+            Ok(null(h))
+        }
+        crate::ctx::FileRead::Refused => {
+            crate::ctx::log_console(
+                h.ctx(),
+                crate::error::LogLevel::Warning,
+                "fileRead / getLoadout : plus de 100 fichiers différents demandés pendant le \
+                 combat, les suivants sont refusés"
+                    .into(),
+                None,
+            );
+            Ok(null(h))
+        }
+        crate::ctx::FileRead::Silent => Ok(null(h)),
+    }
 }
 
 /// `jsonEncode(v)`.

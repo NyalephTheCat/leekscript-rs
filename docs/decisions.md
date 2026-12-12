@@ -14,12 +14,15 @@ exact replay of every real fight.
 
 ## L-002 — The reference is the LeekScript commit the fight generator pins · 2026-12-09
 
-The oracle and the conformance cases follow `87f304f`, the LeekScript commit the official fight
-generator pins (the generator's oracle runs it), not an older checkout: fights graded by the
+The oracle and the conformance cases follow the LeekScript commit the official fight generator
+pins (the generator's oracle runs it), not an older checkout — `87f304f` at first, `bcc97d9`
+(generator `12d7f60`) since 2026-12-12: fights graded by the
 generator and snippets graded here then agree. That commit bills work the earlier one did not
 (comparisons of big integers, built strings, string equality, hash-key lookups) and changes a few
 semantics (operations spec §0 *(87f)* marks, semantics, syntax and stdlib notes "LeekScript
-`87f304f`"). Re-pinning: `cargo xtask oracle build --commit <sha> --pin`, then re-extract the cases
+`87f304f`"; the `bcc97d9` changes — big integers billed by size in 64-bit words, v5-only
+corrections, `fileRead` with a computed path, `getUsedDebug`, enums — are marked "LeekScript
+`bcc97d9`"). Re-pinning: `cargo xtask oracle build --commit <sha> --pin`, then re-extract the cases
 and the oracle's responses.
 
 

@@ -7,6 +7,7 @@ use leekscript_runtime::stdlib::{self, Lookup};
 use leekscript_syntax::ast::*;
 use leekscript_syntax::{Diagnostic, ErrorCode, Severity, Span};
 
+mod enums;
 mod purity;
 
 use crate::signatures;
@@ -134,6 +135,8 @@ pub(crate) struct Analyzer<'s> {
     generic_classes: HashMap<ClassId, GenericClass>,
     /// `@pure` facts.
     purity: purity::Purity,
+    /// v5 enums known for declarations.
+    enums: enums::EnumState,
 }
 
 /// Type variables of a generic signature: return type and parameters (`None`: not a bare type
@@ -228,6 +231,7 @@ impl<'s> Analyzer<'s> {
             static_call_access: false,
             host: None,
             purity: purity::Purity::default(),
+            enums: enums::EnumState::default(),
         }
     }
 
@@ -326,6 +330,9 @@ impl<'s> Analyzer<'s> {
         // Main function.
         self.new_func(FuncKind::Main, String::new(), None);
         self.register(program);
+        if self.v5() {
+            self.collect_reassigned(&program.statements);
+        }
         self.begin_purity();
         self.fstack.push(FCtx {
             func: 0,
@@ -429,6 +436,7 @@ impl<'s> Analyzer<'s> {
                     constructors: Vec::new(),
                     init_func,
                     static_init_func,
+                    enum_info: c.is_enum().then(EnumInfo::default),
                 });
                 self.out.class_names.insert(c.name.name.clone(), id);
                 self.prog.insert(c.name.name.clone(), ProgName::Class(id));
@@ -560,6 +568,10 @@ impl<'s> Analyzer<'s> {
                 let id = self.out.class_names[&c.name.name];
                 if let Some(p) = &c.extends {
                     match self.prog.get(&p.name).copied() {
+                        Some(ProgName::Class(pid)) if self.out.classes[pid].enum_info.is_some() => {
+                            let pname = self.out.classes[pid].name.clone();
+                            self.pre_err(ErrorCode::EnumRestricted, p.span, vec![pname]);
+                        }
                         Some(ProgName::Class(pid)) => {
                             // Cycle check (spec syntax §7.7 rule 2).
                             let mut cur = Some(pid);
@@ -596,6 +608,15 @@ impl<'s> Analyzer<'s> {
                 }
             }
         }
+        // Enum constants first: their base type types the members of every class.
+        for s in &top {
+            if let StmtKind::Class(c) = &s.kind
+                && let Some(k) = &c.enum_constants
+            {
+                let id = self.out.class_names[&c.name.name];
+                self.register_enum(c, id, k);
+            }
+        }
         for s in &top {
             if let StmtKind::Class(c) = &s.kind {
                 let id = self.out.class_names[&c.name.name];
@@ -621,11 +642,21 @@ impl<'s> Analyzer<'s> {
                     self.out.funcs[id].ret = r;
                     self.out.funcs[id].ret_declared = true;
                 }
+                if let Some(e) = self.enum_of_return(f.ret.as_ref()) {
+                    self.enums.returns.insert(id, e);
+                }
             }
             if let StmtKind::Global(g) = &s.kind
                 && let Some(t) = &g.ty
             {
                 let ty = self.type_of_expr(t);
+                if let Some(e) = self.enum_of_type(Some(t)) {
+                    for item in &g.items {
+                        if let Some(&id) = self.out.global_decls.get(&NodeId::of(item)) {
+                            self.enums.globals.insert(id, e);
+                        }
+                    }
+                }
                 for item in &g.items {
                     if let Some(&id) = self.out.global_decls.get(&NodeId::of(item)) {
                         self.out.globals[id].declared = Some(ty.clone());
@@ -633,6 +664,82 @@ impl<'s> Analyzer<'s> {
                     }
                 }
             }
+        }
+        // Oracle (upstream 15e4355, docs/v5.md): in v5 strict, a global whose value is simple
+        // (literals, non-empty arrays, `+ - * /`, globals typed so before) has its type before
+        // the functions are analysed.
+        if self.v5() && self.strict {
+            let mut early: HashSet<GlobalId> = HashSet::new();
+            for s in &top {
+                let StmtKind::Global(g) = &s.kind else {
+                    continue;
+                };
+                if g.ty.is_some() {
+                    continue;
+                }
+                for item in &g.items {
+                    let (Some(init), Some(&id)) =
+                        (&item.init, self.out.global_decls.get(&NodeId::of(item)))
+                    else {
+                        continue;
+                    };
+                    if let Some(t) = self.simple_type(init, &early) {
+                        self.out.globals[id].ty = t;
+                        early.insert(id);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The type of a simple global value (see `register`), `None` when it is not simple.
+    fn simple_type(&self, e: &Expr, early: &HashSet<GlobalId>) -> Option<Type> {
+        match &e.kind {
+            ExprKind::Paren(inner) => self.simple_type(inner, early),
+            ExprKind::Number(n) => Some(match n.value {
+                NumberValue::Integer(_) => Type::Int,
+                NumberValue::Real(_) => Type::Real,
+                NumberValue::BigInteger(_) => Type::Big,
+            }),
+            ExprKind::String(_) => Some(Type::Str),
+            ExprKind::Bool(_) => Some(Type::Bool),
+            ExprKind::Unary {
+                op: UnaryOp::Neg,
+                operand,
+                ..
+            } => {
+                let t = self.simple_type(operand, early)?;
+                matches!(t, Type::Int | Type::Real | Type::Big).then_some(t)
+            }
+            ExprKind::Array(items) if !items.is_empty() => {
+                let ts = items
+                    .iter()
+                    .map(|i| self.simple_type(i, early))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(Type::Array(Box::new(Type::union(ts))))
+            }
+            ExprKind::Binary {
+                op: op @ (BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div),
+                left,
+                right,
+                ..
+            } => {
+                let a = self.simple_type(left, early)?;
+                let b = self.simple_type(right, early)?;
+                let op = match op {
+                    BinaryOp::Add => ArithOp::Add,
+                    BinaryOp::Sub => ArithOp::Sub,
+                    BinaryOp::Mul => ArithOp::Mul,
+                    _ => ArithOp::Div,
+                };
+                let t = arith_result(op, &a, &b);
+                (!t.is_any()).then_some(t)
+            }
+            ExprKind::Ident(n) => {
+                let g = self.prog_global(n)?;
+                early.contains(&g).then(|| self.out.globals[g].ty.clone())
+            }
+            _ => None,
         }
     }
 
@@ -669,6 +776,10 @@ impl<'s> Analyzer<'s> {
         }
         let mut ctor_ranges: Vec<(usize, usize)> = Vec::new();
         for (i, m) in c.members.iter().enumerate() {
+            if c.is_enum() && !matches!(m.kind, MemberKind::Method { .. }) {
+                // ENUM_RESTRICTED, reported with the constants.
+                continue;
+            }
             let access = m.access.map_or(Access::Public, |a| a.0);
             let is_static = m.static_span.is_some();
             let is_final = m.final_span.is_some();
@@ -723,6 +834,9 @@ impl<'s> Analyzer<'s> {
                         let t = self.type_of_expr(r);
                         self.out.funcs[f].ret = t;
                         self.out.funcs[f].ret_declared = true;
+                        if let Some(e) = self.enum_of_type(Some(r)) {
+                            self.enums.returns.insert(f, e);
+                        }
                     }
                     // Duplicates (spec syntax §9.3 rule 2).
                     let cls = &self.out.classes[id];
@@ -856,7 +970,10 @@ impl<'s> Analyzer<'s> {
             "Interval" => Type::Interval(Box::new(Type::Any)),
             "Function" => Type::any_function(),
             other => match self.out.class_names.get(other) {
-                Some(&c) => Type::Instance(c),
+                Some(&c) => match &self.out.classes[c].enum_info {
+                    Some(info) => info.base(),
+                    None => Type::Instance(c),
+                },
                 None => Type::Any,
             },
         }
@@ -1001,6 +1118,104 @@ impl<'s> Analyzer<'s> {
     }
 
     /// Looks a name up (spec syntax §7.3). Does not report unknown names.
+    /// The local `name` visible here (walking anonymous functions up to the first boundary).
+    fn lookup_local(&self, name: &str) -> Option<VarId> {
+        for fi in (0..self.fstack.len()).rev() {
+            let f = &self.fstack[fi];
+            let end = self
+                .fstack
+                .get(fi + 1)
+                .map_or(self.scopes.len(), |n| n.scope_base);
+            let found = self.scopes[f.scope_base..end]
+                .iter()
+                .rev()
+                .find_map(|s| s.vars.iter().rev().find(|(n, _)| n == name).map(|x| x.1));
+            if found.is_some() {
+                return found;
+            }
+            if !matches!(f.kind, FuncKind::Lambda | FuncKind::Anonymous) {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// v2–4 (oracle bcc97d9): inside instance methods and constructors, the field `u_<n>` is
+    /// the in-scope local `<n>` (reads and writes); inside anonymous functions of those, the
+    /// fields `ai`, `thiz` and `values` are the function's own hidden parameters.
+    fn java_shadow(&self, field: &str) -> Option<JavaShadow> {
+        if !(2..=4).contains(&self.version) {
+            return None;
+        }
+        let ctx = self.class_ctx?;
+        if ctx.is_static {
+            return None;
+        }
+        if let Some(local) = field.strip_prefix("u_")
+            && let Some(v) = self.lookup_local(local)
+        {
+            return Some(JavaShadow::Local(v));
+        }
+        let in_anonymous = self
+            .fstack
+            .last()
+            .is_some_and(|f| matches!(f.kind, FuncKind::Lambda | FuncKind::Anonymous));
+        match field {
+            "ai" if in_anonymous => Some(JavaShadow::Ai),
+            "thiz" if in_anonymous => Some(JavaShadow::Thiz),
+            "values" if in_anonymous => Some(JavaShadow::Values),
+            _ => None,
+        }
+    }
+
+    /// A write through a v2–4 [`JavaShadow`] (oracle bcc97d9): only a plain `this.u_x = …`
+    /// and unqualified `u_x` writes reach the local; the other writes of `this.u_x` /
+    /// `this['u_x']` reach the field. A local of an enclosing function (or a hidden parameter)
+    /// cannot be written from an anonymous function (`COMPILE_JAVA`); `++this.u_x` is
+    /// refused (`CANT_ASSIGN_VALUE`).
+    fn java_shadow_write(&mut self, e: &Expr, target: &Expr, plain: bool, prefix: bool) {
+        let t = strip_parens(target);
+        let id = NodeId::of(t);
+        let Some(s) = self.out.java_shadow.get(&id).copied() else {
+            return;
+        };
+        let member = matches!(t.kind, ExprKind::Member { .. });
+        let index = matches!(t.kind, ExprKind::Index { .. });
+        if member && prefix {
+            self.err(ErrorCode::CantAssignValue, e.span, vec![]);
+            return;
+        }
+        if index || (member && !plain) {
+            self.out.java_shadow.remove(&id);
+            return;
+        }
+        let outer = match s {
+            JavaShadow::Local(v) => self.out.vars[v].func != self.cur_func(),
+            _ => true,
+        };
+        if outer
+            && self
+                .fstack
+                .last()
+                .is_some_and(|f| f.kind == FuncKind::Anonymous)
+        {
+            self.err(ErrorCode::CompileJava, e.span, vec![]);
+        }
+    }
+
+    /// Records a [`JavaShadow`] for `e`; returns the expression's type.
+    fn record_java_shadow(&mut self, e: &Expr, s: JavaShadow) -> Type {
+        self.out.java_shadow.insert(NodeId::of(e), s);
+        match s {
+            JavaShadow::Local(v) => {
+                self.use_var(v);
+                self.out.vars[v].uses += 1;
+                self.out.vars[v].ty.clone()
+            }
+            _ => Type::Any,
+        }
+    }
+
     fn lookup(&mut self, name: &str) -> Binding {
         // Locals: walk functions down to the first boundary (named function / method).
         let mut boundary_reached = false;
@@ -1205,7 +1420,10 @@ impl<'s> Analyzer<'s> {
             Binding::Method(c, n) => self.method_value_type(*c, n, false),
             Binding::StaticMethod(c, n) => self.method_value_type(*c, n, true),
             Binding::This => match self.class_ctx {
-                Some(c) => Type::Instance(c.class),
+                Some(c) => match &self.out.classes[c.class].enum_info {
+                    Some(info) => info.base(),
+                    None => Type::Instance(c.class),
+                },
                 None => Type::Any,
             },
             Binding::ThisClass(c) => Type::ClassValue(Some(ClassRef::User(*c))),
@@ -1306,6 +1524,10 @@ impl<'s> Analyzer<'s> {
         }
         // Members in order.
         for (i, member) in c.members.iter().enumerate() {
+            if c.is_enum() && !matches!(member.kind, MemberKind::Method { .. }) {
+                // ENUM_RESTRICTED (reported with the constants): not registered.
+                continue;
+            }
             let is_static = member.static_span.is_some();
             match &member.kind {
                 MemberKind::Field { ty, name, init } => {
@@ -1454,6 +1676,7 @@ impl<'s> Analyzer<'s> {
                 }
             }
             let v = self.declare(&p.name, VarKind::Param, declared, false, false);
+            self.tag_var(v, p.ty.as_ref());
             self.out.decls.insert(NodeId::of(p), v);
             self.out.funcs[func].params.push(v);
         }
@@ -2304,6 +2527,25 @@ impl<'s> Analyzer<'s> {
                             self.expr(e);
                         }
                     }
+                }
+                let default = sw
+                    .clauses
+                    .iter()
+                    .flat_map(|c| &c.labels)
+                    .any(|l| matches!(l, SwitchLabel::Default(_)));
+                if self.v5() && !default {
+                    let cases: Vec<&Expr> = sw
+                        .clauses
+                        .iter()
+                        .flat_map(|c| &c.labels)
+                        .filter_map(|l| match l {
+                            SwitchLabel::Case(e) => Some(e),
+                            SwitchLabel::Default(_) => None,
+                        })
+                        .collect();
+                    self.check_exhaustive(&sw.subject, &cases, s.span);
+                }
+                for clause in &sw.clauses {
                     self.begin_scope();
                     self.stmts(&clause.body);
                     self.end_scope();
@@ -2425,6 +2667,9 @@ impl<'s> Analyzer<'s> {
                 }
                 let foreach = elem.is_some();
                 let v = self.declare(&b.name, VarKind::Loop, declared.clone(), true, foreach);
+                if let ForDecl::Typed(t) = &b.decl {
+                    self.tag_var(v, Some(t));
+                }
                 if declared.is_none()
                     && self.strict
                     && let Some(e) = elem
@@ -2472,7 +2717,22 @@ impl<'s> Analyzer<'s> {
                 self.unused_ok_vars.push(id);
             }
             self.out.decls.insert(NodeId::of(item), id);
+            match &v.kind {
+                DeclKind::Typed(t) => self.tag_var(id, Some(t)),
+                DeclKind::Var(_) => {
+                    if let Some(init) = &item.init
+                        && !self.enums.reassigned.contains(&item.name.name)
+                        && let Some(c) = self.enum_of(init)
+                    {
+                        self.enums.vars.insert(id, c);
+                    }
+                }
+            }
             if let (Some(init), Some(t)) = (&item.init, &init_t) {
+                if let DeclKind::Typed(ty) = &v.kind {
+                    let target = self.enum_of_type(Some(ty));
+                    self.check_enum_store(target, declared.as_ref(), init, t);
+                }
                 if let Some(d) = &declared {
                     self.check_decl_cast(d, t, init, &item.name.name);
                 } else if self.strict {
@@ -2515,6 +2775,8 @@ impl<'s> Analyzer<'s> {
                 let t = self.expr(init);
                 if let Some(id) = id {
                     if let Some(d) = self.out.globals[id].declared.clone() {
+                        let target = self.enums.globals.get(&id).copied();
+                        self.check_enum_store(target, Some(&d), init, &t);
                         self.check_decl_cast(&d, &t, init, "global");
                     } else if self.strict {
                         self.out.globals[id].ty = t;
@@ -2552,6 +2814,10 @@ impl<'s> Analyzer<'s> {
         // with `x: integer?` warns DANGEROUS_CONVERSION).
         if r.value.is_none() && expected == Type::Void {
             return;
+        }
+        if let Some(v) = &r.value {
+            let target = self.enums.returns.get(&self.cur_func()).copied();
+            self.check_enum_store(target, Some(&expected), v, &t);
         }
         let cast = expected.accepts(&t, &self.out);
         let params = vec![self.ty(&t), self.ty(&expected)];
@@ -2600,6 +2866,12 @@ impl<'s> Analyzer<'s> {
 
     fn ident(&mut self, e: &Expr, name: &str) -> Type {
         let b = self.lookup(name);
+        if let Binding::Field(_, n) = &b
+            && let Some(s) = self.java_shadow(n)
+        {
+            self.out.bindings.insert(NodeId::of(e), b.clone());
+            return self.record_java_shadow(e, s);
+        }
         match &b {
             Binding::Unknown => {
                 self.pre_err(
@@ -2842,6 +3114,14 @@ impl<'s> Analyzer<'s> {
             } => {
                 let ct = self.expr(target);
                 let kt = self.expr(index);
+                if matches!(target.kind, ExprKind::This)
+                    && let ExprKind::String(k) = &index.kind
+                    && let Type::Instance(c) = ct
+                    && self.field_info(c, &k.value, false).is_some()
+                    && let Some(s) = self.java_shadow(&k.value)
+                {
+                    return self.record_java_shadow(e, s);
+                }
                 self.index_checks(target, &ct, Some((index, &kt)));
                 let mut t = index_result(&ct, self.strict);
                 if let Some(n) = self.narrowed(e) {
@@ -2899,6 +3179,14 @@ impl<'s> Analyzer<'s> {
                         }
                     }
                     ts.push(self.expr(&arm.value));
+                }
+                if self.v5() && m.arms.iter().all(|a| a.patterns.is_some()) {
+                    let cases: Vec<&Expr> = m
+                        .arms
+                        .iter()
+                        .flat_map(|a| a.patterns.iter().flatten())
+                        .collect();
+                    self.check_exhaustive(&m.subject, &cases, e.span);
                 }
                 Type::union(ts)
             }
@@ -3083,6 +3371,7 @@ impl<'s> Analyzer<'s> {
             let declared = p.ty.as_ref().map(|t| self.type_of_expr(t));
             ptypes.push(declared.clone().unwrap_or(Type::Any));
             let v = self.declare(&p.name, VarKind::Param, declared, false, false);
+            self.tag_var(v, p.ty.as_ref());
             // Lambda parameters are never reported unused.
             self.out.vars[v].uses += 1;
             self.out.decls.insert(NodeId::of(p), v);
@@ -3120,10 +3409,25 @@ impl<'s> Analyzer<'s> {
             UnaryOp::New => {
                 let t = self.expr(operand);
                 match (&operand.kind, &t) {
+                    (ExprKind::Ident(_), Type::ClassValue(Some(ClassRef::User(c))))
+                        if self.out.classes[*c].enum_info.is_some() =>
+                    {
+                        let name = self.out.classes[*c].name.clone();
+                        self.err(ErrorCode::EnumRestricted, e.span, vec![name]);
+                        Type::Any
+                    }
                     (ExprKind::Ident(_), Type::ClassValue(Some(ClassRef::User(c)))) => {
                         let c = *c;
                         self.constructor_checks(c, 0, operand.span);
                         Type::Instance(c)
+                    }
+                    (ExprKind::Call { callee, .. }, _)
+                        if self.enum_class_value(callee).is_some() =>
+                    {
+                        let c = self.enum_class_value(callee).unwrap_or_default();
+                        let name = self.out.classes[c].name.clone();
+                        self.err(ErrorCode::EnumRestricted, e.span, vec![name]);
+                        Type::Any
                     }
                     (ExprKind::Call { .. }, _) => t,
                     (_, Type::ClassValue(Some(ClassRef::User(c)))) => Type::Instance(*c),
@@ -3161,6 +3465,7 @@ impl<'s> Analyzer<'s> {
             }
             UnaryOp::PreInc | UnaryOp::PreDec => {
                 let t = self.expr(operand);
+                self.java_shadow_write(e, strip_non_null(operand), false, true);
                 self.incdec_checks(
                     e,
                     op_span,
@@ -3184,6 +3489,7 @@ impl<'s> Analyzer<'s> {
                 t.without_null()
             }
             PostfixOp::Inc | PostfixOp::Dec => {
+                self.java_shadow_write(e, strip_non_null(operand), false, false);
                 self.incdec_checks(
                     e,
                     op_span,
@@ -3198,6 +3504,7 @@ impl<'s> Analyzer<'s> {
 
     fn incdec_checks(&mut self, e: &Expr, _op_span: Span, operand: &Expr, t: &Type, op: &str) {
         self.purity_assignment(e.span, operand);
+        self.check_enum_update(strip_parens(strip_non_null(operand)), e.span);
         let target = strip_non_null(operand);
         if self.is_function_name(target) {
             self.pre_err(ErrorCode::CannotRedefineFunction, e.span, vec![]);
@@ -3405,7 +3712,19 @@ impl<'s> Analyzer<'s> {
                     self.warn(ErrorCode::TripleEqualsDeprecated, op_span, vec![]);
                 }
                 let loose = self.version < 4 && matches!(op, Eq | Ne);
-                if !loose && lt.accepts(&rt, &self.out) == Cast::Incompatible {
+                // Oracle (bcc97d9): v5 reads a missing element as null.
+                let is_cell = |x: &Expr| {
+                    matches!(
+                        strip_parens(x).kind,
+                        ExprKind::Index {
+                            optional: false,
+                            ..
+                        }
+                    )
+                };
+                let null_cell = self.v5()
+                    && (is_cell(left) && rt == Type::Null || is_cell(right) && lt == Type::Null);
+                if !loose && !null_cell && lt.accepts(&rt, &self.out) == Cast::Incompatible {
                     let code = if matches!(op, StrictEq | Eq | Is) {
                         ErrorCode::ComparisonAlwaysFalse
                     } else {
@@ -3490,6 +3809,7 @@ impl<'s> Analyzer<'s> {
         let lt = self.expr(left);
         let rt = self.expr(right);
         let target = strip_non_null(left);
+        self.java_shadow_write(e, target, op == Assign, false);
         self.forget_narrowing(target);
         if self.flow
             && op == Assign
@@ -3568,6 +3888,38 @@ impl<'s> Analyzer<'s> {
             CoalesceAssign => Type::union(vec![lt.clone(), rt.clone()]),
             _ => Type::Any,
         };
+        // Oracle (bcc97d9): in v5, `-=`, `*=`, `/=` and `**=` on a value that is not a number
+        // give a number.
+        let value_t = if self.v5()
+            && matches!(op, SubAssign | MulAssign | DivAssign | PowAssign)
+            && !lt.is_any()
+            && arith_result(ArithOp::Mul, &lt, &rt).is_any()
+        {
+            Type::union(vec![Type::Real, Type::Int])
+        } else {
+            value_t
+        };
+        if self.v5() {
+            let target_enum = match self.out.bindings.get(&NodeId::of(strip_parens(target))) {
+                Some(Binding::Local(v)) if self.out.vars[*v].declared.is_some() => {
+                    self.enums.vars.get(v).copied()
+                }
+                Some(Binding::Global(g)) => self.enums.globals.get(g).copied(),
+                _ => None,
+            };
+            match op {
+                Assign | CoalesceAssign => {
+                    // Only a type written in the program counts (not a strict-mode inference).
+                    let d = match self.out.bindings.get(&NodeId::of(strip_parens(target))) {
+                        Some(Binding::Local(v)) => self.out.vars[*v].declared.clone(),
+                        Some(Binding::Global(g)) => self.out.globals[*g].declared.clone(),
+                        _ => self.target_declared_type(target),
+                    };
+                    self.check_enum_store(target_enum, d.as_ref(), right, &rt);
+                }
+                _ => self.check_enum_update(strip_parens(target), e.span),
+            }
+        }
         let checked = matches!(
             op,
             Assign | AddAssign | SubAssign | MulAssign | DivAssign | PowAssign | CoalesceAssign
@@ -3621,6 +3973,18 @@ impl<'s> Analyzer<'s> {
             };
         }
         let obj_text = self.text(object.span);
+        // Oracle (bcc97d9): the debug-size functions are `System` members from v5 only.
+        if self.version < 5
+            && matches!(member, "getUsedDebug" | "getMaxDebug")
+            && matches!(self.out.bindings.get(&NodeId::of(object)), Some(Binding::BuiltinClass(b)) if b == "System")
+        {
+            self.err(
+                ErrorCode::ClassStaticMemberDoesNotExist,
+                name.span,
+                vec!["System".into(), member.to_string()],
+            );
+            return Type::Any;
+        }
         if as_callee
             && let Type::Instance(c) = ot
             && !self.method_info(c, member, false).is_empty()
@@ -3645,6 +4009,11 @@ impl<'s> Analyzer<'s> {
             Type::Instance(c) => {
                 let c = *c;
                 if let Some((decl, f)) = self.field_info(c, member, false) {
+                    if matches!(object.kind, ExprKind::This)
+                        && let Some(s) = self.java_shadow(member)
+                    {
+                        return self.record_java_shadow(e, s);
+                    }
                     self.check_field_access(e, c, decl, &f, false);
                     return f.declared.unwrap_or(Type::Any);
                 }
@@ -3684,6 +4053,11 @@ impl<'s> Analyzer<'s> {
                 }
                 if !self.method_info(c, member, true).is_empty() {
                     return self.method_value_type(c, member, true);
+                }
+                if self.out.classes[c].enum_info.is_some()
+                    && matches!(member, "values" | "fromValue" | "fromName" | "nameOf")
+                {
+                    return Type::any_function();
                 }
                 match member {
                     "name" => return Type::Str,
@@ -3916,6 +4290,14 @@ impl<'s> Analyzer<'s> {
                     self.arity_incompatible(e.span, &arg_ts, &ps, self.strict);
                 } else {
                     self.check_call_args(e.span, &arg_ts, &ps, false, args);
+                    if self.v5() {
+                        let pvs = self.out.funcs[f].params.clone();
+                        for ((a, at), pv) in args.iter().zip(&arg_ts).zip(pvs) {
+                            let target = self.enums.vars.get(&pv).copied();
+                            let declared = self.out.vars[pv].declared.clone();
+                            self.check_enum_store(target, declared.as_ref(), a, at);
+                        }
+                    }
                 }
                 // v5 generics: a return type `T` is the type of the argument bound to `T`.
                 if let Some(g) = self.generic_fns.get(&f)
@@ -4022,7 +4404,10 @@ impl<'s> Analyzer<'s> {
                 } else if none && !ct.is_any() {
                     self.not_callable(e, callee, &ct, &arg_ts);
                 }
-                match &ct {
+                // A nullable function value (a typed array's element) gives its return type
+                // too (oracle bcc97d9: `t[0](c)` into a typed destination is not cast).
+                let base = ct.without_null();
+                match &base {
                     Type::Function(f) => {
                         if (n < f.min || n > f.max) && f.max != 0
                             || (f.max == 0 && f.min == 0 && n > 0 && !f.params.is_empty())
@@ -4183,7 +4568,9 @@ impl<'s> Analyzer<'s> {
             let ctors = self.out.classes[k].constructors.clone();
             if let Some(m) = ctors.iter().find(|m| m.min <= n && n <= m.max) {
                 let ps = self.param_types(m.func);
-                self.check_call_args(span, args, &ps, true, &[]);
+                // Oracle (bcc97d9): an incompatible constructor argument is an error in strict
+                // mode only (a warning otherwise; the call is checked at run time).
+                self.check_call_args(span, args, &ps, false, &[]);
                 return;
             }
             if !ctors.is_empty() {
@@ -4192,18 +4579,20 @@ impl<'s> Analyzer<'s> {
         }
     }
 
-    /// A file path argument (`fileRead`, host functions with a file argument): it must be a
-    /// string literal, `FILE_PATH_EXPECTED` otherwise; a literal names a file this run does not
-    /// have, `FILE_NOT_FOUND`. Both are reported at the argument (at the callee without one).
-    fn file_argument(&mut self, callee: &Expr, args: &[Expr]) {
+    /// A file path argument (`fileRead`, host functions with a file argument): a string
+    /// literal names a file read at compile time (this run has none: `FILE_NOT_FOUND`); a
+    /// path computed at run time is read then (oracle bcc97d9), unless its type cannot be a
+    /// string (`FILE_PATH_EXPECTED`). Reported at the argument (at the callee without one).
+    fn file_argument(&mut self, callee: &Expr, args: &[Expr], arg_ts: &[Type]) {
         let span = args.first().map_or(callee.span, |a| a.span);
-        let code = if args
-            .first()
-            .is_some_and(|a| matches!(a.kind, ExprKind::String(_)))
-        {
-            ErrorCode::FileNotFound
-        } else {
-            ErrorCode::FilePathExpected
+        let code = match (args.first(), arg_ts.first()) {
+            (Some(a), _) if matches!(a.kind, ExprKind::String(_)) => ErrorCode::FileNotFound,
+            (Some(_), Some(t))
+                if Type::Str.nullable().accepts(t, &self.out) != Cast::Incompatible =>
+            {
+                return;
+            }
+            _ => ErrorCode::FilePathExpected,
         };
         self.err(code, span, vec![]);
     }
@@ -4239,7 +4628,7 @@ impl<'s> Analyzer<'s> {
                 if f.file_argument {
                     // Like `fileRead`: the path must be a literal, replaced by the file's text
                     // at compile time.
-                    self.file_argument(callee, args);
+                    self.file_argument(callee, args, arg_ts);
                 }
                 let params: Vec<Type> = f.params.iter().map(|p| host_type(&p.ty)).collect();
                 self.check_arg_types(e.span, &params, Some(&params), arg_ts, args);
@@ -4301,7 +4690,7 @@ impl<'s> Analyzer<'s> {
                     return Type::Any;
                 }
                 if name == "fileRead" {
-                    self.file_argument(callee, args);
+                    self.file_argument(callee, args, arg_ts);
                 }
                 self.check_system_args(e.span, name, arg_ts, args);
                 signatures::return_type(name, arg_ts)
@@ -4437,6 +4826,27 @@ impl<'s> Analyzer<'s> {
             .cloned()
             .unwrap_or(Type::Any);
         let member = name.name.as_str();
+        if self.v5() {
+            if let Some(c) = self.enum_class_value(object)
+                && let Some(t) = self.enum_static_call(c, member, n, name.span)
+            {
+                return t;
+            }
+            if let Some(c) = self.enum_of(object)
+                && let Some(t) = self.enum_instance_call(c, member, n, name.span)
+            {
+                self.out.enum_exprs.insert(NodeId::of(object), c);
+                if let Some((_, m)) = self
+                    .method_info(c, member, false)
+                    .into_iter()
+                    .find(|(_, m)| m.min <= n && n <= m.max)
+                {
+                    let ps = self.param_types(m.func);
+                    self.check_call_args(e.span, arg_ts, &ps, true, &[]);
+                }
+                return t;
+            }
+        }
         match (&object.kind, &ot) {
             (ExprKind::Super, _) => {
                 let Some(ctx) = self.class_ctx else {

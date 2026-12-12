@@ -130,9 +130,8 @@ pub fn value_order(a: &Value, b: &Value, v1: bool) -> Ordering {
         (Value::Int(x), Value::Int(y)) => x.cmp(y),
         (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
         (Value::Str(x), Value::Str(y)) => x.units().cmp(y.units()),
-        // An integer against a real exactly (Java `compareNumbers`).
-        (Value::Int(x), Value::Real(y)) => super::array::long_double_cmp(*x, *y),
-        (Value::Real(x), Value::Int(y)) => super::array::long_double_cmp(*y, *x).reverse(),
+        // An integer against a real as reals (exact comparison is v5 only; LeekScript
+        // bcc97d9).
         _ if a.is_number() && b.is_number() => double_cmp(num_f64(a), num_f64(b)),
         _ if a.type_id() == crate::value::TYPE_ARRAY => container_len(a).cmp(&container_len(b)),
         _ => Ordering::Equal,
@@ -576,7 +575,7 @@ fn min_max(h: &mut dyn Host, args: &[Value], want: i32) -> Result<Value, Runtime
     let a = larr(h, args, 0)?;
     let values = a.values();
     h.ctx().charge(1 + 2 * values.len() as i64)?;
-    let r = pick_minmax(&values, want);
+    let r = pick_minmax(&values, want, h.ctx().v(5));
     clone_value(h.ctx(), &r, 1)
 }
 

@@ -11,6 +11,7 @@ impl Parser<'_> {
         // (an approximation of the reference, which collects them file by file as it
         // includes them).
         let mut names = Vec::new();
+        let enums = self.version.at_least(5);
         let lists = std::iter::once(&self.toks).chain(
             self.includes
                 .iter()
@@ -18,7 +19,9 @@ impl Parser<'_> {
         );
         for toks in lists {
             for w in toks.windows(2) {
-                if w[0].is_kw(Keyword::Class) && w[1].kind == TokenKind::Ident {
+                if (w[0].is_kw(Keyword::Class) || (enums && w[0].is_kw(Keyword::Enum)))
+                    && w[1].kind == TokenKind::Ident
+                {
                     names.push(w[1].text.clone());
                 }
             }
@@ -40,6 +43,11 @@ impl Parser<'_> {
                 }
                 TokenKind::Keyword(Keyword::Function) => self.fp_function()?,
                 TokenKind::Keyword(Keyword::Class) if self.peek(1).kind == TokenKind::Ident => {
+                    self.fp_class()?
+                }
+                TokenKind::Keyword(Keyword::Enum)
+                    if self.version.at_least(5) && self.peek(1).kind == TokenKind::Ident =>
+                {
                     self.fp_class()?
                 }
                 TokenKind::Keyword(Keyword::Import) if !self.version.at_least(5) => {

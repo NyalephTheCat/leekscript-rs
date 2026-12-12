@@ -1,13 +1,14 @@
 //! Big-integer arithmetic with the size cap and the operation charges of operations §3.11.
 //!
-// Spec §3.11 lists the big-integer charges tersely. Interpretation used here:
-// * every big result is a *creation*: `C(4 + ⌊bits/1000⌋)` (bits of the result);
-// * add/sub: `C(1 + ⌊bits/1000⌋)` for each operand (two charges);
-// * mul/div/mod: `C(mulCost(bitsA, bitsB))`, mulCost(a, b) = 1 + max(1, a/64)·max(1, b/64)/8;
+// Charges (oracle bcc97d9, upstream 7d80a61 "cost of big_integer by their size in words"),
+// with `words(x) = ⌈bits(x) / 64⌉`:
+// * every big result is a *creation*: `C(16)`;
+// * add/sub/and/or/xor/not: `C(1 + 3·max(words))` over the operands;
+// * mul: `C(mulCost(bitsA, bitsB))`, mulCost(a, b) = 1 + ⌊max(1, a/64)·max(1, b/64)·4 / 8⌋;
+// * div/mod: `C(max(mulCost(bitsA, bitsB), 1 + 3·words(dividend)))`;
 // * pow: trivial cases `C(1 + ⌊bits/1000⌋)`, otherwise `C(mulCost(r/2, r/2))`, r = exp × bits;
-// * and/or/xor/not: `C(⌊b/k⌋ + ⌊b/1000⌋)` per operand with k = 128 / 512 / 256 / 256;
-// * shifts: `C(1 + ⌊bits/1000⌋)`, or `C(shift/2000 + ⌊bits/1000⌋)` for effective left shifts
-//   ≥ 4000 (a right shift, or `x >> -n`'s mirror, is always the cheap form).
+// * shifts: `C(1 + words(result))`;
+// * setBit: `C(1 + 2·words(result))`.
 
 use num_bigint::BigInt;
 use num_integer::Integer;
@@ -57,19 +58,32 @@ pub fn too_big(bits: i64) -> RuntimeError {
     )))
 }
 
+/// Operations of creating a big integer.
+pub const CREATION_COST: i64 = 16;
+
 /// Creates a big-integer value: size check (`OUT_OF_MEMORY` over 2^20 bits), creation charge
-/// `C(4 + ⌊bits/1000⌋)`, RAM `⌊bits/64⌋`.
+/// `C(16)`, RAM `⌊bits/64⌋`.
 pub fn make(ctx: &mut Ctx, v: BigInt) -> Result<Value, RuntimeError> {
     let b = java_bit_length(&v);
     if b > MAX_BIG_BITS {
         return Err(too_big(b as i64));
     }
-    ctx.charge(4 + b as i64 / 1000)?;
+    ctx.charge(CREATION_COST)?;
     Value::big(&ctx.ram, v)
 }
 
+/// 64-bit words of a number of `bits` bits.
+pub fn words(bits: i64) -> i64 {
+    (bits + 63) / 64
+}
+
 fn mul_cost(a: i64, b: i64) -> i64 {
-    1 + (a / 64).max(1) * (b / 64).max(1) / 8
+    1 + (a / 64).max(1) * (b / 64).max(1) * 4 / 8
+}
+
+/// Linear operations (`+ - & | ^ ~`): 3 per word of the largest operand.
+fn linear_cost(a: i64, b: i64) -> i64 {
+    1 + 3 * words(a.max(b))
 }
 
 /// Binary big-integer operators.
@@ -99,8 +113,7 @@ pub fn binop(ctx: &mut Ctx, op: BigOp, a: &BigInt, b: &BigInt) -> Result<Value, 
     let (ba, bb) = (bits(a), bits(b));
     let r = match op {
         BigOp::Add | BigOp::Sub => {
-            ctx.charge(1 + ba / 1000)?;
-            ctx.charge(1 + bb / 1000)?;
+            ctx.charge(linear_cost(ba, bb))?;
             if op == BigOp::Add { a + b } else { a - b }
         }
         BigOp::Mul => {
@@ -111,20 +124,15 @@ pub fn binop(ctx: &mut Ctx, op: BigOp, a: &BigInt, b: &BigInt) -> Result<Value, 
             a * b
         }
         BigOp::Div | BigOp::Rem => {
-            ctx.charge(mul_cost(ba, bb))?;
+            // At least one pass over the dividend.
+            ctx.charge(mul_cost(ba, bb).max(1 + 3 * words(ba)))?;
             if b.is_zero() {
-                return Err(RuntimeError::division_by_zero());
+                return Err(RuntimeError::big_division_by_zero_in(ctx.v(5)));
             }
             if op == BigOp::Div { a / b } else { a % b }
         }
         BigOp::And | BigOp::Or | BigOp::Xor => {
-            let k = match op {
-                BigOp::And => 128,
-                BigOp::Or => 512,
-                _ => 256,
-            };
-            ctx.charge(ba / k + ba / 1000)?;
-            ctx.charge(bb / k + bb / 1000)?;
+            ctx.charge(linear_cost(ba, bb))?;
             match op {
                 BigOp::And => a & b,
                 BigOp::Or => a | b,
@@ -157,18 +165,13 @@ pub fn shift_left(ctx: &mut Ctx, a: &BigInt, count: i64) -> Result<Value, Runtim
         return Err(too_big(b + count));
     }
     let mag = count.unsigned_abs() as i64;
-    // Billed on the effective direction: only a left shift grows the number, so only a left
-    // shift of 4000 bits or more costs by its amount (`x >> -n` costs like `x << n`).
-    if count >= 4000 {
-        ctx.charge(mag / 2000 + b / 1000)?;
-    } else {
-        ctx.charge(1 + b / 1000)?;
-    }
     let r = if count >= 0 {
         a << (count as usize)
     } else {
         floor_shr(a, mag as u64)
     };
+    // One operation per word of the result.
+    ctx.charge(1 + words(bits(&r)))?;
     make(ctx, r)
 }
 
@@ -187,8 +190,7 @@ pub fn floor_shr(a: &BigInt, n: u64) -> BigInt {
 
 /// Bitwise not (`-a - 1`).
 pub fn not(ctx: &mut Ctx, a: &BigInt) -> Result<Value, RuntimeError> {
-    let b = bits(a);
-    ctx.charge(b / 256 + b / 1000)?;
+    ctx.charge(linear_cost(bits(a), 0))?;
     make(ctx, -a - 1)
 }
 

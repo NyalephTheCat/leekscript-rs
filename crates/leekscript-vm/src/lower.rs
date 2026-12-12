@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use leekscript_analysis::{Analysis, Binding, Cast, FuncId, Type};
+use leekscript_analysis::{Analysis, Binding, Cast, FuncId, JavaShadow, Type};
 use leekscript_runtime::stdlib::{self, FnDef, Lookup};
 use leekscript_runtime::value::BuiltinClass;
 use leekscript_runtime::{LStr, Value, Visibility};
@@ -44,6 +44,9 @@ pub(crate) struct Lowerer<'a> {
     host: Option<&'a ManifestIndex<'a>>,
     funcs: Vec<Option<Func>>,
     cur: FuncId,
+    /// Every `return` of the function being lowered so far gives a value of exactly its
+    /// declared return type.
+    returns_fit: bool,
     class_ctx: Option<usize>,
     /// `static final` fields initialised by a literal.
     constants: HashMap<(usize, String), Value>,
@@ -73,6 +76,7 @@ impl<'a> Lowerer<'a> {
             host,
             funcs: (0..an.funcs.len()).map(|_| None).collect(),
             cur: 0,
+            returns_fit: true,
             class_ctx: None,
             constants: HashMap::new(),
             elim: HashMap::new(),
@@ -200,10 +204,19 @@ impl<'a> Lowerer<'a> {
                 _ => s,
             })
             .collect();
-        // Static final literal fields.
+        // Static final literal fields (and the constants of enums).
         for s in &top {
             if let StmtKind::Class(c) = &s.kind {
                 let id = self.an.class_names[&c.name.name];
+                if let Some(info) = &self.an.classes[id].enum_info {
+                    for (name, v) in &info.constants {
+                        let v = match v {
+                            leekscript_analysis::EnumValue::Int(i) => Value::Int(*i),
+                            leekscript_analysis::EnumValue::Str(s) => Value::Str(self.intern(s)),
+                        };
+                        self.constants.insert((id, name.clone()), v);
+                    }
+                }
                 for m in &c.members {
                     if let ast::MemberKind::Field {
                         name,
@@ -302,6 +315,7 @@ impl<'a> Lowerer<'a> {
             ret: Conv::None,
             ret_default: Value::Null,
         });
+        let global_defaults = self.global_defaults();
         // Class init contexts have no body.
         let funcs = self
             .funcs
@@ -323,6 +337,7 @@ impl<'a> Lowerer<'a> {
             funcs,
             classes,
             globals: self.an.globals.len(),
+            global_defaults,
             files: self
                 .sources
                 .files()
@@ -642,6 +657,25 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
+        if let Some(info) = &info.enum_info {
+            for (name, _) in &info.constants {
+                let v = self
+                    .constants
+                    .get(&(id, name.clone()))
+                    .cloned()
+                    .unwrap_or_default();
+                static_fields.push(FieldDef {
+                    name: name.clone(),
+                    init_conv: Conv::None,
+                    conv: Conv::None,
+                    init: Some(Expr::Const(v.clone())),
+                    default: v.clone(),
+                    visibility: Visibility::Public,
+                    is_final: true,
+                    constant: Some(v),
+                });
+            }
+        }
         self.class_ctx = None;
         let vis = |a: ast::Access| match a {
             ast::Access::Private => Visibility::Private,
@@ -728,11 +762,20 @@ impl<'a> Lowerer<'a> {
                 by_ref: p.reference.is_some(),
             });
         }
+        let saved_fit = std::mem::replace(&mut self.returns_fit, true);
         let body = self.stmts(body);
+        let fit = std::mem::replace(&mut self.returns_fit, saved_fit);
         let info = &self.an.funcs[id];
         let (ret, ret_default) = if info.ret_declared {
             (
-                strip_content(self.conv(&info.ret)),
+                // Oracle (TestFunction.java:251, bcc97d9): an anonymous function whose
+                // returns are all statically of its return type converts none of them (a
+                // typed function element's result is returned as is).
+                if kind == FuncKind::Lambda && fit {
+                    Conv::None
+                } else {
+                    strip_content(self.conv(&info.ret))
+                },
                 default_of(&info.ret, self.v5()),
             )
         } else {
@@ -897,8 +940,11 @@ impl<'a> Lowerer<'a> {
                                 Some(d) => self.slot_conv(d, e),
                                 None => nullable_container(conv),
                             };
-                            // Oracle: v1 does not convert a declaration's initial value.
-                            if self.v1() {
+                            // Oracle: v1 does not convert a declaration's initial value; nor
+                            // does v2–4 for a captured `real` (bcc97d9).
+                            if self.v1()
+                                || (var.captured && !self.v5() && matches!(conv, Conv::Real(_)))
+                            {
                                 conv = Conv::None;
                             }
                             (Some(self.v1_store(e, x)), c)
@@ -959,6 +1005,24 @@ impl<'a> Lowerer<'a> {
             StmtKind::Return(r) => {
                 let info = &self.an.funcs[self.cur];
                 let ret = info.ret_declared.then(|| info.ret.clone());
+                if let Some(t) = &ret {
+                    let exact = r.value.as_ref().is_some_and(|e| {
+                        let vt = self.an.type_of(e);
+                        // Same type, or a widening that changes no value (not to a
+                        // number type).
+                        !vt.is_any()
+                            && match t.accepts(&vt, self.an) {
+                                Cast::Equals => true,
+                                Cast::Upcast => {
+                                    !matches!(t.without_null(), Type::Real | Type::Big | Type::Int)
+                                }
+                                _ => false,
+                            }
+                    });
+                    if !exact || r.optional {
+                        self.returns_fit = false;
+                    }
+                }
                 let (x, c) = match &r.value {
                     Some(e) => {
                         let (x, c) = self.typed_value(e, ret.as_ref());
@@ -1266,6 +1330,36 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// The value of each global before its declaration runs (oracle bcc97d9): a global of a
+    /// primitive type (declared, or in strict mode inferred) holds its type's default (`0`,
+    /// `0.0`, `false`, `""`, `0L`); the others null. (Typed arrays read as `[]` upstream: not
+    /// modelled.)
+    fn global_defaults(&self) -> Vec<Value> {
+        let ds: Vec<Value> = self
+            .an
+            .globals
+            .iter()
+            .map(|g| {
+                let t = match (&g.declared, self.strict) {
+                    (Some(t), _) => t.clone(),
+                    (None, true) => g.ty.clone(),
+                    (None, false) => return Value::Null,
+                };
+                match t {
+                    Type::Int | Type::Real | Type::Bool | Type::Str | Type::Big => {
+                        default_of(&t, true)
+                    }
+                    _ => Value::Null,
+                }
+            })
+            .collect();
+        if ds.iter().all(Value::is_null) {
+            Vec::new()
+        } else {
+            ds
+        }
+    }
+
     /// Conversion of a global (same rule as [`Self::var_conv`]).
     fn global_conv(&self, g: usize) -> Conv {
         let info = &self.an.globals[g];
@@ -1299,13 +1393,44 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// `e` reads the hidden Java parameter `ai` or `values` (v2–4 anonymous functions of
+    /// methods), which equal nothing (TestClass.java:762).
+    fn is_java_ai(&self, e: &ast::Expr) -> bool {
+        let e = match &e.kind {
+            ExprKind::Paren(inner) => inner,
+            _ => e,
+        };
+        matches!(
+            self.an.java_shadow.get(&leekscript_analysis::NodeId::of(e)),
+            Some(JavaShadow::Ai | JavaShadow::Values)
+        )
+    }
+
+    /// `e` (in parentheses or not) reads an element of a container of a primitive element
+    /// type: the container, the index and the non-nullable element conversion.
+    fn primitive_cell<'e>(&self, e: &'e ast::Expr) -> Option<(&'e ast::Expr, &'e ast::Expr, Conv)> {
+        match &e.kind {
+            ExprKind::Paren(inner) => self.primitive_cell(inner),
+            ExprKind::Index {
+                target,
+                index,
+                optional: false,
+            } => {
+                let c = self.elem_convs(&self.an.type_of(&**target)).1;
+                matches!(c, Conv::Int(_) | Conv::Real(_) | Conv::Bool(_))
+                    .then_some((&**target, &**index, c))
+            }
+            _ => None,
+        }
+    }
+
     /// Lowers `e` as a value stored into a slot of type `target`: literal containers get
     /// their elements converted; the slot conversion keeps its v5 content check only when the
     /// static types do not already guarantee it.
     fn typed_value(&mut self, e: &ast::Expr, target: Option<&Type>) -> (Expr, i64) {
         let (x, c) = self.expr(e);
         let Some(target) = target else { return (x, c) };
-        (convert_literal(x, target), c)
+        (convert_literal(x, target, self.v5()), c)
     }
 
     /// [`Self::store_conv`] for an expression: literal containers are never checked.
@@ -1451,6 +1576,19 @@ impl<'a> Lowerer<'a> {
             let (x, c) = self.typed_value(a, declared.as_ref());
             cost += c;
             out.push(match &declared {
+                // Oracle (TestClass.java:802): a literal null passes a method's or a
+                // constructor's container parameter.
+                Some(_)
+                    if is_null_literal(a)
+                        && matches!(
+                            self.an.funcs[f].kind,
+                            leekscript_analysis::FuncKind::Method(_)
+                                | leekscript_analysis::FuncKind::StaticMethod(_)
+                                | leekscript_analysis::FuncKind::Constructor(_)
+                        ) =>
+                {
+                    x
+                }
                 Some(t) => self.checked(x, t, a, Some(i as u32)),
                 None => x,
             });
@@ -1652,6 +1790,16 @@ impl<'a> Lowerer<'a> {
 
     /// Lowers an assignment target; returns the place and its static cost.
     fn place(&mut self, e: &ast::Expr) -> (Place, i64) {
+        if let Some(JavaShadow::Local(v)) = self
+            .an
+            .java_shadow
+            .get(&leekscript_analysis::NodeId::of(e))
+            .copied()
+        {
+            // The field access's cost (oracle bcc97d9).
+            let conv = self.var_conv(v);
+            return (self.var_place(v, conv), 1);
+        }
         match &e.kind {
             ExprKind::Paren(inner) => self.place(inner),
             ExprKind::Postfix {
@@ -1726,6 +1874,23 @@ impl<'a> Lowerer<'a> {
 
     /// Lowers an expression; returns it with its static cost.
     pub(crate) fn expr(&mut self, e: &ast::Expr) -> (Expr, i64) {
+        if let Some(s) = self
+            .an
+            .java_shadow
+            .get(&leekscript_analysis::NodeId::of(e))
+            .copied()
+        {
+            // Oracle: `this.u_x` and `u_x` cost 1, `this['u_x']` nothing.
+            let cost = i64::from(!matches!(e.kind, ExprKind::Index { .. }));
+            return match s {
+                JavaShadow::Local(v) => (self.var_expr(v), cost),
+                JavaShadow::Thiz => (Expr::Const(Value::Null), 1),
+                JavaShadow::Ai | JavaShadow::Values => (
+                    Expr::Call(Callee::Static(0, "#java:values".into()), vec![]),
+                    0,
+                ),
+            };
+        }
         match &e.kind {
             ExprKind::Error => (Expr::Const(Value::Null), 0),
             ExprKind::Number(n) if matches!(n.value, ast::NumberValue::BigInteger(_)) => {
@@ -2053,16 +2218,21 @@ impl<'a> Lowerer<'a> {
                 by_ref: false,
             });
         }
+        let saved_fit = std::mem::replace(&mut self.returns_fit, true);
         let body = match &l.body {
             ast::LambdaBody::Expr(x) => {
                 let (x, c) = self.expr(x);
+                self.returns_fit = false;
                 vec![Stmt::Return(Some(x), c)]
             }
             ast::LambdaBody::Block(b) => self.stmts(&b.statements),
         };
+        let fit = std::mem::replace(&mut self.returns_fit, saved_fit);
         let info = &self.an.funcs[id];
         let (ret, ret_default) = if info.ret_declared {
-            (conv_of(&info.ret), default_of(&info.ret, self.v5()))
+            // Returns all statically of the return type: none converted (see lower_body).
+            let ret = if fit { Conv::None } else { conv_of(&info.ret) };
+            (ret, default_of(&info.ret, self.v5()))
         } else {
             (Conv::None, Value::Null)
         };
@@ -2191,6 +2361,14 @@ impl<'a> Lowerer<'a> {
             }
             UnaryOp::BitNot => {
                 let (x, c) = self.expr(operand);
+                // Same rule as the binary bitwise operators (oracle bcc97d9): v1–4 read a
+                // big value held by a non-big static type as its low 64 bits.
+                let t = self.an.type_of(operand);
+                let x = if statically_big(&t) || self.v5() {
+                    x
+                } else {
+                    low64(x, &t)
+                };
                 (Expr::Unary(UnOp::BitNot, Box::new(x)), c + 1)
             }
             UnaryOp::Ref => self.expr(operand),
@@ -2269,9 +2447,68 @@ impl<'a> Lowerer<'a> {
                 let (a, ac) = self.expr(left);
                 (Expr::Left(Box::new(a)), ac)
             }
+            Instanceof
+                if self.v5()
+                    && matches!(
+                        self.an.binding(right),
+                        Some(Binding::Class(c)) if self.an.classes[*c].enum_info.is_some()
+                    ) =>
+            {
+                let Some(Binding::Class(c)) = self.an.binding(right).cloned() else {
+                    unreachable!()
+                };
+                let (a, ac) = self.expr(left);
+                // Oracle: `x instanceof Color` costs 4 (a table lookup), whatever the size.
+                (Expr::Call(Callee::Static(c, "#is".into()), vec![a]), ac + 3)
+            }
+            Eq | Ne | StrictEq | StrictNe | Is | IsNot
+                if self.is_java_ai(left) || self.is_java_ai(right) =>
+            {
+                // Oracle (bcc97d9): v2–4 `ai` (the AI object) equals nothing.
+                let other = if self.is_java_ai(left) { right } else { left };
+                let (x, c) = self.expr(other);
+                let r = || Expr::Const(Value::Bool(matches!(op, Ne | StrictNe | IsNot)));
+                // The read of `ai` and the comparison: 1 each.
+                (
+                    Expr::Ternary(Box::new(x), Box::new(r()), Box::new(r())),
+                    c + 2,
+                )
+            }
+            Eq | Ne | StrictEq | StrictNe | Is | IsNot
+                if self.strict
+                    && !self.v5()
+                    && (is_null_literal(left) && self.primitive_cell(right).is_some()
+                        || is_null_literal(right) && self.primitive_cell(left).is_some()) =>
+            {
+                // Oracle (bcc97d9): v1–4 strict compare a primitive element with null as the
+                // element's type: a missing element fails the cast.
+                let cell = |vm: &mut Self, e: &ast::Expr| -> (Expr, i64) {
+                    match vm.primitive_cell(e) {
+                        Some((target, index, conv)) => {
+                            let (t, tc) = vm.expr(target);
+                            let (i, ic) = vm.expr(index);
+                            let read = Expr::Index(Box::new(t), Box::new(i), false, conv.clone());
+                            (Expr::NonNull(Box::new(read), conv), tc + ic)
+                        }
+                        None => vm.expr(e),
+                    }
+                };
+                let (a, ac) = cell(self, left);
+                let (b, bc) = cell(self, right);
+                let bop = match op {
+                    Eq if self.legacy() => BinOp::LooseEq,
+                    Ne if self.legacy() => BinOp::LooseNe,
+                    Eq | StrictEq | Is => BinOp::Eq,
+                    _ => BinOp::Ne,
+                };
+                (Expr::Binary(bop, Box::new(a), Box::new(b)), ac + bc + 1)
+            }
             StrictEq if matches!(right.kind, ExprKind::Null) => {
                 let lt = self.an.type_of(left);
-                if matches!(lt, Type::Bool | Type::Int | Type::Real) {
+                // Oracle (bcc97d9): v5 strict reads a missing primitive element as null.
+                if matches!(lt, Type::Bool | Type::Int | Type::Real)
+                    && !(self.strict && self.primitive_cell(left).is_some())
+                {
                     return (Expr::IsNullFalse, 1);
                 }
                 let (a, ac) = self.expr(left);
@@ -2357,7 +2594,12 @@ impl<'a> Lowerer<'a> {
                         | BinOp::UShr
                 ) {
                     let (tl, tr) = (self.an.type_of(left), self.an.type_of(right));
-                    if statically_big(&tl) || statically_big(&tr) {
+                    // Oracle (upstream 7d80a61): v5 also when an operand may hold one (any,
+                    // a union with big_integer): the operator follows the run-time values.
+                    if statically_big(&tl)
+                        || statically_big(&tr)
+                        || (self.v5() && (may_be_big(&tl) || may_be_big(&tr)))
+                    {
                         (a, b)
                     } else {
                         (low64(a, &tl), low64(b, &tr))
@@ -2520,6 +2762,13 @@ impl<'a> Lowerer<'a> {
 
     fn call(&mut self, e: &ast::Expr, callee: &ast::Expr, args: &[ast::Expr]) -> (Expr, i64) {
         let _ = e;
+        // Oracle (bcc97d9): v2–4 `typeOf(ai)` in an anonymous function of a method is 0.
+        if let (ExprKind::Ident(n), [a]) = (&callee.kind, args)
+            && n == "typeOf"
+            && self.is_java_ai(a)
+        {
+            return (Expr::Const(Value::Int(0)), 2);
+        }
         match &callee.kind {
             ExprKind::Super => {
                 let f = self
@@ -2593,6 +2842,24 @@ impl<'a> Lowerer<'a> {
                 optional,
             } => {
                 match self.an.binding(&**object).cloned() {
+                    Some(Binding::Class(c))
+                        if self.an.classes[c].enum_info.is_some()
+                            && matches!(
+                                name.name.as_str(),
+                                "values" | "fromValue" | "fromName" | "nameOf"
+                            )
+                            && !self.an.classes[c]
+                                .static_methods
+                                .iter()
+                                .any(|m| m.name == name.name) =>
+                    {
+                        let (xs, ac) = self.args(args);
+                        // Oracle (bcc97d9): the call costs 2 plus the API's own cost.
+                        return (
+                            Expr::Call(Callee::Static(c, format!("#{}", name.name)), xs),
+                            ac + 2,
+                        );
+                    }
                     Some(Binding::Class(c)) => {
                         if let Some(m) = self.an.classes[c].static_methods.iter().find(|m| {
                             m.name == name.name && m.min <= args.len() && args.len() <= m.max
@@ -2642,6 +2909,27 @@ impl<'a> Lowerer<'a> {
                         Expr::Call(Callee::SuperMethod(c, name.name.clone()), xs),
                         ac + 1,
                     );
+                }
+                if let Some(&c) = self
+                    .an
+                    .enum_exprs
+                    .get(&leekscript_analysis::NodeId::of(&**object))
+                {
+                    let (o, oc) = self.expr(object);
+                    if name.name == "value" && args.is_empty() {
+                        // The value itself (a constant is a literal); oracle bcc97d9: 1 op.
+                        return (o, oc + 1);
+                    }
+                    let f = self.method_of(c, &name.name, args.len(), false);
+                    let (xs, ac) = self.typed_args(f, args);
+                    let (op, call) = match name.name.as_str() {
+                        // Oracle (bcc97d9): a built-in call costs 2 plus its own cost.
+                        "name" | "ordinal" if f.is_none() => (format!("#{}", name.name), 2),
+                        m => (format!("#m:{m}"), 1),
+                    };
+                    let mut all = vec![o];
+                    all.extend(xs);
+                    return (Expr::Call(Callee::Static(c, op), all), oc + ac + call);
                 }
                 let receiver = match self.an.type_of(&**object) {
                     Type::Instance(c) => Some(c),
@@ -2843,6 +3131,16 @@ fn statically_big(t: &Type) -> bool {
     }
 }
 
+/// A type whose values may be big integers without being statically one: `any`, a union
+/// with `big_integer`.
+fn may_be_big(t: &Type) -> bool {
+    match t {
+        Type::Any => true,
+        Type::Union(ms) => ms.iter().any(|m| m == &Type::Big || m == &Type::Any),
+        _ => false,
+    }
+}
+
 /// An operand of the integer form of a bitwise operator: read as 64 bits when it may hold a
 /// big integer at run time.
 fn low64(x: Expr, t: &Type) -> Expr {
@@ -3014,29 +3312,29 @@ pub(crate) fn strip_content(c: Conv) -> Conv {
 }
 
 /// Converts the elements of a literal container to the element type of `target`.
-fn convert_literal(x: Expr, target: &Type) -> Expr {
+fn convert_literal(x: Expr, target: &Type, v5: bool) -> Expr {
     let base = target.without_null();
-    match (x, &base) {
-        (Expr::Array(items), Type::Array(e)) if scalar_elem(e) => {
-            // Oracle: a literal `null` element stays null (`Map<integer, integer> m = [1: null]`).
+    // Oracle (bcc97d9): v1–4 keep the integers of a literal stored as `real` elements; v5
+    // converts them, in nested literals too.
+    let elem = |e: &Type| scalar_elem(e) && (v5 || !matches!(e.without_null(), Type::Real));
+    let item = |i: Expr, e: &Type| -> Expr {
+        if elem(e) {
             let mut c = conv_of(e);
+            // Oracle: a literal `null` element stays null (`Map<integer, integer> m = [1: null]`).
             set_nullable(&mut c);
-            Expr::Array(
-                items
-                    .into_iter()
-                    .map(|i| Expr::Cast(Box::new(i), c.clone()))
-                    .collect(),
-            )
+            Expr::Cast(Box::new(i), c)
+        } else if v5 {
+            convert_literal(i, e, v5)
+        } else {
+            i
         }
-        (Expr::Map(entries), Type::Map(_, v)) if scalar_elem(v) => {
-            let mut c = conv_of(v);
-            set_nullable(&mut c);
-            Expr::Map(
-                entries
-                    .into_iter()
-                    .map(|(k, i)| (k, Expr::Cast(Box::new(i), c.clone())))
-                    .collect(),
-            )
+    };
+    match (x, &base) {
+        (Expr::Array(items), Type::Array(e)) => {
+            Expr::Array(items.into_iter().map(|i| item(i, e)).collect())
+        }
+        (Expr::Map(entries), Type::Map(_, v)) => {
+            Expr::Map(entries.into_iter().map(|(k, i)| (k, item(i, v))).collect())
         }
         (x, _) => x,
     }

@@ -291,7 +291,7 @@ pub fn pow(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
             }
         };
         let (x, y) = (big(h, x)?, big(h, y)?);
-        return crate::operators::pow(h.ctx(), &x, &y);
+        return crate::operators::pow_with(h.ctx(), &x, &y, false);
     }
     r2(h, args, java_pow)
 }
@@ -325,6 +325,12 @@ pub fn rand_int(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError>
     let (Some(a), Some(b)) = (int_param(h, args, 0)?, int_param(h, args, 1)?) else {
         return Ok(Value::Int(0));
     };
+    // Oracle (upstream c0918bf): up to v4 the bounds `[min, max - 1]` are converted to int
+    // (32 bits) once ordered.
+    if !h.ctx().v(5) {
+        let (min, max) = (a.min(b) as i32, a.max(b).wrapping_sub(1) as i32);
+        return Ok(Value::Int(i64::from(h.ctx().rng.get_int(min, max))));
+    }
     // `[min, max)`, drawn in the int range when both bounds fit (bounds beyond it are not
     // truncated).
     let (min, max) = (a.min(b), a.max(b).wrapping_sub(1));
@@ -425,9 +431,12 @@ pub fn set_bit(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> 
         if bit as u64 >= MAX_BIG_BITS {
             return Err(bigops::too_big(bits.max(MAX_BIG_BITS as i64 + 1)));
         }
-        h.ctx().charge(1 + bits / 128)?;
+        let _ = bits;
         let mut n = b.value.clone();
         n.set_bit(bit as u64, value);
+        // Oracle (bcc97d9): 2 per word of the result.
+        h.ctx()
+            .charge(1 + 2 * bigops::words(java_bit_length(&n) as i64))?;
         return bigops::make(h.ctx(), n);
     }
     let (Some(x), Some(bit)) = (int0(h, args)?, int_param(h, args, 1)?) else {

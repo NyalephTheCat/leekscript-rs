@@ -226,7 +226,11 @@ impl VmState {
         let v1 = ctx.version.0 == 1;
         VmState {
             ctx,
-            globals: vec![Value::Null; prog.globals],
+            globals: if prog.global_defaults.len() == prog.globals {
+                prog.global_defaults.clone()
+            } else {
+                vec![Value::Null; prog.globals]
+            },
             globals_init: vec![false; prog.globals],
             classes: Vec::new(),
             named: vec![None; prog.funcs.len()],
@@ -1031,6 +1035,12 @@ impl<'p, 'h> Vm<'p, 'h> {
             if matches!(conv, Conv::Array(..) | Conv::Map(..) | Conv::Set(..)) {
                 return Ok(v);
             }
+        }
+        // Oracle (bcc97d9): a `real` element slot converts integers and keeps other values.
+        if matches!(conv, Conv::Real(_))
+            && !matches!(v, Value::Int(_) | Value::Real(_) | Value::Null)
+        {
+            return Ok(v);
         }
         self.convert(v, conv)
     }
@@ -4065,7 +4075,11 @@ impl<'p, 'h> Vm<'p, 'h> {
                 self.s.reflective += reflective;
                 let r = self.call_index(&o, &k, args, f.class);
                 self.s.reflective -= reflective;
-                r
+                match r {
+                    // Oracle (bcc97d9): `o['m']()` on an object swallows a Java exception.
+                    Err(e) if reflective == 1 && e.host_exception => Ok(Value::Null),
+                    r => r,
+                }
             }
             Callee::SuperCtor(c) => {
                 let Some(p) = self.prog.classes[*c].parent else {
@@ -4316,6 +4330,14 @@ impl<'p, 'h> Vm<'p, 'h> {
         args: Vec<Value>,
         from: Option<ClassIdx>,
     ) -> R<Value> {
+        if let Some(op) = name.strip_prefix("#java:") {
+            // v2–4 Java name collisions (lowering `JavaShadow`).
+            let _ = op;
+            return Err(RuntimeError::new(ErrorCode::UnknownError));
+        }
+        if let Some(op) = name.strip_prefix('#') {
+            return self.enum_call(c, op, args);
+        }
         let n = args.len();
         if let Some((dc, m)) = self.find_method(c, name, n, true) {
             if !self.visible(dc, m.visibility, from) {
@@ -4351,6 +4373,82 @@ impl<'p, 'h> Vm<'p, 'h> {
             &[cname, Value::from(sig.as_str())],
         )?;
         Ok(Value::Null)
+    }
+
+    /// The v5 enum API, lowered to `Callee::Static(enum, "#op")`: `values`, `fromValue`,
+    /// `fromName`, `nameOf` (static); `name`, `ordinal` and `m:<method>` on a value (the first
+    /// argument; `ENUM_UNKNOWN_VALUE` when it is none of the constants); `is` (`instanceof`).
+    fn enum_call(&mut self, c: ClassIdx, op: &str, args: Vec<Value>) -> R<Value> {
+        let consts: Vec<(Rc<str>, Value)> = self.prog.classes[c]
+            .static_fields
+            .iter()
+            .filter_map(|f| Some((Rc::from(f.name.as_str()), f.constant.clone()?)))
+            .collect();
+        let same = |a: &Value, b: &Value| match (a, b) {
+            (Value::Int(x), Value::Int(y)) => x == y,
+            (Value::Str(x), Value::Str(y)) => x == y,
+            _ => false,
+        };
+        let arg = args.first().cloned().unwrap_or_default();
+        let position = |v: &Value| consts.iter().position(|(_, k)| same(k, v));
+        match op {
+            "values" => {
+                self.s.ctx.charge(consts.len() as i64)?;
+                let ram = self.s.ctx.ram.clone();
+                let vs = consts.iter().map(|(_, v)| v.clone()).collect();
+                Ok(Value::Array(Array::from_vec(&ram, vs)?))
+            }
+            "fromValue" => {
+                self.s.ctx.charge(1)?;
+                Ok(position(&arg).map_or(Value::Null, |i| consts[i].1.clone()))
+            }
+            "fromName" => {
+                self.s.ctx.charge(1)?;
+                let found = match &arg {
+                    Value::Str(s) => consts
+                        .iter()
+                        .find(|(n, _)| s.to_string_lossy() == **n)
+                        .map(|(_, v)| v.clone()),
+                    _ => None,
+                };
+                Ok(found.unwrap_or(Value::Null))
+            }
+            "nameOf" => {
+                self.s.ctx.charge(1)?;
+                Ok(position(&arg).map_or(Value::Null, |i| Value::from(&*consts[i].0)))
+            }
+            "is" => {
+                self.s.ctx.charge(1)?;
+                Ok(Value::Bool(position(&arg).is_some()))
+            }
+            _ => {
+                self.s.ctx.charge(1)?;
+                let Some(i) = position(&arg) else {
+                    return Err(RuntimeError::new(ErrorCode::EnumUnknownValue));
+                };
+                match op {
+                    "name" => Ok(Value::from(&*consts[i].0)),
+                    "ordinal" => Ok(Value::Int(i as i64)),
+                    _ => {
+                        let method = op.strip_prefix("m:").unwrap_or(op);
+                        let mut args = args;
+                        let this = args.remove(0);
+                        let n = args.len();
+                        match self.find_method(c, method, n, false) {
+                            Some((dc, m)) => self.invoke(
+                                m.func,
+                                args,
+                                this,
+                                Some(dc),
+                                self.s.no_env.clone(),
+                                true,
+                            ),
+                            None => Ok(Value::Null),
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// `o.name(args)`; `dynamic` when the receiver is not statically an instance of a user
@@ -4511,6 +4609,14 @@ impl<'p, 'h> Vm<'p, 'h> {
                 {
                     if !std::mem::take(&mut self.s.static_method) {
                         self.s.ctx.charge(def.cost - 1)?;
+                    }
+                    if !dynamic_args_fit(def.name, &args) {
+                        log_error(
+                            self,
+                            ErrorCode::UnknownField,
+                            &[o.clone(), Value::from(name)],
+                        )?;
+                        return Ok(Value::Null);
                     }
                     let mut full = Vec::with_capacity(n + 1);
                     full.push(o.clone());
@@ -5282,10 +5388,38 @@ impl<'p, 'h> Vm<'p, 'h> {
                     .find(|m| m.min <= k && k <= m.max)
                     .cloned();
                 if let Some(m) = found {
-                    let mut args = args;
-                    args.truncate(k);
-                    self.ctor_body(dc, &m, this, args)?;
-                    return Ok(());
+                    // Oracle (TestClass.java:800, v2–5): a null argument for a number or
+                    // boolean parameter matches no constructor.
+                    if self.prog.funcs[m.func]
+                        .params
+                        .iter()
+                        .zip(&args)
+                        .any(|(p, a)| {
+                            a.is_null()
+                                && matches!(
+                                    p.conv,
+                                    Conv::Int(false) | Conv::Real(false) | Conv::Bool(false)
+                                )
+                        })
+                    {
+                        let name = Value::from(self.prog.classes[c].name.as_str());
+                        let count = Value::Int(n as i64);
+                        log_error(self, ErrorCode::UnknownConstructor, &[name, count])?;
+                        return Ok(());
+                    }
+                    let mut call_args = args.clone();
+                    call_args.truncate(k);
+                    match self.ctor_body(dc, &m, this, call_args) {
+                        // Oracle (bcc97d9): a Java exception in a constructor is logged, then
+                        // the constructors of fewer parameters are tried.
+                        Err(e) if e.host_exception => {
+                            let params: Vec<Value> =
+                                e.params.iter().map(|p| Value::from(p.as_str())).collect();
+                            log_error(self, e.code, &params)?;
+                            break;
+                        }
+                        r => return r,
+                    }
                 }
                 if !self.prog.classes[dc].constructors.is_empty() {
                     break;
@@ -5322,6 +5456,23 @@ impl<'p, 'h> Vm<'p, 'h> {
         )?;
         Ok(())
     }
+}
+
+/// Whether the arguments of a v5 library method called on an untyped receiver match one of
+/// its overloads of that arity: an `integer` parameter takes an integer or null only (oracle:
+/// `s.charAt(1.5)` and `s.charAt('1')` find no method, TestMethods.java:299). Methods
+/// without a known signature always match.
+fn dynamic_args_fit(name: &str, args: &[Value]) -> bool {
+    let sigs: Vec<_> = leekscript_analysis::signatures::signatures(name)
+        .into_iter()
+        .filter(|s| s.params.len() == args.len() + 1)
+        .collect();
+    sigs.is_empty()
+        || sigs.iter().any(|s| {
+            s.params[1..].iter().zip(args).all(|(t, a)| {
+                *t != leekscript_analysis::Type::Int || matches!(a, Value::Int(_) | Value::Null)
+            })
+        })
 }
 
 fn method_sig(name: &str, n: usize) -> String {

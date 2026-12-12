@@ -109,6 +109,130 @@ impl BuiltinClasses {
     }
 }
 
+/// The files a program reads at run time (`fileRead` with a computed path; host functions
+/// with a file argument), provided by the host.
+pub trait FileSource {
+    /// The normalised name of `path` seen from the file named `from`: relative to its folder,
+    /// or from the owner's root when `path` starts with `/` (a file is looked up and counted
+    /// once whatever path names it).
+    fn resolve(&self, from: &str, path: &str) -> String;
+
+    /// The text of the file `name` (a [`Self::resolve`] result) among the owner's files;
+    /// `None` when there is no such file.
+    fn read(&self, name: &str) -> Option<String>;
+}
+
+/// A folder without files (snippets: a computed path is never found).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EmptyFolder;
+
+impl FileSource for EmptyFolder {
+    fn resolve(&self, _from: &str, path: &str) -> String {
+        path.to_string()
+    }
+
+    fn read(&self, _name: &str) -> Option<String> {
+        None
+    }
+}
+
+/// The outcome of a run-time file read ([`Files::read`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum FileRead {
+    /// The file's text.
+    Found(Rc<str>),
+    /// No such file (`FILE_NOT_FOUND`, logged once per path).
+    NotFound,
+    /// Over 64 KB, or over the 256 KB read in all (`FILE_TOO_LARGE`, logged once per path).
+    TooLarge,
+    /// Past the 100 different paths of a fight (one console warning in all).
+    Refused,
+    /// A failure already reported for this path, or no file source (code compiled without a
+    /// folder).
+    Silent,
+}
+
+/// Maximum size of one file read at run time (characters).
+pub const FILE_MAX_SIZE: usize = 64 * 1024;
+/// Maximum size of all the files read at run time (characters).
+pub const FILES_MAX_TOTAL: usize = 256 * 1024;
+/// Maximum number of different paths read at run time.
+pub const FILES_MAX_PATHS: usize = 100;
+/// Operations of looking a new path up.
+pub const FILE_LOOKUP_OPERATIONS: i64 = 1000;
+
+/// Run-time file reads: the host's [`FileSource`], the paths already looked up and the
+/// budgets (oracle bcc97d9).
+#[derive(Clone, Default)]
+pub struct Files {
+    /// The host's files (none: code compiled without a folder).
+    pub source: Option<Rc<dyn FileSource>>,
+    seen: HashMap<String, Option<Rc<str>>>,
+    total: usize,
+    refused: bool,
+}
+
+impl std::fmt::Debug for Files {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Files")
+            .field("source", &self.source.is_some())
+            .field("paths", &self.seen.len())
+            .field("total", &self.total)
+            .finish()
+    }
+}
+
+impl Files {
+    /// Files read through `source`.
+    pub fn new(source: Rc<dyn FileSource>) -> Self {
+        Files {
+            source: Some(source),
+            ..Files::default()
+        }
+    }
+
+    /// Looks `path` up from the file `from`; `charge` receives the lookup operations of a new
+    /// path. The text of a file is charged by the caller (its length).
+    pub fn read(
+        &mut self,
+        from: &str,
+        path: &str,
+        charge: &mut dyn FnMut(i64) -> Result<(), RuntimeError>,
+    ) -> Result<FileRead, RuntimeError> {
+        let Some(source) = self.source.clone() else {
+            return Ok(FileRead::Silent);
+        };
+        let key = source.resolve(from, path);
+        if let Some(found) = self.seen.get(&key) {
+            return Ok(found.clone().map_or(FileRead::Silent, FileRead::Found));
+        }
+        if self.seen.len() >= FILES_MAX_PATHS {
+            if self.refused {
+                return Ok(FileRead::Silent);
+            }
+            self.refused = true;
+            return Ok(FileRead::Refused);
+        }
+        charge(FILE_LOOKUP_OPERATIONS)?;
+        let text = source.read(&key);
+        let (result, kept) = match text {
+            None => (FileRead::NotFound, None),
+            Some(t) => {
+                let n = t.chars().count();
+                if n > FILE_MAX_SIZE || self.total + n > FILES_MAX_TOTAL {
+                    (FileRead::TooLarge, None)
+                } else {
+                    self.total += n;
+                    let t: Rc<str> = Rc::from(t);
+                    (FileRead::Found(t.clone()), Some(t))
+                }
+            }
+        };
+        self.seen.insert(key, kept);
+        Ok(result)
+    }
+}
+
 /// Per-AI runtime state shared by every helper: version, strictness, operation counter, RAM,
 /// random generator, log, clock and built-in classes.
 #[derive(Debug, Clone)]
@@ -129,6 +253,8 @@ pub struct Ctx {
     pub clock: Clock,
     /// Built-in class values.
     pub classes: BuiltinClasses,
+    /// Files read at run time.
+    pub files: Files,
 }
 
 impl Ctx {
@@ -147,6 +273,8 @@ impl Ctx {
             log: Log::default(),
             clock: Clock::default(),
             classes: BuiltinClasses::new(),
+            // No files unless the host provides them (a computed path is not found).
+            files: Files::new(Rc::new(EmptyFolder)),
         }
     }
 
@@ -286,4 +414,64 @@ fn log_system(
 /// Appends a console line (no charge; callers charge per their own rules).
 pub fn log_console(ctx: &mut Ctx, level: LogLevel, text: String, color: Option<i32>) {
     ctx.log.push(LogEntry::Console { level, text, color });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Folder;
+
+    impl FileSource for Folder {
+        fn resolve(&self, _from: &str, path: &str) -> String {
+            path.trim_start_matches("./").to_string()
+        }
+
+        fn read(&self, name: &str) -> Option<String> {
+            match name {
+                "a.txt" => Some("abc".into()),
+                "big.txt" => Some("x".repeat(FILE_MAX_SIZE + 1)),
+                _ => None,
+            }
+        }
+    }
+
+    fn read(files: &mut Files, path: &str) -> (FileRead, i64) {
+        let mut charged = 0;
+        let r = files
+            .read("m.leek", path, &mut |n| {
+                charged += n;
+                Ok(())
+            })
+            .unwrap();
+        (r, charged)
+    }
+
+    #[test]
+    fn file_reads_are_cached_and_capped() {
+        let mut files = Files::new(Rc::new(Folder));
+        assert_eq!(
+            read(&mut files, "a.txt"),
+            (FileRead::Found("abc".into()), 1000)
+        );
+        // Same file under another path: cached, free.
+        assert_eq!(
+            read(&mut files, "./a.txt"),
+            (FileRead::Found("abc".into()), 0)
+        );
+        assert_eq!(read(&mut files, "b.txt"), (FileRead::NotFound, 1000));
+        assert_eq!(read(&mut files, "b.txt"), (FileRead::Silent, 0));
+        assert_eq!(read(&mut files, "big.txt"), (FileRead::TooLarge, 1000));
+        for i in 0..97 {
+            read(&mut files, &format!("f{i}"));
+        }
+        assert_eq!(read(&mut files, "g"), (FileRead::Refused, 0));
+        assert_eq!(read(&mut files, "h"), (FileRead::Silent, 0));
+        assert_eq!(
+            read(&mut files, "a.txt"),
+            (FileRead::Found("abc".into()), 0)
+        );
+        // No source: nothing read, nothing reported.
+        assert_eq!(read(&mut Files::default(), "a.txt"), (FileRead::Silent, 0));
+    }
 }
