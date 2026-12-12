@@ -10,7 +10,7 @@ of the returned value).
 
 ## 0. Conventions
 
-* **Citations.** `File.java:line` refers to `old/reference/leekscript/src/main/java/leekscript/…`
+* **Citations.** `File.java:line` refers to `upstream/leekscript/src/main/java/leekscript/…`
   (file names are unique): `LexicalParser.java`, `WordCompiler.java` (compiler/), `LeekExpression.java`,
   `LeekVariable.java`, `LeekFunctionCall.java`, `LeekArrayAccess.java`, `LeekString.java`, `Operators.java`
   (compiler/expression/), `FunctionBlock.java`, `AnonymousFunctionBlock.java`, `ForeachBlock.java`,

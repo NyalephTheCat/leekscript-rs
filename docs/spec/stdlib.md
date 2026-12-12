@@ -17,13 +17,13 @@ document says "logs an error", the logging itself also has a cost (see that docu
 ### 0.1 Sources
 
 All `File.java:line` citations are relative to
-`old/reference/leekscript/src/main/java/leekscript/` (sub-folders omitted when unambiguous):
+`upstream/leekscript/src/main/java/leekscript/` (sub-folders omitted when unambiguous):
 `runner/LeekFunctions.java` (registry), `runner/classes/{Number,String,Value,System,JSON,Color,Test,Standard}Class.java`,
 `runner/values/{Array,LegacyArray,Map,Set,IntegerInterval,RealInterval,BigInteger,Object,Class}LeekValue.java`,
 `runner/AI.java`, `runner/LeekOperations.java`, `runner/LeekValueComparator.java`,
 `runner/LeekValueManager.java`, `compiler/JavaWriter.java`, `compiler/expression/LeekFunctionCall.java`,
-`util/Json.java`. `gen:` prefixes refer to `old/reference/leek-wars-generator/src/main/java/com/leekwars/generator/`.
-Tests (`test:`) are `old/reference/leekscript/src/test/java/test/*.java`.
+`util/Json.java`. `gen:` prefixes refer to `upstream/leek-wars-generator/src/main/java/com/leekwars/generator/`.
+Tests (`test:`) are `upstream/leekscript/src/test/java/test/*.java`.
 
 ### 0.2 Versions
 

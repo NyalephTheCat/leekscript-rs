@@ -23,7 +23,7 @@ git-ignored, and compiled there. Never commit anything from `oracle/build/`.
 
 ```sh
 cargo xtask oracle build                                   # clone the pinned commit
-cargo xtask oracle build --upstream ../old/reference/leekscript   # or copy a local checkout
+cargo xtask oracle build --upstream ../upstream/leekscript   # or copy a local checkout
 cargo xtask oracle build --commit <full sha> --pin         # another commit, and pin it
 
 cargo xtask oracle eval 'return [1, 2] + [3]' --version 5 [--strict] [--max-ops N] [--seed S]

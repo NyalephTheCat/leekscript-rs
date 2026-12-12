@@ -1,7 +1,7 @@
 # LeekScript — syntax and static-semantics specification
 
 > Clean-room specification written from reading the official Java implementation
-> (`old/reference/leekscript`, upstream commit `14f4d10`). No code is reproduced; every rule is
+> (`upstream/leekscript`, upstream commit `14f4d10`). No code is reproduced; every rule is
 > restated in prose. Citations `File.java:N` point into
 > `src/main/java/leekscript/compiler/` unless another package is given (`common/…`, `test:…` =
 > `src/test/java/test/…`). Where the implementation has a quirk that looks accidental, the spec

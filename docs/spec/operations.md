@@ -6,7 +6,7 @@ nothing here is copied code). Target: a reimplementation whose operation counter
 
 ## 0. Conventions
 
-**Source roots** (all under `old/reference/`):
+**Source roots** (all under `upstream/`):
 
 | Prefix in citations | Path |
 |---|---|
