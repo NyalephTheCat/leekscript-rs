@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use leekscript_host::{ConstValue, FnId, HostConstant, HostFunction, HostManifest, HostType};
-use leekscript_runtime::{ErrorCode, LogEntry, RuntimeError, Value};
+use leekscript_runtime::{ErrorCode, FileSource, Files, LogEntry, RuntimeError, Value};
 use leekscript_syntax::{Version, resolve_relative};
 use leekscript_vm::{
     Ai, AiOptions, CompileOptions, Compiled, HostFunctions, HostVm, RunOptions, array, compile,
@@ -21,6 +21,7 @@ const OLD: FnId = FnId(7);
 const NEW: FnId = FnId(8);
 const INFO: FnId = FnId(9);
 const AWAKEN: FnId = FnId(10);
+const ECHO_FILE: FnId = FnId(11);
 
 fn manifest() -> HostManifest {
     let mut m = HostManifest::new("test-host", "1");
@@ -64,6 +65,12 @@ fn manifest() -> HostManifest {
     ));
     // Runs the stored callback with a fresh counter, billed afterwards (plant awakening).
     f.push(HostFunction::new(AWAKEN, "awaken", HostType::Any).cost(3));
+    // A file argument: returns what it receives (the file's text, or null).
+    f.push(
+        HostFunction::new(ECHO_FILE, "echoFile", HostType::Any)
+            .param("path", HostType::String)
+            .file_argument(),
+    );
     m.constants
         .push(HostConstant::new("CELL_COUNT", ConstValue::Int(613)));
     m.constants
@@ -123,6 +130,7 @@ impl HostFunctions for TestHost {
                 array(ctx, vec![Value::Int(1), Value::Int(2), Value::Int(3)])
             }
             BOOM => Err(RuntimeError::interrupted("boom")),
+            ECHO_FILE => Ok(args[0].clone()),
             OLD => Ok(Value::Int(-1)),
             NEW => Ok(Value::Int(5)),
             INFO => map(
@@ -634,4 +642,86 @@ fn includes_resolve_and_locate() {
         located.contains(&("INVALID_PARAMETER_COUNT".into(), "lib", 2, 7)),
         "{located:?}"
     );
+}
+
+/// The AI's files as seen at run time: relative to the calling file, like includes.
+struct Folder(HashMap<String, String>);
+
+impl FileSource for Folder {
+    fn resolve(&self, from: &str, path: &str) -> String {
+        resolve_relative(from, path)
+    }
+
+    fn read(&self, name: &str) -> Option<String> {
+        self.0.get(name).cloned()
+    }
+}
+
+#[test]
+fn file_arguments_literal_and_computed() {
+    let m = manifest();
+    let files: HashMap<String, String> = [
+        ("d/main.leek", ""),
+        ("d/b.json", "{\"a\": 1}"),
+        ("big.txt", &"x".repeat(65 * 1024)),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .collect();
+    let compile_in = |code: &str| {
+        let mut resolver = |from: &str, path: &str| {
+            let name = resolve_relative(from, path);
+            files.get(&name).map(|t| (name, t.clone()))
+        };
+        compile_with_includes(
+            code,
+            &CompileOptions::new().manifest(&m).name("d/main.leek"),
+            &mut resolver,
+        )
+    };
+    let run_in = |code: &str| {
+        let c = compile_in(code);
+        assert!(c.is_ok(), "{:?}", c.diagnostics);
+        let mut ai = Ai::new(&c, &AiOptions::default()).unwrap();
+        ai.ctx_mut().files = Files::new(std::rc::Rc::new(Folder(files.clone())));
+        let mut host = TestHost::default();
+        let out = ai.run_turn(&mut host, 10_000_000);
+        assert!(out.error.is_none(), "{out:?}");
+        let shown = ai
+            .with_runtime(&mut host, |h| {
+                leekscript_runtime::render::export(h, &out.result)
+            })
+            .unwrap()
+            .to_string_lossy();
+        (shown, out.ops)
+    };
+    let first_error = |c: &Compiled| {
+        c.diagnostics
+            .iter()
+            .find(|d| d.is_error())
+            .map(|d| d.code.name())
+    };
+    // Literal paths (relative to the calling file) are replaced by the text at compile time:
+    // no run-time cost beyond the calls'.
+    let (shown, literal_ops) = run_in("return [fileRead('b.json'), echoFile('/d/b.json')]");
+    assert_eq!(shown, r#"["{"a": 1}", "{"a": 1}"]"#);
+    // A computed path is read at run time: C(1000) per new path, then the text's length; the
+    // host receives the text.
+    let (shown, ops) = run_in("var p = 'b' + '.json'; return [fileRead(p), echoFile(p)]");
+    assert_eq!(shown, r#"["{"a": 1}", "{"a": 1}"]"#);
+    assert!(ops > literal_ops + 1000 + 8, "{ops} vs {literal_ops}");
+    // A missing computed file: a warning, and null for the host in every version.
+    let (shown, _) = run_in("var p = 'nope' + '.json'; return echoFile(p)");
+    assert_eq!(shown, "null");
+    // Missing and oversized literal files are compile errors naming the path.
+    for (code, error) in [
+        ("return fileRead('nope.json')", ErrorCode::FileNotFound),
+        ("return echoFile('nope.json')", ErrorCode::FileNotFound),
+        ("return fileRead('/big.txt')", ErrorCode::FileTooLarge),
+    ] {
+        assert_eq!(first_error(&compile_in(code)), Some(error.name()), "{code}");
+    }
+    // Without a folder (a lone snippet), every literal path is missing.
+    let c = compile("return fileRead('b.json')", &CompileOptions::new());
+    assert_eq!(first_error(&c), Some("FILE_NOT_FOUND"));
 }

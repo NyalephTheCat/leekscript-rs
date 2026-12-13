@@ -277,6 +277,21 @@ pub enum Binding {
     Unknown,
 }
 
+/// A literal file path of `fileRead` or of a host function with a file argument, resolved at
+/// compile time ([`analyze_with_files`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum FileArg {
+    /// The file's text: the literal is replaced by it.
+    Found(std::rc::Rc<str>),
+    /// Over the size limits (`FILE_TOO_LARGE`).
+    TooLarge,
+}
+
+/// Resolves a literal file path: the offset of the literal in the combined source (its file
+/// is the one it is relative to) and the path; `None` when there is no such file
+/// (`FILE_NOT_FOUND`).
+pub type FileArgResolver<'a> = dyn FnMut(u32, &str) -> Option<FileArg> + 'a;
+
 /// The result of [`analyze`].
 #[derive(Debug, Clone, Default)]
 pub struct Analysis {
@@ -319,6 +334,8 @@ pub struct Analysis {
     /// v1–3 function names turned into variables by a plain assignment somewhere in the
     /// program (legacy spec §1.5.4): the global holding them and its initial function.
     pub redefined: Vec<(GlobalId, Redefined)>,
+    /// Literal file arguments resolved at compile time, by the literal's node: its text.
+    pub file_args: HashMap<NodeId, std::rc::Rc<str>>,
 }
 
 /// What a v2–4 field access of `this` really reaches (see [`Analysis::java_shadow`]).
@@ -433,6 +450,25 @@ pub fn analyze_with_host(parsed: &Parsed, source: &str, host: &ManifestIndex<'_>
     analyzer::Analyzer::new(source, parsed.version.number(), parsed.strict)
         .with_host(host)
         .run(&parsed.program)
+}
+
+/// Like [`analyze`] (with host functions and constants when given), with the literal file
+/// paths of `fileRead` and of host functions with a file argument resolved through `files`
+/// (without it every literal path is `FILE_NOT_FOUND`): their texts are in
+/// [`Analysis::file_args`].
+pub fn analyze_with_files(
+    parsed: &Parsed,
+    source: &str,
+    host: Option<&ManifestIndex<'_>>,
+    files: &mut FileArgResolver<'_>,
+) -> Analysis {
+    let a =
+        analyzer::Analyzer::new(source, parsed.version.number(), parsed.strict).with_files(files);
+    match host {
+        Some(h) => a.with_host(h),
+        None => a,
+    }
+    .run(&parsed.program)
 }
 
 /// Like [`analyze`] (with host functions and constants when given), in flow mode: types are

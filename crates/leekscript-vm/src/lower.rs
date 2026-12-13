@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use leekscript_analysis::{Analysis, Binding, Cast, FuncId, JavaShadow, Type};
+use leekscript_analysis::{Analysis, Binding, Cast, FuncId, JavaShadow, NodeId, Type};
 use leekscript_runtime::stdlib::{self, FnDef, Lookup};
 use leekscript_runtime::value::BuiltinClass;
 use leekscript_runtime::{LStr, Value, Visibility};
@@ -2768,6 +2768,23 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// The text of a literal file argument resolved at compile time.
+    fn literal_file(&self, arg: &ast::Expr) -> Option<Rc<str>> {
+        self.an.file_args.get(&NodeId::of(arg)).cloned()
+    }
+
+    /// A host function's file argument: the file's text for a literal path, otherwise the
+    /// path read at run time (Java `LeekRuntimeFileContent`).
+    fn file_content(&self, arg: &ast::Expr, path: Expr) -> Expr {
+        match self.literal_file(arg) {
+            Some(text) => Expr::Const(Value::from(&*text)),
+            None => Expr::Call(
+                Callee::System(stdlib::runtime_file_content_def()),
+                vec![path],
+            ),
+        }
+    }
+
     fn call(&mut self, e: &ast::Expr, callee: &ast::Expr, args: &[ast::Expr]) -> (Expr, i64) {
         let _ = e;
         // Oracle (bcc97d9): v2–4 `typeOf(ai)` in an anonymous function of a method is 0.
@@ -2800,12 +2817,25 @@ impl<'a> Lowerer<'a> {
                     if let Some(h) = self.host_function(&n) {
                         // v1–2 calls with extra arguments ignore them (legacy spec §1.6).
                         let mut xs = xs;
+                        if h.file_argument
+                            && let (Some(a), Some(x)) = (args.first(), xs.first_mut())
+                        {
+                            // The host receives the file's text (or null), never a path.
+                            let path = std::mem::replace(x, Expr::Const(Value::Null));
+                            *x = self.file_content(a, path);
+                        }
                         xs.truncate(h.max());
                         return (Expr::Call(Callee::Host(h.id), xs), ac + h.cost);
                     }
                     let Some(def) = self.system_def(&n) else {
                         return (Expr::Const(Value::Null), ac);
                     };
+                    if n == "fileRead"
+                        && let Some(text) = args.first().and_then(|a| self.literal_file(a))
+                    {
+                        // A literal path is replaced by the file's text at compile time.
+                        return (Expr::Const(Value::from(&*text)), ac + def.cost);
+                    }
                     if n == "getSourceLine" || n == "getSourceFile" {
                         // Replaced by a literal at compile time (operations §2.4).
                         let loc = self.sources.locate(callee.span.start as usize);

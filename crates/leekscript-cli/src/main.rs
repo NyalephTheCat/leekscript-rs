@@ -566,7 +566,7 @@ fn run(
     for d in compiled.diagnostics.iter().filter(|d| d.is_error()) {
         print_diagnostic(&compiled, &project, d, &style);
     }
-    let Ok(ai) = Ai::new(
+    let Ok(mut ai) = Ai::new(
         &compiled,
         &AiOptions {
             seed,
@@ -576,6 +576,8 @@ fn run(
         eprintln!("the program did not compile");
         return Ok(ExitCode::FAILURE);
     };
+    ai.ctx_mut().files =
+        leekscript_runtime::Files::new(std::rc::Rc::new(files::ProjectFiles(project.root.clone())));
     run_turn(
         ai,
         max_ops,

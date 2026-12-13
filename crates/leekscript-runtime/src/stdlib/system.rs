@@ -145,13 +145,21 @@ pub fn get_source_file_value(h: &mut dyn Host, args: &[Value]) -> Result<Value, 
 }
 
 /// `fileRead(path)` with a path computed at run time (a literal path is replaced by the file's
-/// text at compile time). Oracle (bcc97d9): `C(1000)` per new path, then the text's length;
+/// text at compile time). Oracle (bcc97d9): `C(1000)` per new path, then the text's length the
+/// first time;
 /// a missing or too large file is a logged warning (once per path) and null; past 100
 /// different paths, one console warning and null. Versions 1–3 return the string `"null"`.
 pub fn file_read(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
     let path = crate::render::to_lstr(h, &arg(args, 0))?.to_string_lossy();
     let from = h.source_position().map(|(_, f)| f).unwrap_or_default();
     read_file(h, &from, &path)
+}
+
+/// The argument of a host function with a file argument given a computed path (Java
+/// `LeekRuntimeFileContent`): the file read at run time, as `fileRead` reads it. Lowering wraps
+/// the path in it; it has no name a program can write.
+pub fn runtime_file_content(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
+    file_read(h, args)
 }
 
 /// A run-time file read (`fileRead`, host functions with a file argument): the file's text, or
@@ -171,10 +179,7 @@ pub fn read_file(h: &mut dyn Host, from: &str, path: &str) -> Result<Value, Runt
         }
     };
     match r? {
-        crate::ctx::FileRead::Found(t) => {
-            h.ctx().charge(t.chars().count() as i64)?;
-            Ok(Value::from(&*t))
-        }
+        crate::ctx::FileRead::Found(t) => Ok(Value::from(&*t)),
         crate::ctx::FileRead::NotFound => {
             crate::ctx::log_warning(
                 h,

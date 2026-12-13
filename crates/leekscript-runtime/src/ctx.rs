@@ -191,8 +191,8 @@ impl Files {
         }
     }
 
-    /// Looks `path` up from the file `from`; `charge` receives the lookup operations of a new
-    /// path. The text of a file is charged by the caller (its length).
+    /// Looks `path` up from the file `from`; `charge` receives the operations of a new path:
+    /// the lookup, then the text's length when found (a later read of it is free).
     pub fn read(
         &mut self,
         from: &str,
@@ -222,6 +222,8 @@ impl Files {
                 if n > FILE_MAX_SIZE || self.total + n > FILES_MAX_TOTAL {
                     (FileRead::TooLarge, None)
                 } else {
+                    // The text costs its length once, at its first read.
+                    charge(n as i64)?;
                     self.total += n;
                     let t: Rc<str> = Rc::from(t);
                     (FileRead::Found(t.clone()), Some(t))
@@ -452,9 +454,9 @@ mod tests {
         let mut files = Files::new(Rc::new(Folder));
         assert_eq!(
             read(&mut files, "a.txt"),
-            (FileRead::Found("abc".into()), 1000)
+            (FileRead::Found("abc".into()), 1003)
         );
-        // Same file under another path: cached, free.
+        // Same file under another path: cached, free (its length included).
         assert_eq!(
             read(&mut files, "./a.txt"),
             (FileRead::Found("abc".into()), 0)

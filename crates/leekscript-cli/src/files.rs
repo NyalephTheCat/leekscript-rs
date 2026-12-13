@@ -100,6 +100,23 @@ impl Project {
     }
 }
 
+/// The project's files read at run time (`fileRead` with a computed path): relative to the
+/// calling file, like literal paths, under the project root.
+pub struct ProjectFiles(pub PathBuf);
+
+impl leekscript_runtime::FileSource for ProjectFiles {
+    fn resolve(&self, from: &str, path: &str) -> String {
+        resolve_relative(from, path)
+    }
+
+    fn read(&self, name: &str) -> Option<String> {
+        let file = self.0.join(name);
+        file.is_file()
+            .then(|| std::fs::read_to_string(file).ok())
+            .flatten()
+    }
+}
+
 /// The LeekScript files of `path`: itself if it is a file, else the `.leek` / `.ls` files
 /// under it (recursively, hidden folders skipped), sorted.
 pub fn source_files(path: &Path) -> Result<Vec<PathBuf>, String> {

@@ -932,7 +932,7 @@ pub fn completion(ws: &mut Workspace, path: &Path, pos: Position) -> Vec<Complet
             }
         }
     }
-    for d in FUNCTIONS {
+    for d in FUNCTIONS.iter().filter(|d| !d.is_internal()) {
         if let Lookup::Found(_) = lookup(d.name, v as u8)
             && seen.insert(d.name.to_string())
         {

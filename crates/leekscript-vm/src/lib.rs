@@ -58,9 +58,10 @@
 //! assert!(matches!(ai.run_turn(&mut host, 1_000).result, Value::Int(3)));
 //! ```
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
-use leekscript_analysis::Analysis;
+use leekscript_analysis::{Analysis, FileArg};
 use leekscript_host::{HostManifest, ManifestHash};
 use leekscript_runtime::{Clock, Ctx, Host, LogEntry, RuntimeError, Value, Version as RtVersion};
 use leekscript_syntax::{
@@ -258,17 +259,61 @@ pub fn compile_with_includes(
         },
         resolver,
     );
-    finish(p.parsed, p.sources, options)
+    finish(p.parsed, p.sources, options, resolver)
 }
 
-fn finish(parsed: Parsed, sources: SourceMap, options: &CompileOptions<'_>) -> Compiled {
+/// Resolves the literal file paths of `fileRead` and of host functions with a file argument
+/// like includes, relative to the calling file, within the reference's limits: 64 K characters
+/// a file and 256 K in all, a file counted once whatever path names it.
+struct LiteralFiles<'r> {
+    resolver: &'r mut dyn IncludeResolver,
+    kept: HashMap<String, Rc<str>>,
+    total: usize,
+}
+
+impl LiteralFiles<'_> {
+    fn resolve(&mut self, sources: &SourceMap, at: u32, path: &str) -> Option<FileArg> {
+        let loc = sources.locate(at as usize);
+        let from = sources.files()[loc.file].name.clone();
+        let (name, text) = self.resolver.resolve(&from, path)?;
+        if let Some(t) = self.kept.get(&name) {
+            return Some(FileArg::Found(t.clone()));
+        }
+        // Java `String.length`: UTF-16 units.
+        let n = text.encode_utf16().count();
+        if n > leekscript_runtime::ctx::FILE_MAX_SIZE
+            || self.total + n > leekscript_runtime::ctx::FILES_MAX_TOTAL
+        {
+            return Some(FileArg::TooLarge);
+        }
+        self.total += n;
+        let t: Rc<str> = Rc::from(text);
+        self.kept.insert(name, t.clone());
+        Some(FileArg::Found(t))
+    }
+}
+
+fn finish(
+    parsed: Parsed,
+    sources: SourceMap,
+    options: &CompileOptions<'_>,
+    resolver: &mut dyn IncludeResolver,
+) -> Compiled {
     let mut diagnostics = parsed.diagnostics.clone();
     let fatal_parse = parsed.diagnostics.iter().any(Diagnostic::is_error);
     let index = options.manifest.map(HostManifest::index);
-    let analysis = match &index {
-        Some(ix) => leekscript_analysis::analyze_with_host(&parsed, sources.text(), ix),
-        None => leekscript_analysis::analyze(&parsed, sources.text()),
+    let mut literal_files = LiteralFiles {
+        resolver,
+        kept: HashMap::new(),
+        total: 0,
     };
+    let mut files = |at: u32, path: &str| literal_files.resolve(&sources, at, path);
+    let analysis = leekscript_analysis::analyze_with_files(
+        &parsed,
+        sources.text(),
+        index.as_ref(),
+        &mut files,
+    );
     diagnostics.extend(analysis.diagnostics.iter().cloned());
     let ok = !fatal_parse && !analysis.has_error();
     let program = ok.then(|| {

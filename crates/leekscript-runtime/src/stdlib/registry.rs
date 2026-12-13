@@ -6,7 +6,10 @@ use std::f64::consts;
 use crate::value::Value;
 
 use super::legacy as lg;
-use super::{FnDef, NativeFn, Receiver, array, interval, map, number, set, string, system, value};
+use super::{
+    FnDef, NativeFn, RUNTIME_FILE_CONTENT, Receiver, array, interval, map, number, set, string,
+    system, value,
+};
 
 const fn f(name: &'static str, min: usize, max: usize, cost: i64, imp: NativeFn) -> FnDef {
     FnDef {
@@ -494,6 +497,9 @@ pub static FUNCTIONS: &[FnDef] = &[
         .cls("System")
         .via_value(system::get_source_file_value),
     f("fileRead", 1, 1, 1, system::file_read).cls("System"),
+    // The run-time read wrapped around a computed file argument of a host function (Java
+    // `LeekRuntimeFileContent`): a name no program can write, never listed.
+    f(RUNTIME_FILE_CONTENT, 1, 1, 0, system::runtime_file_content),
     // Color
     f("getColor", 3, 3, 7, system::get_color),
     f("color", 3, 3, 7, system::get_color).until(3, "getColor"),

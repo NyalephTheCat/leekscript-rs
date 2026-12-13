@@ -115,6 +115,8 @@ pub(crate) struct Analyzer<'s> {
     overloads: HashMap<String, Vec<FuncId>>,
     /// Host functions and constants.
     host: Option<&'s ManifestIndex<'s>>,
+    /// Resolves literal file paths (none: every one is `FILE_NOT_FOUND`).
+    files: Option<&'s mut crate::FileArgResolver<'s>>,
     /// Flow narrowings in force (innermost last), keyed by [`Analyzer::narrow_key`].
     narrowings: Vec<Vec<(String, Type)>>,
     /// Facts deciding the map-entry narrowings ([`EntryFacts`]).
@@ -230,6 +232,7 @@ impl<'s> Analyzer<'s> {
             overloads: HashMap::new(),
             static_call_access: false,
             host: None,
+            files: None,
             purity: purity::Purity::default(),
             enums: enums::EnumState::default(),
         }
@@ -239,6 +242,12 @@ impl<'s> Analyzer<'s> {
     /// Flow mode: see [`crate::analyze_flow`].
     pub(crate) fn with_flow(mut self, flow: bool) -> Self {
         self.flow = flow;
+        self
+    }
+
+    /// Sets the resolver of literal file paths.
+    pub(crate) fn with_files(mut self, files: &'s mut crate::FileArgResolver<'s>) -> Self {
+        self.files = Some(files);
         self
     }
 
@@ -4586,7 +4595,28 @@ impl<'s> Analyzer<'s> {
     fn file_argument(&mut self, callee: &Expr, args: &[Expr], arg_ts: &[Type]) {
         let span = args.first().map_or(callee.span, |a| a.span);
         let code = match (args.first(), arg_ts.first()) {
-            (Some(a), _) if matches!(a.kind, ExprKind::String(_)) => ErrorCode::FileNotFound,
+            (Some(a), _) if let ExprKind::String(lit) = &a.kind => {
+                // Resolved like an include, relative to the calling file, and replaced by
+                // the file's text (Java `inlineFileArgument`).
+                let found = self
+                    .files
+                    .as_mut()
+                    .and_then(|f| f(a.span.start, &lit.value));
+                match found {
+                    Some(crate::FileArg::Found(text)) => {
+                        self.out.file_args.insert(NodeId::of(a), text);
+                        return;
+                    }
+                    Some(crate::FileArg::TooLarge) => {
+                        self.err(ErrorCode::FileTooLarge, a.span, vec![lit.value.clone()]);
+                        return;
+                    }
+                    None => {
+                        self.err(ErrorCode::FileNotFound, a.span, vec![lit.value.clone()]);
+                        return;
+                    }
+                }
+            }
             (Some(_), Some(t))
                 if Type::Str.nullable().accepts(t, &self.out) != Cast::Incompatible =>
             {

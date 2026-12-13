@@ -32,6 +32,19 @@ mod registry;
 
 pub use registry::{FUNCTIONS, constant};
 
+/// Registry name of the run-time read wrapped around a computed file argument of a host
+/// function ([`system::runtime_file_content`]): not an identifier, so no program can call it
+/// and editors do not list it ([`FnDef::is_internal`]).
+pub const RUNTIME_FILE_CONTENT: &str = "#fileContent";
+
+/// The registry entry of [`RUNTIME_FILE_CONTENT`].
+pub fn runtime_file_content_def() -> &'static FnDef {
+    FUNCTIONS
+        .iter()
+        .find(|d| d.name == RUNTIME_FILE_CONTENT)
+        .expect("registered")
+}
+
 /// Signature of a native library function.
 pub type NativeFn = fn(&mut dyn Host, &[Value]) -> Result<Value, RuntimeError>;
 
@@ -107,6 +120,11 @@ impl std::fmt::Debug for FnDef {
 }
 
 impl FnDef {
+    /// An internal entry no program can name ([`RUNTIME_FILE_CONTENT`]).
+    pub fn is_internal(&self) -> bool {
+        self.name.starts_with('#')
+    }
+
     /// The v5 method / namespace name.
     pub fn method_name(&self) -> &'static str {
         self.alias.unwrap_or(self.name)
