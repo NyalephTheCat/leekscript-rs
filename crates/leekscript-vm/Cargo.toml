@@ -11,10 +11,10 @@ keywords = ["leekscript", "leekwars", "interpreter"]
 categories = ["compilers"]
 
 [dependencies]
-leekscript-syntax = { version = "0.26.0", path = "../leekscript-syntax" }
-leekscript-analysis = { version = "0.26.0", path = "../leekscript-analysis" }
-leekscript-runtime = { version = "0.26.0", path = "../leekscript-runtime" }
-leekscript-host = { version = "0.26.0", path = "../leekscript-host" }
+leekscript-syntax = { version = "0.27.0", path = "../leekscript-syntax" }
+leekscript-analysis = { version = "0.27.0", path = "../leekscript-analysis" }
+leekscript-runtime = { version = "0.27.0", path = "../leekscript-runtime" }
+leekscript-host = { version = "0.27.0", path = "../leekscript-host" }
 num-bigint = "0.4"
 num-traits = "0.2"
 stacker = "0.1"

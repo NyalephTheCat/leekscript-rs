@@ -15,13 +15,13 @@ categories = ["development-tools"]
 serde = ["dep:serde"]
 
 [dependencies]
-leekscript-syntax = { version = "0.26.0", path = "../leekscript-syntax" }
+leekscript-syntax = { version = "0.27.0", path = "../leekscript-syntax" }
 serde = { workspace = true, optional = true }
 
 [dev-dependencies]
-leekscript-runtime = { version = "0.26.0", path = "../leekscript-runtime" }
-leekscript-host = { version = "0.26.0", path = "../leekscript-host" }
-leekscript-vm = { version = "0.26.0", path = "../leekscript-vm" }
+leekscript-runtime = { version = "0.27.0", path = "../leekscript-runtime" }
+leekscript-host = { version = "0.27.0", path = "../leekscript-host" }
+leekscript-vm = { version = "0.27.0", path = "../leekscript-vm" }
 serde.workspace = true
 serde_json.workspace = true
 
