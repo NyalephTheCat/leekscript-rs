@@ -1,10 +1,11 @@
 //! Behaviour changes of LeekScript `bcc97d9` (the commit the fight generator `12d7f60` pins)
 //! since `87f304f`, checked against the Java oracle with our own probes: debug-log size
 //! functions, big-integer costs by size in 64-bit words, v5 bitwise operators on `any`,
-//! fields masked by Java variables (v2–4), null compared with typed array cells, v5-only
-//! corrections (division by zero, integer/real ordering, `randInt` and `pow` bounds), int →
-//! real conversion of literal arrays (v5), `fileRead` with a computed path, enums, globals
-//! read before their declaration, typed function elements called into typed destinations.
+//! fields masked by Java variables (v2–4), null compared with typed array cells (not map
+//! values), v5-only corrections (division by zero, integer/real ordering, `randInt` and `pow`
+//! bounds), int → real conversion of literal arrays (v5), `fileRead` with a computed path,
+//! enums, globals read before their declaration, typed function elements called into typed
+//! destinations.
 //!
 //! Each case: version, strict mode, code, and the oracle's result, operation count, run-time
 //! error, first compilation error and first warning.
@@ -143,6 +144,14 @@ const CASES: &[Case] = &[
     (4, true, r#"Array<integer> a = [1]; return (null) == a[5]"#, None, Some(10005), Some(r#"IMPOSSIBLE_CAST"#), None, Some(r#"COMPARISON_ALWAYS_FALSE"#)),
     // nullcell
     (5, true, r#"Array<integer> a = [1]; return (null) == a[5]"#, Some(r#"true"#), Some(10005), None, None, None),
+    // nullcell: a map's missing value compared with null stays null (no cast), v1–4 strict too
+    (4, true, r#"Map<integer, integer> m = [:]; return [m[5] == null, m[5] != null, null == m[5], (null) != m[5]]"#, Some(r#"[true, false, true, false]"#), Some(21), None, None, None),
+    // nullcell
+    (4, true, r#"Map<integer, real> m = [1: 2.5]; return [m[5] == null, m[1] == null]"#, Some(r#"[true, false]"#), Some(13), None, None, None),
+    // nullcell
+    (4, true, r#"Map<string, boolean> m = [:]; return m['x'] != null"#, Some(r#"false"#), Some(4), None, None, None),
+    // nullcell
+    (4, true, r#"class A { Map<integer, integer> mask = [:] } var x = new A(); return x.mask[3] != null"#, Some(r#"false"#), Some(6), None, None, None),
     // nullcell
     (4, true, r#"Array<integer> a = [1]; return (null) === a[5]"#, None, Some(10005), Some(r#"IMPOSSIBLE_CAST"#), None, Some(r#"TRIPLE_EQUALS_DEPRECATED"#)),
     // nullcell

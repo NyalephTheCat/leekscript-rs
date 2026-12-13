@@ -1424,6 +1424,13 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// [`Self::primitive_cell`] of an array (not a map).
+    fn primitive_array_cell(&self, e: &ast::Expr) -> bool {
+        self.primitive_cell(e).is_some_and(|(target, _, _)| {
+            matches!(self.an.type_of(target).without_null(), Type::Array(_))
+        })
+    }
+
     /// Lowers `e` as a value stored into a slot of type `target`: literal containers get
     /// their elements converted; the slot conversion keeps its v5 content check only when the
     /// static types do not already guarantee it.
@@ -2477,11 +2484,12 @@ impl<'a> Lowerer<'a> {
             Eq | Ne | StrictEq | StrictNe | Is | IsNot
                 if self.strict
                     && !self.v5()
-                    && (is_null_literal(left) && self.primitive_cell(right).is_some()
-                        || is_null_literal(right) && self.primitive_cell(left).is_some()) =>
+                    && (is_null_literal(left) && self.primitive_array_cell(right)
+                        || is_null_literal(right) && self.primitive_array_cell(left)) =>
             {
-                // Oracle (bcc97d9): v1–4 strict compare a primitive element with null as the
-                // element's type: a missing element fails the cast.
+                // Oracle (bcc97d9): v1–4 strict compare a primitive array element with null as
+                // the element's type: a missing element fails the cast. A map's missing value
+                // stays null (`Map<integer, integer> m = [:]; m[5] != null` is false).
                 let cell = |vm: &mut Self, e: &ast::Expr| -> (Expr, i64) {
                     match vm.primitive_cell(e) {
                         Some((target, index, conv)) => {
