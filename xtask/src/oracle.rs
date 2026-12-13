@@ -318,6 +318,18 @@ fn ensure_built(paths: &Paths) -> Result<BuildState> {
         return build(paths, &BuildArgs::default());
     };
     let mut state: BuildState = serde_json::from_str(&text)?;
+    // A build of another commit (`--commit`, `--upstream`) stays current until the next build:
+    // say so, results then are not the pinned commit's.
+    if let Ok(lock) = Lock::read(&paths.lock())
+        && lock.commit != state.commit
+    {
+        eprintln!(
+            "warning: the oracle build is {} but oracle/upstream.lock pins {}: \
+             run `cargo xtask oracle build` to use the pinned commit",
+            &state.commit[..state.commit.len().min(12)],
+            &lock.commit[..lock.commit.len().min(12)],
+        );
+    }
     ensure!(
         state.upstream_classes.is_dir(),
         "{} is gone: run `cargo xtask oracle build`",
