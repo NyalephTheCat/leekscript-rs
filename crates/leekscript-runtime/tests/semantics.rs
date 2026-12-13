@@ -389,6 +389,26 @@ fn big_integer_arithmetic() {
 }
 
 #[test]
+fn big_shift_charges_the_predicted_size() {
+    // Java charges `1 + words(max(0, bits + shift))` before shifting: `0 << n` pays for `n`
+    // bits (fight oracle 12d7f60: `0 << 1` and `1 << 1` cost the same, so do `0 << 100` and
+    // `1 << 100`). Shift charge = total minus the creation's 16.
+    let mut h = TestHost::v4();
+    let mut cost = |v: &str, op: BitOp, n: i64| {
+        let a = big(&TestHost::v4(), v);
+        let before = h.ctx.ops.operations();
+        bit_op(&mut h.ctx, op, &a, &Value::Int(n)).unwrap();
+        h.ctx.ops.operations() - before
+    };
+    let one_1 = cost("1", BitOp::Shl, 1);
+    assert_eq!(cost("0", BitOp::Shl, 1), one_1);
+    assert_eq!(cost("0", BitOp::Shl, 100), cost("1", BitOp::Shl, 100));
+    assert_eq!(cost("0", BitOp::Shl, 100), one_1 + 1);
+    // Right: max(0, bits - shift), the result's own size.
+    assert_eq!(cost("0", BitOp::Shr, 3), one_1 - 1);
+}
+
+#[test]
 fn bitwise_and_shifts() {
     let mut h = TestHost::v4();
     let c = &mut h.ctx;

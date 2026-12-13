@@ -7,7 +7,7 @@
 // * mul: `C(mulCost(bitsA, bitsB))`, mulCost(a, b) = 1 + ⌊max(1, a/64)·max(1, b/64)·4 / 8⌋;
 // * div/mod: `C(max(mulCost(bitsA, bitsB), 1 + 3·words(dividend)))`;
 // * pow: trivial cases `C(1 + ⌊bits/1000⌋)`, otherwise `C(mulCost(r/2, r/2))`, r = exp × bits;
-// * shifts: `C(1 + words(result))`;
+// * shifts: `C(1 + words(max(0, bits + shift)))`, predicted from the operand (`0 << n` pays n bits);
 // * setBit: `C(1 + 2·words(result))`.
 
 use num_bigint::BigInt;
@@ -170,8 +170,9 @@ pub fn shift_left(ctx: &mut Ctx, a: &BigInt, count: i64) -> Result<Value, Runtim
     } else {
         floor_shr(a, mag as u64)
     };
-    // One operation per word of the result.
-    ctx.charge(1 + words(bits(&r)))?;
+    // One operation per word of the result, as predicted from the operand: `0 << n` pays for
+    // `n` bits though the result is 0.
+    ctx.charge(1 + words((b + count).max(0)))?;
     make(ctx, r)
 }
 
