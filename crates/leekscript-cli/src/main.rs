@@ -33,6 +33,7 @@ use files::{Project, source_files};
 #[derive(Parser)]
 #[command(
     name = "lsc",
+    version,
     about = "LeekScript toolchain (unofficial): check, format, run, compile, language server"
 )]
 struct Cli {
