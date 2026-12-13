@@ -728,6 +728,10 @@ pub(crate) extern "C" fn h_long_pow(a: i64, b: i64) -> i64 {
     operators::long_pow(a, b)
 }
 
+pub(crate) extern "C" fn h_legacy_int_pow(a: i64, b: i64) -> i64 {
+    operators::legacy_int_pow(a, b)
+}
+
 pub(crate) extern "C" fn h_java_pow(a: f64, b: f64) -> f64 {
     operators::java_pow(a, b)
 }

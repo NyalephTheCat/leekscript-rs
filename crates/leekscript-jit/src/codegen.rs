@@ -132,6 +132,7 @@ enum H {
     IterNext,
     IterEnd,
     LongPow,
+    LegacyIntPow,
     JavaPow,
     Fmod,
 }
@@ -198,6 +199,7 @@ const ALL: [H; HELPER_COUNT] = [
     H::IterNext,
     H::IterEnd,
     H::LongPow,
+    H::LegacyIntPow,
     H::JavaPow,
     H::Fmod,
 ];
@@ -301,6 +303,12 @@ impl H {
             H::IterNext => ("ls_iter_next", h::h_iter_next as *const u8, "PIIIO", "W"),
             H::IterEnd => ("ls_iter_end", h::h_iter_end as *const u8, "PI", ""),
             H::LongPow => ("ls_long_pow", h::h_long_pow as *const u8, "II", "I"),
+            H::LegacyIntPow => (
+                "ls_legacy_int_pow",
+                h::h_legacy_int_pow as *const u8,
+                "II",
+                "I",
+            ),
             H::JavaPow => ("ls_java_pow", h::h_java_pow as *const u8, "FF", "F"),
             H::Fmod => ("ls_fmod", h::h_fmod as *const u8, "FF", "F"),
         }
@@ -366,6 +374,7 @@ impl H {
                 | H::GlobalBegin
                 | H::IterEnd
                 | H::LongPow
+                | H::LegacyIntPow
                 | H::JavaPow
                 | H::Fmod
         )
@@ -2868,14 +2877,9 @@ impl<'a, 'b> Gen<'a, 'b> {
             BinOp::Shl => ins.ishl(a, b),
             BinOp::Shr => ins.sshr(a, b),
             BinOp::UShr => ins.ushr(a, b),
-            // Oracle (upstream c0918bf): v1–4 keep the double power truncated
-            // (`3 ** 39` = 4052555153018976256).
-            BinOp::Pow if self.pre5 => {
-                let fa = self.b.ins().fcvt_from_sint(types::F64, a);
-                let fb = self.b.ins().fcvt_from_sint(types::F64, b);
-                let d = self.raw_call(H::JavaPow, &[fa, fb]).expect("result");
-                self.b.ins().fcvt_to_sint_sat(types::I64, d)
-            }
+            // Oracle (upstream c0918bf): v1–4 keep the double power truncated, the
+            // interpreter's rounding (`7 ** 22` = 3909821048582988288).
+            BinOp::Pow if self.pre5 => self.raw_call(H::LegacyIntPow, &[a, b]).expect("result"),
             BinOp::Pow => self.raw_call(H::LongPow, &[a, b]).expect("result"),
             _ => {
                 let zero = self.b.ins().icmp_imm_s(IntCC::Equal, b, 0);

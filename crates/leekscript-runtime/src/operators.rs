@@ -324,12 +324,17 @@ pub fn pow_with(
     let a = longint(ctx, x)?;
     let b = longint(ctx, y)?;
     if !ctx.v(5) {
-        // Oracle (upstream c0918bf): up to v4 the double power, truncated. The double is
-        // the exact power correctly rounded when it fits in 64 bits (as the JVM's `pow`
-        // gives it: `7 ** 22` = 3909821048582988288).
-        return Ok(Value::Int(trunc(long_pow(a, b) as f64)));
+        return Ok(Value::Int(legacy_int_pow(a, b)));
     }
     Ok(Value::Int(long_pow(a, b)))
+}
+
+/// Integer power of versions 1–4 (oracle, upstream c0918bf): the double power, truncated. The
+/// double is the exact power correctly rounded when it fits in 64 bits, as the JVM's `pow`
+/// gives it (`7 ** 22` = 3909821048582988288, `3 ** 39` = 4052555153018976256); shared by
+/// the interpreter and the compiled backends.
+pub fn legacy_int_pow(x: i64, y: i64) -> i64 {
+    trunc(long_pow(x, y) as f64)
 }
 
 /// Integer power (semantics §4.6): Java `Math.pow` truncated, except that a result between

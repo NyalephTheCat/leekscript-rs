@@ -22,6 +22,9 @@ fn fingerprint(out: &RunOutcome) -> String {
 }
 
 const SNIPPETS: &[&str] = &[
+    // Integer power: v2–4 round the exact power to a double (`7 ** 22`), v5 is exact.
+    "function p(integer a, integer b) { return a ** b }
+     return [p(7, 22), p(3, 39), p(5, 27), p(11, 18), p(-3, 39), p(2, 63), p(2, -1), p(0, -1), p(1, 4294967296)]",
     // Library functions inlined on numbers and arrays, and their other cases.
     "var r = [] for (var x in [0, -0.0, 3, -3, 2.5, -2.5, 1/0, -1/0, 0/0, -9223372036854775807 - 1, null, true, false, 'x', [1], [:]]) { push(r, abs(x)) } return r",
     "var xs = [0, -0.0, 0.0, 1, -1, 2.5, -2.5, 0/0, 1/0, -1/0, null, true, 'a', 7]
