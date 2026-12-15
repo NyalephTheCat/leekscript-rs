@@ -2334,3 +2334,54 @@ return [total, Shape.Empty.name(), hit.unwrapOr(-1), miss.unwrapOr(-1), miss.isN
     let e = errors("var o = Some(null)\nreturn o");
     assert!(e[0].contains("cannot hold null"), "{e:?}");
 }
+
+#[test]
+fn try_operator() {
+    let src = r#"
+function half(integer n) -> Result {
+	if (n % 2 == 1) return Err("odd " + n)
+	return Ok(n \ 2)
+}
+function quarter(integer n) -> Result {
+	var h = half(n)?
+	var q = half(h)?
+	return Ok(q)
+}
+function first(Array xs) -> Option {
+	return count(xs) > 0 ? Some(xs[0]) : None
+}
+function firstOfFirst(Array xss) -> Option {
+	var xs = first(xss)?
+	return first(xs)
+}
+var t = true ? 1 : 2
+return [quarter(8).unwrapOr(-1), quarter(6).unwrapErr(), firstOfFirst([[7, 8]]).unwrapOr(0), firstOfFirst([]).isNone(), firstOfFirst([[]]).isNone(), t]
+"#;
+    for optimize in [false, true] {
+        let c = runs_to(
+            &[("main.lsx", src)],
+            &CompileOptions {
+                optimize,
+                ..CompileOptions::default()
+            },
+            r#"[2, "odd 3", 7, true, true, 1]"#,
+        );
+        let t = &c.outputs[0].text;
+        assert!(t.contains("[0] == 1) {") && t.contains("== null) {"), "{t}");
+    }
+    let e = build(
+        &[(
+            "main.lsx",
+            "function f(x) { var y = x?\nreturn y }\nreturn f(Some(1))",
+        )],
+        &CompileOptions::default(),
+    )
+    .errors;
+    assert!(e[0].message.contains("not known to be an Option"), "{e:?}");
+    let e = build(
+        &[("main.lsx", "function f() -> Option { return Some(1) }\nfunction g() -> Option { return Some(f()?) }\nreturn g()")],
+        &CompileOptions::default(),
+    )
+    .errors;
+    assert!(e[0].message.contains("ends a statement value"), "{e:?}");
+}

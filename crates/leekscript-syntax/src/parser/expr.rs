@@ -173,6 +173,32 @@ impl Parser<'_> {
                     Operand::Skipped => {}
                 }
             } else {
+                if self.lsx && self.try_ahead() {
+                    // lsx `e?`: Option / Result early return (on the operand right of the
+                    // assignments read so far).
+                    let lhs = match std::mem::replace(&mut tree, Tree::new(self.version)).finish() {
+                        Ok(e) => e,
+                        Err(_) => {
+                            let span = self.cur().span;
+                            return Err(self.fatal(ErrorCode::UncompleteExpression, span));
+                        }
+                    };
+                    let q = self.bump().span;
+                    tree.add_operand(Node::Leaf(apply_right(lhs, |e| {
+                        let span = e.span.to(q);
+                        Expr {
+                            kind: ExprKind::Call {
+                                callee: Box::new(Expr {
+                                    kind: ExprKind::Ident(TRY.into()),
+                                    span: q,
+                                }),
+                                args: vec![e],
+                            },
+                            span,
+                        }
+                    })));
+                    continue;
+                }
                 if self.lsx && self.pipe_ahead() {
                     if self.pipe_stage {
                         break;
@@ -873,6 +899,23 @@ impl Parser<'_> {
     }
 
     /// `[` in the operand state: array, map or interval (spec §6.9 rule 1).
+    /// lsx: a postfix `?` (the expression ends after it: `;`, a closing bracket, `,`, or a
+    /// line break).
+    fn try_ahead(&self) -> bool {
+        if !self.cur().is_op("?") {
+            return false;
+        }
+        matches!(
+            self.peek(1).kind,
+            TokenKind::Semi
+                | TokenKind::RParen
+                | TokenKind::RBracket
+                | TokenKind::RBrace
+                | TokenKind::Comma
+                | TokenKind::Eof
+        ) || self.newline_between(self.pos, self.pos + 1)
+    }
+
     /// lsx: a `|` immediately followed by `>`.
     fn pipe_ahead(&self) -> bool {
         let (a, b) = (self.cur(), self.peek(1));
@@ -1541,6 +1584,45 @@ impl Parser<'_> {
         } else {
             lambda
         }))
+    }
+}
+
+/// The function an lsx `e?` calls (lowered by the compiler).
+pub(crate) const TRY: &str = "__lsxTry";
+
+/// `f` applied to the operand right of `lhs`'s assignments and ternaries.
+fn apply_right(lhs: Expr, f: impl FnOnce(Expr) -> Expr) -> Expr {
+    match lhs.kind {
+        ExprKind::Binary {
+            op,
+            op_span,
+            left,
+            right,
+        } if op.is_assignment() => Expr {
+            kind: ExprKind::Binary {
+                op,
+                op_span,
+                left,
+                right: Box::new(apply_right(*right, f)),
+            },
+            span: lhs.span,
+        },
+        ExprKind::Ternary {
+            cond,
+            then,
+            otherwise,
+        } => Expr {
+            kind: ExprKind::Ternary {
+                cond,
+                then,
+                otherwise: Box::new(apply_right(*otherwise, f)),
+            },
+            span: lhs.span,
+        },
+        kind => f(Expr {
+            kind,
+            span: lhs.span,
+        }),
     }
 }
 

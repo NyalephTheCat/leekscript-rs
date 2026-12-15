@@ -40,6 +40,10 @@ pub const PRELUDE_WORDS: &[&str] = &["Option", "Result", "Some", "None", "Ok", "
 
 /// The value parameter of the enums' methods.
 const THIS: &str = "__lsxThis";
+/// The call an lsx `e?` is parsed as.
+const TRY: &str = "__lsxTry";
+/// Prefix of the values tested by `?`.
+const TRIED: &str = "__lsxT";
 /// Prefix of the stored `match` subjects.
 const SUBJECT: &str = "__lsxM";
 /// Rounds of analysis and method resolution.
@@ -408,6 +412,34 @@ pub fn run(program: &mut Program, source: &str) -> Vec<Error> {
             span,
         ));
     }
+    if !errors.is_empty() {
+        return errors;
+    }
+
+    // 5b. `e?`.
+    let a = analyze_program(program, source, 5, false);
+    let locals = infer_locals(program, &a, &ops);
+    let mut kinds = TryKinds {
+        classes: Classes {
+            a: &a,
+            locals: &locals,
+            operators: &ops,
+        },
+        adts: &adts,
+        by_name: &by_name,
+        kinds: HashMap::new(),
+    };
+    walk_program(&mut kinds, program);
+    let kinds = kinds.kinds;
+    let mut tries = Tries {
+        kinds: &kinds,
+        adts: &adts,
+        fresh: &mut fresh,
+        errors: &mut errors,
+    };
+    tries.list(&mut program.statements);
+    walk_program(&mut tries, program);
+    walk_program(&mut LeftTries(&mut errors), program);
     if !errors.is_empty() {
         return errors;
     }
@@ -1166,5 +1198,216 @@ fn drop_unused_prelude(program: &mut Program, adts: &[Adt]) {
         if program.statements.len() == before {
             break;
         }
+    }
+}
+
+/// The operand of a `?` call.
+fn tried(e: &Expr) -> Option<&Expr> {
+    let e = match &e.kind {
+        ExprKind::Paren(x) => x,
+        _ => e,
+    };
+    match &e.kind {
+        ExprKind::Call { callee, args } if matches!(&callee.kind, ExprKind::Ident(n) if n == TRY) => {
+            args.first()
+        }
+        _ => None,
+    }
+}
+
+/// The enum of each `?` operand (by span; `None`: not known).
+struct TryKinds<'a> {
+    classes: Classes<'a>,
+    adts: &'a [Adt],
+    by_name: &'a HashMap<String, usize>,
+    kinds: HashMap<Span, Option<usize>>,
+}
+
+impl VisitMut for TryKinds<'_> {
+    fn visit_expr(&mut self, e: &mut Expr) {
+        if let Some(x) = tried(e) {
+            let k = self
+                .classes
+                .class_of(x)
+                .and_then(|c| self.classes.a.classes.get(c))
+                .and_then(|info| self.by_name.get(&info.name).copied())
+                .filter(|&k| self.adts[k].nullable || self.adts[k].name == "Result");
+            self.kinds.insert(x.span, k);
+        }
+        walk_expr(self, e);
+    }
+}
+
+/// `var v = f()?` → `var t = f(); if (t == null) return null; var v = t;` (Option) /
+/// `if (t[0] == 1) return t; var v = t[1];` (Result).
+struct Tries<'a, F: FnMut(&str) -> String> {
+    kinds: &'a HashMap<Span, Option<usize>>,
+    adts: &'a [Adt],
+    fresh: &'a mut F,
+    errors: &'a mut Vec<Error>,
+}
+
+impl<F: FnMut(&str) -> String> Tries<'_, F> {
+    fn list(&mut self, stmts: &mut Vec<Stmt>) {
+        let mut k = 0;
+        while k < stmts.len() {
+            let span = stmts[k].span;
+            let slot: Option<&mut Expr> = match &mut stmts[k].kind {
+                StmtKind::Var(d) => d.items.first_mut().and_then(|i| i.init.as_mut()),
+                StmtKind::Return(r) => r.value.as_mut(),
+                StmtKind::Expr(e) => match &mut e.kind {
+                    ExprKind::Binary {
+                        op: BinaryOp::Assign,
+                        left,
+                        right,
+                        ..
+                    } if matches!(left.kind, ExprKind::Ident(_)) => Some(&mut **right),
+                    _ => Some(e),
+                },
+                _ => None,
+            };
+            let Some(slot) = slot else {
+                k += 1;
+                continue;
+            };
+            let Some(x) = tried(slot) else {
+                k += 1;
+                continue;
+            };
+            let Some(adt) = self.kinds.get(&x.span).copied().flatten() else {
+                self.errors.push(Error::new(
+                    "`?`: the type of this value is not known to be an Option or a Result \
+                     (declare it)",
+                    x.span,
+                ));
+                k += 1;
+                continue;
+            };
+            let x = x.clone();
+            let name = (self.fresh)(TRIED);
+            let t = ident(&name, span);
+            let nullable = self.adts[adt].nullable;
+            *slot = if nullable {
+                t.clone()
+            } else {
+                Expr {
+                    kind: ExprKind::Index {
+                        target: Box::new(t.clone()),
+                        index: Box::new(int(1, span)),
+                        optional: false,
+                    },
+                    span,
+                }
+            };
+            let (test, early) = if nullable {
+                (
+                    Expr {
+                        kind: ExprKind::Binary {
+                            op: BinaryOp::Eq,
+                            op_span: span,
+                            left: Box::new(t.clone()),
+                            right: Box::new(Expr {
+                                kind: ExprKind::Null,
+                                span,
+                            }),
+                        },
+                        span,
+                    },
+                    Expr {
+                        kind: ExprKind::Null,
+                        span,
+                    },
+                )
+            } else {
+                (
+                    Expr {
+                        kind: ExprKind::Binary {
+                            op: BinaryOp::Eq,
+                            op_span: span,
+                            left: Box::new(Expr {
+                                kind: ExprKind::Index {
+                                    target: Box::new(t.clone()),
+                                    index: Box::new(int(0, span)),
+                                    optional: false,
+                                },
+                                span,
+                            }),
+                            right: Box::new(int(1, span)),
+                        },
+                        span,
+                    },
+                    t.clone(),
+                )
+            };
+            let declare = Stmt {
+                kind: StmtKind::Var(VarDecl {
+                    annotations: Vec::new(),
+                    kind: DeclKind::Var(span),
+                    items: vec![VarItem {
+                        name: Ident { name, span },
+                        init: Some(x),
+                        span,
+                    }],
+                }),
+                span,
+            };
+            let check = Stmt {
+                kind: StmtKind::If(IfStmt {
+                    cond: test,
+                    then_body: Body::Block(Block {
+                        statements: vec![Stmt {
+                            kind: StmtKind::Return(ReturnStmt {
+                                optional: false,
+                                value: Some(early),
+                            }),
+                            span,
+                        }],
+                        span,
+                    }),
+                    else_branch: None,
+                }),
+                span,
+            };
+            stmts.splice(k..k, [declare, check]);
+            k += 3;
+        }
+    }
+}
+
+impl<F: FnMut(&str) -> String> VisitMut for Tries<'_, F> {
+    fn visit_block(&mut self, b: &mut Block) {
+        self.list(&mut b.statements);
+        walk_block(self, b);
+    }
+
+    fn visit_body(&mut self, b: &mut Body) {
+        if let Body::Single(s) = b
+            && let StmtKind::Var(_) | StmtKind::Expr(_) | StmtKind::Return(_) = &s.kind
+        {
+            let mut stmts = vec![(**s).clone()];
+            self.list(&mut stmts);
+            if stmts.len() > 1 {
+                *b = Body::Block(Block {
+                    span: stmts[0].span,
+                    statements: stmts,
+                });
+            }
+        }
+        walk_body(self, b);
+    }
+}
+
+/// A `?` left (not a whole statement value) is an error.
+struct LeftTries<'a>(&'a mut Vec<Error>);
+
+impl VisitMut for LeftTries<'_> {
+    fn visit_expr(&mut self, e: &mut Expr) {
+        if let Some(x) = tried(e) {
+            self.0.push(Error::new(
+                "`?` ends a statement value: `var x = f()?`, `x = f()?`, `f()?`, `return f()?`",
+                x.span,
+            ));
+        }
+        walk_expr(self, e);
     }
 }
