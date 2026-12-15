@@ -19,7 +19,9 @@ impl Parser<'_> {
         );
         for toks in lists {
             for w in toks.windows(2) {
-                if (w[0].is_kw(Keyword::Class) || (enums && w[0].is_kw(Keyword::Enum)))
+                if (w[0].is_kw(Keyword::Class)
+                    || (enums && w[0].is_kw(Keyword::Enum))
+                    || (self.lsx && w[0].is_kw(Keyword::Interface)))
                     && w[1].kind == TokenKind::Ident
                 {
                     names.push(w[1].text.clone());
@@ -43,6 +45,11 @@ impl Parser<'_> {
                 }
                 TokenKind::Keyword(Keyword::Function) => self.fp_function()?,
                 TokenKind::Keyword(Keyword::Class) if self.peek(1).kind == TokenKind::Ident => {
+                    self.fp_class()?
+                }
+                TokenKind::Keyword(Keyword::Interface)
+                    if self.lsx && self.peek(1).kind == TokenKind::Ident =>
+                {
                     self.fp_class()?
                 }
                 TokenKind::Keyword(Keyword::Enum)

@@ -40,6 +40,7 @@ pub mod extensions;
 pub mod fold;
 pub mod hoist;
 pub mod inline;
+pub mod interfaces;
 pub mod lower;
 pub mod memo;
 pub mod modules;

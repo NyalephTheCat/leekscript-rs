@@ -2088,3 +2088,73 @@ return [string(c), string(d), string(e), string(a), a == new Vec(11, 22), [1, 2]
         );
     }
 }
+
+#[test]
+fn interfaces() {
+    let src = r#"
+interface Named {
+	name()
+	greet() { return "I am " + name() }
+}
+interface Shape extends Named {
+	area()
+	describe() { return greet() + ", area " + area() }
+}
+class Square implements Shape {
+	integer side
+	constructor(integer side) { this.side = side }
+	name() { return "square" }
+	area() { return side * side }
+}
+class Rect implements Shape {
+	integer w
+	integer h
+	constructor(integer w, integer h) { this.w = w; this.h = h }
+	name() { return "rect" }
+	area() { return w * h }
+	greet() { return "rect " + w + "x" + h }
+}
+class Big extends Square {
+	constructor() { super(10) }
+	name() { return "big" }
+}
+Array<Shape> shapes = [new Square(3), new Rect(2, 5), new Big()]
+function total(Array<Shape> xs) { var t = 0; for (Shape s in xs) t += s.area(); return t }
+var x = 4
+return [total(shapes), arrayMap(shapes, (Shape s) => s.describe()), shapes[2] instanceof Shape, x instanceof Shape, shapes[0] instanceof Named]
+"#;
+    for optimize in [false, true] {
+        let c = runs_to(
+            &[("main.lsx", src)],
+            &CompileOptions {
+                optimize,
+                ..CompileOptions::default()
+            },
+            r#"[119, ["I am square, area 9", "rect 2x5, area 10", "I am big, area 100"], true, false, true]"#,
+        );
+        let t = &c.outputs[0].text;
+        assert!(
+            !t.contains("interface") && !t.contains("implements") && t.contains("Array<any>"),
+            "{t}"
+        );
+    }
+    let errors = |src: &str| {
+        build(&[("main.lsx", src)], &CompileOptions::default())
+            .errors
+            .into_iter()
+            .map(|e| e.message)
+            .collect::<Vec<_>>()
+    };
+    let e = errors("interface I { m(a) }\nclass C implements I { }\nreturn 0");
+    assert!(e[0].contains("has no method m(1 parameters)"), "{e:?}");
+    let e = errors("interface I { m(a) }\nclass C implements I { m() { return 0 } }\nreturn 0");
+    assert!(e[0].contains("does not take 1 arguments"), "{e:?}");
+    let e = errors(
+        "interface I { m() { return 1 } }\ninterface J { m() { return 2 } }\nclass C implements I, J { }\nreturn 0",
+    );
+    assert!(e[0].contains("both have a default"), "{e:?}");
+    let e = errors("interface I { m() }\nclass C extends I { }\nreturn 0");
+    assert!(e[0].contains("use implements"), "{e:?}");
+    let e = errors("interface I extends J { }\ninterface J extends I { }\nreturn 0");
+    assert!(e[0].contains("extends itself"), "{e:?}");
+}

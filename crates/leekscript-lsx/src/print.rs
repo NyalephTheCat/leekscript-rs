@@ -554,12 +554,25 @@ impl Printer {
             self.w("}");
             return Ok(());
         }
-        self.w("class ");
+        self.w(if c.interface { "interface " } else { "class " });
         self.w(&c.name.name);
         self.type_params(&c.type_params);
         if let Some(p) = &c.extends {
             self.w(" extends ");
             self.w(&p.name);
+        }
+        if !c.implements.is_empty() {
+            self.w(if c.interface {
+                " extends "
+            } else {
+                " implements "
+            });
+            for (k, i) in c.implements.iter().enumerate() {
+                if k > 0 {
+                    self.w(", ");
+                }
+                self.w(&i.name);
+            }
         }
         if c.members.is_empty() {
             self.w(" {}");
@@ -628,8 +641,11 @@ impl Printer {
                         self.w(" is ");
                         self.ty(t);
                     }
-                    self.w(" ");
-                    self.block(&body.statements)?;
+                    // An lsx interface's required method has no body (an empty span).
+                    if body.span.start < body.span.end || !body.statements.is_empty() {
+                        self.w(" ");
+                        self.block(&body.statements)?;
+                    }
                 }
                 MemberKind::Constructor { params, body } => {
                     self.w("constructor");

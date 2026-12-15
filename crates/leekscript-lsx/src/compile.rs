@@ -15,8 +15,8 @@ use leekscript_syntax::{IncludeResolver, ParseOptions, SourceMap, Version, parse
 use crate::print::{PrintOptions, print_program};
 use crate::visit::{VisitMut, walk_block, walk_member, walk_program, walk_stmt};
 use crate::{
-    comptime, define, derive, dispatch, enums, extensions, inline, lower, memo, modules, operators,
-    opt, specialise, unroll,
+    comptime, define, derive, dispatch, enums, extensions, inline, interfaces, lower, memo,
+    modules, operators, opt, specialise, unroll,
 };
 
 /// Options of [`compile`].
@@ -201,6 +201,9 @@ pub fn front(
     }
     if errors.is_empty() {
         errors.extend(enums::front(&mut program));
+    }
+    if errors.is_empty() {
+        errors.extend(interfaces::run(&mut program));
     }
     if errors.is_empty() {
         errors.extend(extensions::run(&mut program));

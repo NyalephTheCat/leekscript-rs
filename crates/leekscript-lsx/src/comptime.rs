@@ -238,6 +238,8 @@ pub fn run(program: &mut Program) -> Vec<Error> {
                     extends: None,
                     members,
                     enum_constants: None,
+                    interface: false,
+                    implements: Vec::new(),
                 })),
                 span: first,
             },

@@ -855,10 +855,13 @@ impl<'a> Layout<'a> {
                 self.in_type = false;
                 self.tok(Sep::Space);
                 self.params(params);
-                self.in_type = true;
-                self.tokens_until(body.span.start as usize);
-                self.in_type = false;
-                self.stmt_block(body);
+                // An lsx interface's required method has no body (an empty span).
+                if body.span.start < body.span.end {
+                    self.in_type = true;
+                    self.tokens_until(body.span.start as usize);
+                    self.in_type = false;
+                    self.stmt_block(body);
+                }
             }
             MemberKind::Constructor { params, body } => {
                 self.tokens_until(self.paren_start(body.span.start as usize));

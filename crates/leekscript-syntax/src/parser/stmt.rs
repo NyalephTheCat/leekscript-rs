@@ -310,6 +310,9 @@ impl Parser<'_> {
                 Keyword::Else => self.parse_else(),
                 Keyword::Switch => self.parse_switch(),
                 Keyword::Class if self.in_main_block() => self.parse_class(Vec::new()),
+                Keyword::Interface if self.lsx && self.in_main_block() => {
+                    self.parse_class(Vec::new())
+                }
                 Keyword::Enum if self.enum_starts() => self.parse_enum(Vec::new()),
                 Keyword::Break | Keyword::Continue => self.parse_jump(),
                 Keyword::Function if !self.peek(1).is_op("<") => self.parse_function(Vec::new()),
@@ -1003,7 +1006,7 @@ impl Parser<'_> {
             .first()
             .map(|a| a.span)
             .unwrap_or(self.cur().span);
-        self.bump();
+        let interface = self.bump().is_kw(Keyword::Interface);
         let name = self.cur().clone();
         if name.kind != TokenKind::Ident {
             return Err(self.fatal(ErrorCode::VarNameExpected, name.span));
@@ -1037,7 +1040,14 @@ impl Parser<'_> {
         };
         self.type_vars
             .extend(type_params.iter().map(|t| t.name.clone()));
-        let extends = if self.cur().is_kw(Keyword::Extends) {
+        let mut implements = Vec::new();
+        let extends = if interface {
+            // `interface I extends J, K`: the interfaces it extends.
+            if self.cur().is_kw(Keyword::Extends) {
+                implements = self.parse_names()?;
+            }
+            None
+        } else if self.cur().is_kw(Keyword::Extends) {
             self.bump();
             let p = self.bump();
             Some(Ident {
@@ -1047,6 +1057,9 @@ impl Parser<'_> {
         } else {
             None
         };
+        if self.lsx && !interface && self.cur().is_kw(Keyword::Implements) {
+            implements = self.parse_names()?;
+        }
         if self.cur().kind != TokenKind::LBrace {
             let span = self.cur().span;
             self.type_vars.truncate(tv_len);
@@ -1055,6 +1068,7 @@ impl Parser<'_> {
         self.bump();
         self.classes.push(ClassCtx {
             has_parent: extends.is_some(),
+            interface,
         });
         let result = self.parse_members();
         self.classes.pop();
@@ -1071,12 +1085,34 @@ impl Parser<'_> {
             extends,
             members,
             enum_constants: None,
+            interface,
+            implements,
         };
         self.push_decl(Stmt {
             kind: StmtKind::Class(Box::new(decl)),
             span,
         });
         Ok(())
+    }
+
+    /// `extends` / `implements` then `Name, Name…` (the keyword is the current token).
+    fn parse_names(&mut self) -> PResult<Vec<Ident>> {
+        let mut names = Vec::new();
+        loop {
+            self.bump();
+            let t = self.cur().clone();
+            if t.kind != TokenKind::Ident {
+                return Err(self.fatal(ErrorCode::VarNameExpected, t.span));
+            }
+            self.bump();
+            names.push(Ident {
+                name: t.text,
+                span: t.span,
+            });
+            if self.cur().kind != TokenKind::Comma {
+                return Ok(names);
+            }
+        }
     }
 
     /// A v5 enum declaration starts here (`enum Name`, in the main block).
@@ -1121,7 +1157,10 @@ impl Parser<'_> {
                 if t.kind == TokenKind::Semi {
                     self.bump();
                 }
-                self.classes.push(ClassCtx { has_parent: false });
+                self.classes.push(ClassCtx {
+                    has_parent: false,
+                    interface: false,
+                });
                 let result = self.parse_members();
                 self.classes.pop();
                 members = result?;
@@ -1149,14 +1188,20 @@ impl Parser<'_> {
                 TokenKind::RBrace => {}
                 TokenKind::Semi => {
                     self.bump();
-                    self.classes.push(ClassCtx { has_parent: false });
+                    self.classes.push(ClassCtx {
+                        has_parent: false,
+                        interface: false,
+                    });
                     let result = self.parse_members();
                     self.classes.pop();
                     members = result?;
                     break;
                 }
                 _ if self.newline_between(self.pos - 1, self.pos) => {
-                    self.classes.push(ClassCtx { has_parent: false });
+                    self.classes.push(ClassCtx {
+                        has_parent: false,
+                        interface: false,
+                    });
                     let result = self.parse_members();
                     self.classes.pop();
                     members = result?;
@@ -1179,6 +1224,8 @@ impl Parser<'_> {
             extends: None,
             members,
             enum_constants: Some(constants),
+            interface: false,
+            implements: Vec::new(),
         };
         self.push_decl(Stmt {
             kind: StmtKind::Class(Box::new(decl)),
@@ -1374,6 +1421,23 @@ impl Parser<'_> {
                     self.error(ErrorCode::TypeExpected, span);
                 }
             }
+            if self.cur().kind != TokenKind::LBrace
+                && self.classes.last().is_some_and(|c| c.interface)
+            {
+                // An interface's required method: no body (an empty span).
+                let at = self.prev_span().end as usize;
+                self.eat_semi();
+                return Ok(Some(MemberKind::Method {
+                    ret: ty,
+                    name,
+                    params,
+                    guard,
+                    body: Block {
+                        statements: Vec::new(),
+                        span: Span::new(at, at),
+                    },
+                }));
+            }
             if self.cur().kind != TokenKind::LBrace {
                 return Err(self.fatal_after(ErrorCode::OpeningCurlyBracketExpected));
             }
@@ -1435,7 +1499,7 @@ impl Parser<'_> {
                 || next.is_kw(Keyword::Function)
                 || next.is_kw(Keyword::Global)
                 || next.is_kw(Keyword::Class)
-                || (self.lsx && next.is_kw(Keyword::Enum))
+                || (self.lsx && (next.is_kw(Keyword::Enum) || next.is_kw(Keyword::Interface)))
             {
                 return true;
             }
@@ -1551,6 +1615,9 @@ impl Parser<'_> {
                 self.parse_function(annotations)
             }
             TokenKind::Keyword(Keyword::Class) if self.in_main_block() => {
+                self.parse_class(annotations)
+            }
+            TokenKind::Keyword(Keyword::Interface) if self.lsx && self.in_main_block() => {
                 self.parse_class(annotations)
             }
             TokenKind::Keyword(Keyword::Enum) if self.enum_starts() => self.parse_enum(annotations),
@@ -2206,6 +2273,7 @@ impl Parser<'_> {
             TokenKind::Keyword(Keyword::Global) => self.parse_global(annotations)?,
             TokenKind::Keyword(Keyword::Function) => self.parse_function(annotations)?,
             TokenKind::Keyword(Keyword::Class) => self.parse_class(annotations)?,
+            TokenKind::Keyword(Keyword::Interface) if self.lsx => self.parse_class(annotations)?,
             TokenKind::Keyword(Keyword::Enum) if self.enum_starts() => {
                 self.parse_enum(annotations)?
             }

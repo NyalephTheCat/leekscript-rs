@@ -66,6 +66,8 @@ pub(crate) struct BlockState {
 /// Class context, for `super` checks (spec §6.2).
 struct ClassCtx {
     has_parent: bool,
+    /// An lsx interface (its methods may have no body).
+    interface: bool,
 }
 
 /// Saved parser position for speculative parsing.

@@ -437,6 +437,11 @@ pub struct ClassDecl {
     pub members: Vec<ClassMember>,
     /// v5 `enum Name { A, B = 2 … }`: the constants (`None` for a class).
     pub enum_constants: Option<Vec<EnumConstant>>,
+    /// lsx `interface Name`: a bodiless method (its body's span is empty) is required, a
+    /// method with a body is a default.
+    pub interface: bool,
+    /// lsx `class C implements I, J` / `interface I extends J, K`.
+    pub implements: Vec<Ident>,
 }
 
 impl ClassDecl {
