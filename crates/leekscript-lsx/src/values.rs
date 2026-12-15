@@ -1171,7 +1171,7 @@ impl VisitMut for Leftovers<'_> {
             let t = self.a.types.get(&NodeId::of(&**object));
             let is_scalar = match t {
                 Some(Type::Union(xs)) => {
-                    xs.iter().all(|x| *x == Type::Null || scalar(x)) && xs.iter().any(|x| scalar(x))
+                    xs.iter().all(|x| *x == Type::Null || scalar(x)) && xs.iter().any(scalar)
                 }
                 Some(t) => scalar(t),
                 None => false,
