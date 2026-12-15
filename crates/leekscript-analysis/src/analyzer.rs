@@ -3778,6 +3778,19 @@ impl<'s> Analyzer<'s> {
                 self.unknown_operator(e, op_span, &lt, &rt);
                 Type::Bool
             }
+            // Oracle (v4): a bitwise operator with a big integer operand is a big integer one
+            // even when the other operand is untyped (`(1L << k) | n` keeps all the bits),
+            // and a shift of a big integer is one whatever the count.
+            BitAnd | BitOr | BitXor
+                if lt.without_null() == Type::Big || rt.without_null() == Type::Big =>
+            {
+                self.unknown_operator(e, op_span, &lt, &rt);
+                Type::Big
+            }
+            Shl | Shr | UShr if lt.without_null() == Type::Big => {
+                self.unknown_operator(e, op_span, &lt, &rt);
+                Type::Big
+            }
             Sub | Mul | Div | Pow | Mod | BitAnd | BitOr | BitXor | Shl | Shr | UShr => {
                 self.unknown_operator(e, op_span, &lt, &rt);
                 let aop = match op {
