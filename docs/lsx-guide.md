@@ -62,6 +62,33 @@ error: main.lsx:11:17: `.describe()`: the type of this value is not known (decla
 The fix is a declaration, not a cast: `Plan chosen = …`, `Array<Action> actions`,
 `(string s) => s.length()`.
 
+## Value classes: types that cost nothing
+
+A `@value` class has one field and *is* that field at run time: no object is built, a
+method call is a function call (inlined when the method is one `return`), and the type
+becomes the field's.
+
+```leekscript
+@value class CellSet {
+	big_integer bits
+	has(integer c) { return testBit(bits, c) }
+	add(integer c) { bits = setBit(bits, c, true) }
+	@operator("|") CellSet union(CellSet o) { return new CellSet(bits | o.bits) }
+}
+
+CellSet seen = new CellSet(0)   // big_integer seen = (0)
+seen.add(c)                     // seen = setBit(seen, c, true)
+if (seen.has(d)) …              // testBit(seen, d)
+var both = seen | other         // big_integer both = (seen | other)
+```
+
+- A method that assigns the field changes the value: call it as a statement, on a variable,
+  a field or an element (`s.add(c)` becomes `s = …`). It cannot return a value.
+- Two variables never share a value: `var t = s; t.add(3)` leaves `s` as it was.
+- Calls resolve by static type, as for enums: declare the type when it is not known.
+- Untyped locals of the class are declared with the field's type, which matters for big
+  integers: v4 computes `|`, `&`, `>>` on them correctly only when they are typed.
+
 ## Enums with fields, Option and Result
 
 ```leekscript

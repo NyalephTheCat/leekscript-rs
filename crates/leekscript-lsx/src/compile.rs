@@ -16,7 +16,7 @@ use crate::print::{PrintOptions, print_program};
 use crate::visit::{VisitMut, walk_block, walk_member, walk_program, walk_stmt};
 use crate::{
     adts, comprehensions, comptime, define, derive, dispatch, enums, extensions, generics, inline,
-    interfaces, lower, memo, modules, operators, opt, specialise, unroll,
+    interfaces, lower, memo, modules, operators, opt, specialise, unroll, values,
 };
 
 /// Options of [`compile`].
@@ -248,6 +248,9 @@ pub fn front(
         errors.extend(generics::finish(&mut program, copies));
     }
     if errors.is_empty() {
+        errors.extend(values::run(&mut program, sources.text()));
+    }
+    if errors.is_empty() {
         errors.extend(unroll::run(&mut program));
     }
     if errors.is_empty() {
@@ -430,6 +433,7 @@ const LSX_ANNOTATIONS: &[&str] = &[
     "flags",
     "extension",
     "operator",
+    "value",
 ];
 
 /// Removes the lsx annotations from the tree (the output is plain LeekScript).

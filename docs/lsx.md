@@ -66,6 +66,7 @@ rewrote. A source map (`<stem>.vN.map.json`: output line → file and line) goes
 | `@inline function f(a) { return e }` | `e` at each call (a call costs 1) |
 | `@memo function f(…)` | results cached per turn (`@memo("fight")`: per fight) |
 | `@record class C { … }` | constructor from the fields, `copy`, `equals`, `hash`, `compare`, `string` |
+| `@value class C { T f … }` | erased newtype: a value *is* its one field (`new C(x)` → `x`, `v.f` → `v`, type `C` → `T`, untyped locals of `C` declared `T`); methods → functions by static type (`v.m(a)` → `C_m(v, a)`, one-`return` methods inlined); a method assigning the field changes the value: called as a statement, `v.m(a)` → `v = C_m(v, a)`. Static members stay (`C.EMPTY`). No constructor, parent, subclass, interface or type parameter; `==` compares fields |
 | `@derive("copy", "equals")` | the named methods only; called methods are generated anyway |
 | `enum Dir { N, S }` | v5: as is; v4: integer or string constants with `static final` tables |
 | `@flags enum Perm { R, W, X }` | constants without a value get the bits 1, 2, 4, … (`Perm.R \| Perm.X`, `(p & Perm.W) != 0`) |

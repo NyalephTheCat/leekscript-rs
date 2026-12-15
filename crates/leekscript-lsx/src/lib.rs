@@ -15,6 +15,7 @@
 //! | functions and static methods specialised for literal arguments when that folds branches | [`specialise`] |
 //! | `@memo` functions and static methods: results cached per turn or fight | [`memo`] |
 //! | `copy`/`equals`/`hash`/`compare`/`string` and `@record` generated | [`mod@derive`] |
+//! | `@value` classes erased to their one field, methods as (inlined) functions | [`values`] |
 //! | v5-only syntax lowered for a v4 output | [`lower`] |
 //! | v5 enums as `static final` tables and literals in a v4 output | [`enums`] |
 //! | fewer operations: inlining, null tests, compound assignments, halvings | [`opt`] |
@@ -59,6 +60,7 @@ pub mod size;
 pub mod specialise;
 pub mod tuples;
 pub mod unroll;
+pub mod values;
 pub mod visit;
 
 pub use compile::{CompileOptions, Compiled, Error, Output, compile};

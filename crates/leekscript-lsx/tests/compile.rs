@@ -2609,3 +2609,87 @@ fn java_method_sizes() {
     let e = build(&[("main.lsx", &src)], &CompileOptions::default()).errors;
     assert!(e[0].message.contains("65534 bytes"), "{e:?}");
 }
+
+#[test]
+fn value_classes() {
+    let src = r#"
+@value class CellSet {
+	big_integer bits
+	static EMPTY = new CellSet(0)
+	has(integer c) { return testBit(bits, c) }
+	add(integer c) { bits = setBit(bits, c, true) }
+	addTwo(integer a, integer b) { add(a); this.add(b) }
+	size() { return bitCount(bits) }
+	@operator("|") CellSet union(CellSet o) { return new CellSet(bits | o.bits) }
+}
+@value class Cell {
+	integer id
+	x() { return id * 2 }
+	Cell next() { return new Cell(id + 1) }
+}
+function grow(CellSet s, integer n) -> CellSet {
+	for (var i = 0; i < n; i++) s.add(i * 100)
+	return s
+}
+CellSet a = CellSet.EMPTY
+a.add(600)
+a.addTwo(3, 7)
+var b = grow(CellSet.EMPTY, 7)
+var u = a | b
+var c = new Cell(4)
+var cs = [new Cell(1), c.next()]
+var t = 0
+for (var x in cs) t += x.next().x()
+return [a.has(600), a.has(3), a.has(5), u.size(), u.bits == (a.bits | b.bits), c.next().next().x(), t, u.has(600) && u.has(500)]
+"#;
+    let c = runs_to(
+        &[("main.lsx", src)],
+        &CompileOptions::default(),
+        "[true, true, false, 9, true, 12, 16, true]",
+    );
+    let v4 = &c.outputs[0].text;
+    // No objects: the values are their fields, typed; the small methods inlined.
+    assert!(!v4.contains("new ") && !v4.contains("class Cell "), "{v4}");
+    assert!(v4.contains("big_integer u = (a | b);"), "{v4}");
+    assert!(v4.contains("a = setBit(a, 600, true);"), "{v4}");
+    assert!(v4.contains("a = CellSet_addTwo(a, 3, 7);"), "{v4}");
+}
+
+#[test]
+fn value_class_errors() {
+    let cases = [
+        (
+            "@value class A { integer x\n integer y }\nreturn 1",
+            "exactly one instance field",
+        ),
+        (
+            "@value class A { integer x\n constructor() {} }\nreturn 1",
+            "no constructor",
+        ),
+        (
+            "@value class A { integer x }\nclass B extends A {}\nreturn 1",
+            "cannot extend",
+        ),
+        (
+            "@value class A { integer x\n inc() { x++ } }\nA a = new A(1)\nreturn a.inc()",
+            "call it as a statement",
+        ),
+        (
+            "@value class A { integer x\n inc() { x++ } }\nArray<A> l = [new A(1)]\nl[count(l) - 1].inc()\nreturn 1",
+            "receiver must be",
+        ),
+        (
+            "@value class A { integer x\n inc() { x++\n return 2 } }\nreturn 1",
+            "cannot return one",
+        ),
+        (
+            "@value class A { integer x\n get() { return x } }\nfunction f(a) { return a.get() }\nreturn f(new A(1))",
+            "not known",
+        ),
+    ];
+    for (src, want) in cases {
+        let c = build(&[("main.lsx", src)], &CompileOptions::default());
+        let errors: Vec<String> = c.errors.iter().map(|e| e.message.clone()).collect();
+        assert!(errors.iter().any(|e| e.contains(want)), "{src}: {errors:?}");
+    }
+}
