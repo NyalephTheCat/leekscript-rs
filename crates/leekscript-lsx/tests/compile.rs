@@ -2693,3 +2693,29 @@ fn value_class_errors() {
         assert!(errors.iter().any(|e| e.contains(want)), "{src}: {errors:?}");
     }
 }
+
+#[test]
+fn comptime_typed_tables() {
+    let src = r#"
+@comptime function masks() {
+    var a = []
+    for (var i = 0; i < 3; i++) { push(a, 1L << (i * 300)) }
+    return a
+}
+@comptime global Array<big_integer> M = masks()
+@comptime global B = 1L << 601
+return [bitCount(M[0] | M[2]), bitCount(B | M[1]), testBit(M[2] >> 590, 10)]
+"#;
+    let c = runs_to(
+        &[("main.lsx", src)],
+        &CompileOptions::default(),
+        "[2, 2, true]",
+    );
+    let v4 = &c.outputs[0].text;
+    // Typed (v4 computes big-integer `|` on typed values only); the big scalar a field.
+    assert!(
+        v4.contains("static final Array<big_integer> M = [1L, "),
+        "{v4}"
+    );
+    assert!(v4.contains("static final big_integer B = "), "{v4}");
+}

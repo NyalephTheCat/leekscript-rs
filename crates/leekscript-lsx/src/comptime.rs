@@ -46,10 +46,16 @@ pub fn run(program: &mut Program) -> Vec<Error> {
     let mut errors = Vec::new();
     // The comptime globals, in order.
     let mut globals: Vec<(Ident, Expr, Span)> = Vec::new();
+    // Their declared types (kept on the tables: v4 computes the bitwise operators of big
+    // integers correctly only on typed values).
+    let mut types: HashMap<String, TypeExpr> = HashMap::new();
     for s in &program.statements {
         match &s.kind {
             StmtKind::Global(g) if has(&g.annotations, "comptime") => {
                 for item in &g.items {
+                    if let Some(t) = &g.ty {
+                        types.insert(item.name.name.clone(), t.clone());
+                    }
                     match &item.init {
                         Some(e) => globals.push((item.name.clone(), e.clone(), item.span)),
                         None => errors.push(Error::new(
@@ -177,10 +183,17 @@ pub fn run(program: &mut Program) -> Vec<Error> {
                 continue;
             }
         };
-        let scalar = matches!(
-            lit.kind,
-            ExprKind::Number(_) | ExprKind::String(_) | ExprKind::Bool(_) | ExprKind::Null
+        // A big integer stays a field: its literal is built at every evaluation (17
+        // operations, bench Q4), a static field is read for nothing.
+        let big = matches!(
+            &lit.kind,
+            ExprKind::Number(n) if matches!(n.value, NumberValue::BigInteger(_))
         );
+        let scalar = !big
+            && matches!(
+                lit.kind,
+                ExprKind::Number(_) | ExprKind::String(_) | ExprKind::Bool(_) | ExprKind::Null
+            );
         if scalar {
             replace.insert(name.name.clone(), lit);
             continue;
@@ -205,7 +218,12 @@ pub fn run(program: &mut Program) -> Vec<Error> {
             static_span: Some(*span),
             final_span: Some(*span),
             kind: MemberKind::Field {
-                ty: None,
+                ty: types.get(&name.name).cloned().or_else(|| {
+                    big.then(|| TypeExpr {
+                        kind: TypeKind::Named("big_integer".into()),
+                        span: *span,
+                    })
+                }),
                 name: name.clone(),
                 init: Some(lit),
             },

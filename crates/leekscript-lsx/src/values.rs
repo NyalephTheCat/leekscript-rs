@@ -18,7 +18,9 @@
 //!   of big integers correctly on typed values only).
 //! - Instance methods become functions taking the value first (`C_has(s, c)`); one that is a
 //!   single `return` is `@inline`. A call `x.m()` resolves by `x`'s static type, as for the
-//!   payload enums; a call on a value whose type is not known is an error.
+//!   payload enums; a call on a value whose type is not known is an error. The inlined
+//!   methods are `@inline("value")`: typed (the static types guarantee the arguments have
+//!   their parameters' types), and still typed where a call is not expanded.
 //! - A method that assigns the field (or calls such a method on `this`) *changes the value*: it
 //!   returns the new value, and a call to it is a statement rewritten `x = C_m(x, …)`. Its
 //!   receiver must be assignable and simple (it is evaluated twice). A body that is one
@@ -206,7 +208,6 @@ pub fn run(program: &mut Program, source: &str) -> Vec<Error> {
         }
         n
     };
-    let mut inline: HashSet<String> = HashSet::new();
     let mut out = Vec::with_capacity(program.statements.len());
     for mut s in std::mem::take(&mut program.statements) {
         let StmtKind::Class(c) = &mut s.kind else {
@@ -338,17 +339,25 @@ pub fn run(program: &mut Program, source: &str) -> Vec<Error> {
                 .all(|p| p.default.is_none() && p.reference.is_none());
             let user_inline = annotations.iter().any(|a| a.name.name == "inline");
             if single || user_inline {
-                inline.insert(f.clone());
-                if !user_inline {
-                    annotations.push(Annotation {
-                        name: Ident {
-                            name: "inline".into(),
+                // `@inline("value")`: expanded where it can be, the types kept where not.
+                annotations.retain(|a| a.name.name != "inline");
+                annotations.push(Annotation {
+                    name: Ident {
+                        name: "inline".into(),
+                        span: name.span,
+                    },
+                    args: vec![AnnotationArg {
+                        name: None,
+                        value: Expr {
+                            kind: ExprKind::String(StringLit {
+                                raw: "\"value\"".into(),
+                                value: "value".into(),
+                            }),
                             span: name.span,
                         },
-                        args: Vec::new(),
-                        span: name.span,
-                    });
-                }
+                    }],
+                    span: name.span,
+                });
             }
             let mut all = vec![Param {
                 ty: Some(named(&v.name, name.span)),
@@ -460,7 +469,6 @@ pub fn run(program: &mut Program, source: &str) -> Vec<Error> {
     let mut erase = Erase {
         values: &values,
         by_name: &by_name,
-        inline: &inline,
         errors: &mut errors,
     };
     walk_program(&mut erase, program);
@@ -906,11 +914,10 @@ impl VisitMut for TypeLocals<'_> {
     }
 }
 
-/// The types `C` → `T`, `new C(x)` → `x`, and the inline functions' types dropped.
+/// The types `C` → `T`, and `new C(x)` → `x`.
 struct Erase<'a> {
     values: &'a [Value],
     by_name: &'a HashMap<String, usize>,
-    inline: &'a HashSet<String>,
     errors: &'a mut Vec<Error>,
 }
 
@@ -928,18 +935,6 @@ impl Erase<'_> {
 }
 
 impl VisitMut for Erase<'_> {
-    fn visit_stmt(&mut self, s: &mut Stmt) {
-        if let StmtKind::Function(f) = &mut s.kind
-            && self.inline.contains(&f.name.name)
-        {
-            for p in &mut f.params {
-                p.ty = None;
-            }
-            f.ret = None;
-        }
-        walk_stmt(self, s);
-    }
-
     fn visit_type(&mut self, t: &mut TypeExpr) {
         match &mut t.kind {
             TypeKind::Named(n) if self.by_name.contains_key(n) => {

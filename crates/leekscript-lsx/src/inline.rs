@@ -5,7 +5,8 @@
 //!
 //! An inline function is `@inline function f(a, b) { return expr }`: one `return` of an
 //! expression, untyped parameters and no return type (typed ones convert values, which the
-//! inlined expression would not). At each call `f(x, y)`, the parameters are replaced by the
+//! inlined expression would not; `@inline("value")`, given to the methods of value classes,
+//! keeps them: there the arguments already have those types). At each call `f(x, y)`, the parameters are replaced by the
 //! arguments when that keeps the meaning:
 //! - an argument that is a variable, a literal or `this` may be used any number of times;
 //! - any other argument only when its parameter is used exactly once, and such arguments are
@@ -49,10 +50,18 @@ pub fn run(program: &mut Program, links: &mut Vec<(Span, Span)>) -> Vec<Error> {
             continue;
         }
         let name = &f.name.name;
-        if f.ret.is_some()
+        // `@inline("value")` (value-class methods): the arguments already have the
+        // parameters' types, so the types may stay (on the calls left).
+        let typed = f.annotations.iter().any(|a| {
+            a.name.name == "inline"
+                && a.args
+                    .iter()
+                    .any(|x| matches!(&x.value.kind, ExprKind::String(s) if s.value == "value"))
+        });
+        if (!typed && f.ret.is_some())
             || f.params
                 .iter()
-                .any(|p| p.ty.is_some() || p.default.is_some())
+                .any(|p| (!typed && p.ty.is_some()) || p.default.is_some())
         {
             errors.push(Error::new(
                 format!("@inline {name}: parameters and result must be untyped, without defaults"),

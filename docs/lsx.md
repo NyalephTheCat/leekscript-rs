@@ -61,7 +61,7 @@ rewrote. A source map (`<stem>.vN.map.json`: output line → file and line) goes
 | `Option` / `Result` (prelude, included when named) | `Some(x)` → `x`, `None` → `null` (an Option cannot hold null), `Ok(v)` → `[0, v]`, `Err(e)` → `[1, e]`; methods `isSome isNone unwrap unwrapOr unwrapOrElse expect map andThen filter orElse okOr` / `isOk isErr unwrap unwrapOr unwrapOrElse expect unwrapErr map mapErr andThen ok err`; the unused ones are dropped |
 | `var v = f()?` (also `v = f()?`, `f()?`, `return f()?`; the `?` ends the expression) | on an Option: `var t = f(); if (t == null) return null; var v = t;`; on a Result: `if (t[0] == 1) return t;` then `t[1]`; the operand's type must be known |
 | `@debug function …`, `assert(c[, message])` | kept only in debug builds (`--debug`): `@debug` declarations (and statements calling `@debug` functions), checks as `if (!(c)) debugE("Assertion failed: …")`; release builds drop them, arguments not evaluated |
-| `@comptime global T = f()` | evaluated at build time; a table becomes a `static final` field (1 operation to initialise, 0 to read) |
+| `@comptime global T = f()` | evaluated at build time; a table (or a big integer) becomes a `static final` field (1 operation to initialise, 0 to read), with the global's declared type (`@comptime global Array<big_integer> M`: v4 computes big-integer bitwise operators correctly on typed values only) |
 | `@comptime function f()` | build time only; a call with literal arguments (after `@define`, unrolling and folding) is replaced by its result |
 | `@inline function f(a) { return e }` | `e` at each call (a call costs 1) |
 | `@memo function f(…)` | results cached per turn (`@memo("fight")`: per fight) |
