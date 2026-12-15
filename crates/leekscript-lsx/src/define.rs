@@ -3,7 +3,8 @@
 //!
 //! * `@define global NAME = literal` declares a compile-time constant: the declaration is
 //!   removed and every read of `NAME` becomes the literal. A build overrides the value
-//!   ([`crate::CompileOptions::defines`]). Assigning it is an error.
+//!   ([`crate::CompileOptions::defines`]). Assigning it is an error. The value may also be an
+//!   unrolled range `unroll(a, b)` of literals, named for its loops: `for (var i in WORDS)`.
 //! * `@cfg("feature")` before a declaration (function, class, global, variable) keeps it only
 //!   when the build enables `feature` ([`crate::CompileOptions::features`]).
 //! * Debug-only code, kept when the build enables the feature [`DEBUG`]: `@debug` before a
@@ -28,6 +29,14 @@ use leekscript_syntax::span::Span;
 use leekscript_syntax::{ParseOptions, Version, parse};
 
 use crate::compile::{CompileOptions, Error};
+
+/// `unroll(a, b)` with literal bounds ([`crate::unroll`]).
+fn is_unroll(e: &Expr) -> bool {
+    matches!(&e.kind, ExprKind::Call { callee, args }
+        if matches!(&callee.kind, ExprKind::Ident(n) if n == "unroll")
+            && (1..=2).contains(&args.len())
+            && args.iter().all(is_literal))
+}
 use crate::visit::{VisitMut, walk_block, walk_body, walk_expr, walk_program, walk_stmt};
 
 /// Runs the pass on `program`.
@@ -77,7 +86,7 @@ pub fn run(program: &mut Program, options: &CompileOptions) -> Vec<Error> {
                     }
                 },
                 None => match &item.init {
-                    Some(e) if is_literal(e) => e.clone(),
+                    Some(e) if is_literal(e) || is_unroll(e) => e.clone(),
                     _ => {
                         errors.push(Error::new(
                             format!("@define {}: the value must be a literal", item.name.name),

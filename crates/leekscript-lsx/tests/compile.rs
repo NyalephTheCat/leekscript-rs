@@ -3809,6 +3809,25 @@ return a
 }
 
 #[test]
+fn define_names_an_unrolled_range() {
+    let src = r#"
+@define global WORDS = unroll(0, 4)
+function f(a) {
+	var s = 0
+	for (var i in WORDS) s += a[i] * (i + 1)
+	return s
+}
+return f([1, 2, 3, count([1, 2, 3, 4])])
+"#;
+    let c = runs_to(&[("main.lsx", src)], &CompileOptions::default(), "30");
+    let t = &c.outputs[0].text;
+    assert!(
+        !t.contains("for ") && !t.contains("WORDS") && t.contains("a[3]"),
+        "{t}"
+    );
+}
+
+#[test]
 fn build_time_fields_split_across_classes() {
     // Two tables of 3000 elements: together near the Java method limit, one class each.
     let src = r#"
