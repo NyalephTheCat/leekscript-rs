@@ -355,6 +355,13 @@ impl VisitMut for Declared {
     }
 }
 
+/// Every local name a statement declares, at any depth (see `Declared`).
+pub(crate) fn declared_in(s: &mut Stmt) -> std::collections::HashSet<String> {
+    let mut d = Declared::default();
+    d.visit_stmt(s);
+    d.0
+}
+
 fn locals_of(params: &mut [Param], body: &mut Block) -> std::collections::HashSet<String> {
     let mut d = Declared::default();
     for p in params.iter_mut() {

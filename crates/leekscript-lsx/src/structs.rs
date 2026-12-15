@@ -818,7 +818,10 @@ impl Lower<'_> {
         match s.kind {
             // `global C X = new C(a, …)`: a global per field (`global T X__f = a`).
             StmtKind::Global(g) if g.ty.as_ref().and_then(|t| self.struct_type(t)).is_some() => {
-                let c = g.ty.as_ref().and_then(|t| self.struct_type(t)).unwrap_or_default();
+                let c =
+                    g.ty.as_ref()
+                        .and_then(|t| self.struct_type(t))
+                        .unwrap_or_default();
                 let fields = self.structs[&c].fields.clone();
                 let mut out = Vec::new();
                 for item in g.items {
@@ -831,7 +834,9 @@ impl Lower<'_> {
                             },
                             _ => {
                                 self.error(
-                                    &format!("a global of {c}: its value a construction `new {c}(…)`"),
+                                    &format!(
+                                        "a global of {c}: its value a construction `new {c}(…)`"
+                                    ),
                                     item.span,
                                 );
                                 continue;

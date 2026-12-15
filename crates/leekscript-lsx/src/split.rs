@@ -40,7 +40,10 @@ pub fn split(tree: &Program, sources: &SourceMap, version: u32) -> (Program, Vec
         }
         let name = &files[f].name;
         let p = Path::new(name);
-        if !matches!(p.extension().and_then(|e| e.to_str()), Some("lsx" | "leek" | "ls")) {
+        if !matches!(
+            p.extension().and_then(|e| e.to_str()),
+            Some("lsx" | "leek" | "ls")
+        ) {
             return None;
         }
         let rel = p.strip_prefix(&root_dir).unwrap_or(p);

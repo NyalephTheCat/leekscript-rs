@@ -217,13 +217,17 @@ pub fn run(program: &mut Program) -> Vec<Error> {
     program.statements = out;
     errors.extend(x.errors);
     // Any other use of a block function is an error; the declarations go.
-    let mut refs = Refs {
-        fns: &fns,
-        errors: &mut errors,
-    };
+    // A local of the same name (declared anywhere in the same function, class or top-level
+    // statement: a conservative scope) is not the block function.
     for s in &mut program.statements {
         if !matches!(&s.kind, StmtKind::Function(f) if fns.contains_key(&f.name.name)) {
-            refs.visit_stmt(s);
+            let locals = crate::lower::declared_in(s);
+            Refs {
+                fns: &fns,
+                locals: &locals,
+                errors: &mut errors,
+            }
+            .visit_stmt(s);
         }
     }
     program
@@ -865,13 +869,9 @@ impl Expand<'_> {
             // `place op= e`, the place a variable or `a[k]` (k a variable or a literal), e
             // changing nothing but its own variables: its calls run before the place is read.
             StmtKind::Expr(Expr {
-                kind:
-                    ExprKind::Binary {
-                        op,
-                        left,
-                        right,
-                        ..
-                    },
+                kind: ExprKind::Binary {
+                    op, left, right, ..
+                },
                 ..
             }) if op.is_assignment()
                 && self.calls_block(right)
@@ -1518,8 +1518,7 @@ fn reduce_statement(l: &Expr, args: &[Expr]) -> Option<Stmt> {
     }
     let mut names = Names::default();
     walk_block(&mut names, &mut body);
-    if l
-        .params
+    if l.params
         .iter()
         .zip(args)
         .any(|(p, a)| !simple(a) && names.count(&p.name.name) != 1)
@@ -1638,6 +1637,7 @@ impl VisitMut for Subst<'_> {
 /// Block functions named outside a call statement.
 struct Refs<'a> {
     fns: &'a HashMap<String, BlockFn>,
+    locals: &'a std::collections::HashSet<String>,
     errors: &'a mut Vec<Error>,
 }
 
@@ -1645,6 +1645,7 @@ impl VisitMut for Refs<'_> {
     fn visit_expr(&mut self, e: &mut Expr) {
         if let ExprKind::Ident(n) = &e.kind
             && self.fns.contains_key(n)
+            && !self.locals.contains(n)
         {
             self.errors.push(Error::new(
                 format!("@inline {n}: a block function is called as a statement only"),

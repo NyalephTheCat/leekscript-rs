@@ -4096,3 +4096,32 @@ export function area(s) { return s * s + UNIT }
         check.diagnostics
     );
 }
+
+#[test]
+fn locals_named_like_block_functions() {
+    // A local variable of the name of a block function (of another module, not imported) is
+    // the variable: naming it is no call of the function.
+    let lib = r#"
+export @inline function walk(set) {
+	set[0]++
+}
+export function run() {
+	var s = [1]
+	walk(s)
+	return s[0]
+}
+"#;
+    let main = r#"
+import { run } from "lib.lsx"
+function f() {
+	var walk = [run(), 5]
+	return count(walk) + walk[1]
+}
+return [f(), run()]
+"#;
+    runs_to(
+        &[("main.lsx", main), ("lib.lsx", lib)],
+        &CompileOptions::default(),
+        "[7, 2]",
+    );
+}
