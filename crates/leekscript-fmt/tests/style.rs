@@ -198,3 +198,34 @@ fn documentation_comments() {
     let raw = "/**\n   *   Odd   spacing.\n */\nvar a = 1\n";
     assert_eq!(fmt_with(raw, &off), raw);
 }
+
+#[test]
+fn lsx_syntax() {
+    // Every lsx construct formats, unchanged in meaning (the formatter's self-check), and a
+    // second pass changes nothing.
+    let src = r#"interface Named { name()
+greet() { return "I am " + name() } }
+class Sq implements Named { name() { return "sq" } }
+enum Shape { Circle(r), Rect(w, h), Empty
+area() { return match (this) { Circle(r) -> 3 * r * r, Rect(w, h) -> w * h, Empty -> 0 } } }
+function half(integer n) -> Result { if (n % 2 == 1) return Err("odd")
+return Ok(n \ 2) }
+function quarter(integer n) -> Result { var h = half(n)?
+return half(h) }
+@extension function total(Array a) { var s = 0; for (var x in a) s += x; return s }
+var xs = [1, 2, 3]
+var [a, b] = [4, 5]
+var evens = [x * x for x in xs if x % 2 == 0]
+var piped = xs |> total
+Option o = Some(1)
+return [a, b, evens, piped, xs.total(), o, Circle(2), quarter(8)]
+"#;
+    let config = Config {
+        lsx: true,
+        ..Config::default()
+    };
+    let once = fmt_with(src, &config);
+    assert_eq!(fmt_with(&once, &config), once);
+    assert!(once.contains("var evens = [x * x for x in xs if x % 2 == 0]"), "{once}");
+    assert!(once.contains("var [a, b] = [4, 5]"), "{once}");
+}

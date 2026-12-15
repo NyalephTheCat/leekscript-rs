@@ -86,6 +86,18 @@ pub fn format_with_classes(
     classes: &[&str],
 ) -> Result<String, FormatError> {
     let options = parse_options(config);
+    // lsx: the file's enums and interfaces are types too, and the prelude's.
+    let own;
+    let classes = if config.lsx {
+        own = declared_classes(source, Version::V5);
+        let mut all: Vec<&str> = classes.to_vec();
+        all.extend(own.iter().map(String::as_str));
+        all.extend(["Option", "Result"]);
+        all
+    } else {
+        classes.to_vec()
+    };
+    let classes = classes.as_slice();
     let parsed = parse_with_classes(source, &options, classes);
     let errors: Vec<Diagnostic> = parsed
         .diagnostics
@@ -106,7 +118,8 @@ pub fn format_with_classes(
     Ok(out)
 }
 
-/// The names of the classes a file declares (`class Name`), read from its tokens: what
+/// The names of the classes a file declares (`class Name`, `enum Name`, `interface Name`),
+/// read from its tokens: what
 /// [`format_with_classes`] needs from the other files of a program.
 pub fn declared_classes(source: &str, version: Version) -> Vec<String> {
     let lexed = leekscript_syntax::lexer::lex(source, version);
@@ -114,7 +127,11 @@ pub fn declared_classes(source: &str, version: Version) -> Vec<String> {
         .tokens
         .windows(2)
         .filter(|w| {
-            w[0].kind == TokenKind::Keyword(Keyword::Class) && w[1].kind == TokenKind::Ident
+            // `enum` / `interface` too: lsx types (v5 enums).
+            (w[0].kind == TokenKind::Keyword(Keyword::Class)
+                || w[0].text == "enum"
+                || w[0].text == "interface")
+                && w[1].kind == TokenKind::Ident
         })
         .map(|w| w[1].text.clone())
         .collect()

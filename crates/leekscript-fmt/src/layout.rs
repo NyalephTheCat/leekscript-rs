@@ -480,6 +480,22 @@ impl<'a> Layout<'a> {
         let start = s.span.start as usize;
         let end = s.span.end as usize;
         self.tokens_until(start);
+        // lsx destructuring (`var [a, b] = …`, `[a, b] = …`): parsed into other statements,
+        // whose nodes do not follow the tokens; written as is.
+        if self.config.lsx
+            && matches!(
+                s.kind,
+                StmtKind::Var(_) | StmtKind::Expr(_) | StmtKind::Block(_)
+            )
+            && self.src.get(start..end).is_some_and(|t| {
+                let t = t.strip_prefix("var").map_or(t, str::trim_start);
+                t.starts_with('[')
+            })
+        {
+            self.verbatim(start, end, Sep::Space);
+            self.tokens_until(end);
+            return;
+        }
         match &s.kind {
             StmtKind::Empty | StmtKind::Break | StmtKind::Continue => self.tok(Sep::Space),
             StmtKind::Expr(e) => self.expr(e, Sep::Space),
@@ -987,6 +1003,18 @@ impl<'a> Layout<'a> {
         } else {
             sep
         };
+        // lsx comprehensions, pipelines and `?`: parsed into calls whose nodes do not follow
+        // the tokens; written as is.
+        if self.config.lsx
+            && let ExprKind::Call { callee, args } = &e.kind
+            && (callee.span == e.span
+                || args
+                    .first()
+                    .is_some_and(|a| a.span.start < callee.span.start))
+        {
+            self.verbatim(start, end, sep);
+            return;
+        }
         match &e.kind {
             ExprKind::Number(n) => {
                 self.tok(sep);
