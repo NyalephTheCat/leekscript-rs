@@ -3274,7 +3274,7 @@ function f(Array<integer> xs) {
 	var t = 0
 	for (var i in unroll(0, 3)) {
 		var s = xs[i] * 2
-		t += s
+		t += s * s
 	}
 	return t
 }
@@ -3295,14 +3295,14 @@ return [f([1, 2, 3]), g(n[0]), g(n[1])]
     let c = runs_to(
         &[("main.lsx", src)],
         &CompileOptions::default(),
-        "[12, 1, 0]",
+        "[56, 1, 0]",
     );
     let t = &c.outputs[0].text;
     assert!(!t.contains("if (true)"), "{t}");
     assert!(
         t.contains("var s = xs[0] * 2;")
             && t.contains("var s2 = xs[1] * 2;")
-            && t.contains("t += s3;"),
+            && t.contains("t += s3 * s3;"),
         "{t}"
     );
     assert!(
@@ -3314,7 +3314,7 @@ return [f([1, 2, 3]), g(n[0]), g(n[1])]
         comments: false,
         ..CompileOptions::default()
     };
-    let c = runs_to(&[("main.lsx", src)], &options, "[12, 1, 0]");
+    let c = runs_to(&[("main.lsx", src)], &options, "[56, 1, 0]");
     assert!(!c.outputs[0].text.contains("//"));
 }
 
@@ -3465,7 +3465,60 @@ function f(integer n) {
 }
 return f(count([1, 2, 3]))
 "#;
-    let c = runs_to(&[("main.lsx", src)], &CompileOptions::default(), "[3, 6, 4]");
+    let c = runs_to(
+        &[("main.lsx", src)],
+        &CompileOptions::default(),
+        "[3, 6, 4]",
+    );
     let t = &c.outputs[0].text;
     assert!(!t.contains("null"), "{t}");
+}
+
+#[test]
+fn locals_sunk_and_forwarded() {
+    let src = r#"
+global G = 1
+function bump() { G++ }
+function f(Array<integer> xs, integer n) {
+	var a = 0, b = 0
+	a = n * 2
+	b = a + 1
+	var u = n + 3
+	var v = xs[0]
+	var w = G
+	bump()
+	var z = 0 + 12 * n
+	var keep = n
+	while (keep < 10) keep += u
+	return [a, b, v, w, keep, z + 0]
+}
+return f([7], count([1, 2]))
+"#;
+    let c = runs_to(
+        &[("main.lsx", src)],
+        &CompileOptions::default(),
+        "[4, 5, 7, 1, 12, 24]",
+    );
+    let t = &c.outputs[0].text;
+    // Sunk; forwarded where nothing in between changes the value; not into a loop; global
+    // read across a call kept; identities on integers gone.
+    assert!(t.contains("var a = n << 1;") && !t.contains("var b"), "{t}");
+    assert!(t.contains("var u = n + 3;") && t.contains("var w = G;"), "{t}");
+    // `xs[0]` reads an element: not moved across the call.
+    assert!(t.contains("var v = xs[0];") && t.contains("[a, a + 1, v, w, keep, 12 * n]"), "{t}");
+    // A local whose Java variable masks a field (v4 `u_x`) stays.
+    let src = r#"
+class A {
+	u_x = 5
+	m() {
+		var x = 2
+		u_x += 3
+		this.u_x++
+		return [x, this.u_x]
+	}
+}
+return new A().m()
+"#;
+    let c = build(&[("main.lsx", src)], &CompileOptions::default());
+    assert!(c.outputs[0].text.contains("var x = 2;"), "{}", c.outputs[0].text);
 }

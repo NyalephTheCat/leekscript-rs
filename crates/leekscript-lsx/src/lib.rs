@@ -52,6 +52,7 @@ pub mod generics;
 pub mod hoist;
 pub mod inline;
 pub mod interfaces;
+pub mod locals;
 pub mod lower;
 pub mod memo;
 pub mod modules;

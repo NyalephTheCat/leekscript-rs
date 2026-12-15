@@ -11,6 +11,7 @@
 //! | `x != null` → `x` in conditions, `x` an instance of a class with fields | 1 |
 //! | `x = x op y` → `x op= y` on numbers | 1 (2 on a field or element) |
 //! | `x / 2ᵏ` → `x * 2⁻ᵏ` on numbers (exact) | 3 |
+//! | literal initialisers dropped where the first use assigns, single-use locals forwarded ([`crate::locals`]) | 1 each |
 //!
 //! **Inlining.** A function, static method or instance method whose body is one
 //! `return expression` is inlined at calls resolved statically: a named function, `C.m(…)`,
@@ -76,6 +77,9 @@ pub struct Stats {
     pub tuples: usize,
     /// Destructuring temporaries forwarded to their copies ([`crate::forward`]).
     pub forwarded: usize,
+    /// Declarations sunk to their first assignment, single-use locals forwarded
+    /// ([`crate::locals`]).
+    pub locals: usize,
 }
 
 /// Optimises `program` (the text its spans index is `source`) for `version`, run in
@@ -128,7 +132,8 @@ pub fn optimize(program: &mut Program, source: &str, version: Version, strict: b
     let a = analyze_program(program, source, version.number(), strict);
     stats.scalars = crate::scalars::run(program, &a, strict);
     stats.forwarded = crate::forward::run(program);
-    if stats.scalars + stats.forwarded > 0 {
+    stats.locals = crate::locals::run(program);
+    if stats.scalars + stats.forwarded + stats.locals > 0 {
         stats.folded += crate::fold::run(program);
     }
     // Last: inlined getters have become field reads.

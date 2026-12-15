@@ -35,7 +35,9 @@ pub fn run(program: &mut Program) {
             _ => {}
         }
     }
+    let masking = crate::locals::masking(program);
     let mut f = Flatten {
+        masking,
         top,
         used: names.0,
         scopes: Vec::new(),
@@ -96,6 +98,9 @@ impl VisitMut for Names {
 }
 
 struct Flatten {
+    /// Names whose declarations stay in their block, and that new names avoid
+    /// ([`crate::locals::masking`]).
+    masking: HashSet<String>,
     /// Names declared at the top level (globals, functions, classes).
     top: HashSet<String>,
     /// Occurrences of each name in the current function (the whole program outside them):
@@ -175,6 +180,7 @@ impl Flatten {
         let last = list.len().saturating_sub(1);
         let mut decls: Vec<Option<Vec<String>>> = Vec::with_capacity(list.len());
         for (k, s) in list.iter_mut().enumerate() {
+            let masking = &self.masking;
             decls.push(scope_block(s).and_then(|b| {
                 let jumps = b.iter().any(|x| {
                     matches!(
@@ -185,7 +191,7 @@ impl Flatten {
                 if jumps && k != last {
                     None
                 } else {
-                    declared(b)
+                    declared(b).filter(|d| !d.iter().any(|n| masking.contains(n)))
                 }
             }));
         }
@@ -226,7 +232,11 @@ impl Flatten {
                 }
                 let fresh = (2..)
                     .map(|k| format!("{name}{k}"))
-                    .find(|c| !self.used.contains_key(c) && !self.top.contains(c))
+                    .find(|c| {
+                        !self.used.contains_key(c)
+                            && !self.top.contains(c)
+                            && !self.masking.contains(c)
+                    })
                     .expect("a free name");
                 self.used.insert(fresh.clone(), 1);
                 renames.insert(name, fresh);
