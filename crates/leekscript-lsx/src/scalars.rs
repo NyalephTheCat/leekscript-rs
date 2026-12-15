@@ -7,12 +7,17 @@
 //! `docs/bench.md` Q8), and the array's allocation goes. With [`crate::unroll`], loops over
 //! such arrays keep their source form.
 //!
-//! Conditions: an untyped or `Array` (no element type) global declared once in the program, or local declared
-//! once in its function (or method, or the top-level code) and not naming a global, function
-//! or class; its
+//! `Array<integer>`, `Array<real>` and `Array<boolean>` arrays become variables of the
+//! element type when every value written to them (the initialiser's included) has exactly that
+//! static type (no conversion on either side); `+=`, `-=`, `*=` and, on integers, the bitwise
+//! and `\=`, `%=` updates and `++`/`--` keep it.
+//!
+//! Conditions: an untyped, `Array` (no element type) or typed array as above, global declared
+//! once in the program, or local declared once in its function (or method, or the top-level
+//! code) and not naming a global, function or class; its
 //! initialiser an array literal of at most [`MAX_ELEMENTS`] elements; every use indexes it
 //! with an integer literal in range (not `?[`), and updates it in place (`+=`, `++`, …) only
-//! where its static type is integer, real or boolean; a local is not used in a lambda or function
+//! where its static type is integer, real or boolean (the bitwise updates anywhere); a local is not used in a lambda or function
 //! expression, nor (at top level) in a function or class. Not in strict mode (a variable
 //! initialised with an integer would become an integer variable), nor in programs measuring
 //! their RAM. The new variables are untyped.
@@ -130,7 +135,7 @@ fn pick(
     global: bool,
     extra: impl Fn(&str) -> bool,
     taken: &mut HashSet<String>,
-) -> HashMap<String, Vec<String>> {
+) -> HashMap<String, Split> {
     let mut names = HashMap::new();
     let mut sorted: Vec<_> = c.candidates.iter().collect();
     sorted.sort_by(|a, b| a.0.cmp(b.0));
@@ -155,7 +160,13 @@ fn pick(
             sep.push('_');
         };
         taken.extend(fresh.iter().cloned());
-        names.insert(name.clone(), fresh);
+        names.insert(
+            name.clone(),
+            Split {
+                names: fresh,
+                elem: cand.elem.as_ref().map(|(t, _)| t.clone()),
+            },
+        );
     }
     names
 }
@@ -179,6 +190,15 @@ pub(crate) fn words(program: &Program) -> HashSet<String> {
 struct Candidate {
     len: usize,
     global: bool,
+    /// The element type of a typed array.
+    elem: Option<(TypeExpr, Type)>,
+}
+
+/// A write to an element: the array, the operator (`None`: `++`/`--`), the value's type.
+struct Write {
+    name: String,
+    op: Option<BinaryOp>,
+    ty: Option<Type>,
 }
 
 #[derive(Default)]
@@ -204,6 +224,7 @@ struct Census<'a> {
     listed: HashSet<String>,
     /// Names of globals, functions and classes.
     outer: HashSet<String>,
+    writes: Vec<Write>,
 }
 
 /// The literal elements' count of an array initialiser fit for replacement.
@@ -216,9 +237,47 @@ fn array_len(init: Option<&Expr>) -> Option<usize> {
     }
 }
 
-/// `Array` without an element type (typed elements convert what is written to them).
-fn array_type(t: &TypeExpr) -> bool {
-    matches!(t.kind, TypeKind::Array(None))
+/// `Array` without an element type: `Some(None)`; `Array<integer>`, `Array<real>`,
+/// `Array<boolean>`: `Some(Some(…))` (the values written to them are checked).
+fn array_type(t: &TypeExpr) -> Option<Option<(TypeExpr, Type)>> {
+    match &t.kind {
+        TypeKind::Array(None) => Some(None),
+        TypeKind::Array(Some(e)) => {
+            let ty = match &e.kind {
+                TypeKind::Named(n) if n == "integer" => Type::Int,
+                TypeKind::Named(n) if n == "real" => Type::Real,
+                TypeKind::Named(n) if n == "boolean" => Type::Bool,
+                _ => return None,
+            };
+            Some(Some(((**e).clone(), ty)))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `op` on an element of type `elem` with a value of type `elem` gives `elem`.
+fn keeps(op: Option<BinaryOp>, elem: &Type) -> bool {
+    use BinaryOp::*;
+    matches!(
+        (op, elem),
+        (Some(Assign), _)
+            | (None, Type::Int)
+            | (Some(AddAssign | SubAssign | MulAssign), Type::Int | Type::Real)
+            | (Some(DivAssign), Type::Real)
+            | (
+                Some(
+                    BitAndAssign
+                        | BitOrAssign
+                        | BitXorAssign
+                        | ShlAssign
+                        | ShrAssign
+                        | UShrAssign
+                        | IntDivAssign
+                        | ModAssign
+                ),
+                Type::Int
+            )
+    )
 }
 
 fn literal_index(e: &Expr) -> Option<i64> {
@@ -235,6 +294,45 @@ fn literal_index(e: &Expr) -> Option<i64> {
 impl Census<'_> {
     fn declare(&mut self, name: &str) {
         *self.decls.entry(name.to_string()).or_default() += 1;
+    }
+
+    /// `name`, an array of `len` literal elements (`init`), may be replaced.
+    fn candidate(
+        &mut self,
+        name: &str,
+        init: Option<&Expr>,
+        len: usize,
+        global: bool,
+        elem: &Option<(TypeExpr, Type)>,
+    ) {
+        if let (
+            Some(_),
+            Some(Expr {
+                kind: ExprKind::Array(values),
+                ..
+            }),
+        ) = (elem, init)
+        {
+            for v in values {
+                self.writes.push(Write {
+                    name: name.to_string(),
+                    op: Some(BinaryOp::Assign),
+                    ty: self.type_of(v),
+                });
+            }
+        }
+        self.candidates.insert(
+            name.to_string(),
+            Candidate {
+                len,
+                global,
+                elem: elem.clone(),
+            },
+        );
+    }
+
+    fn type_of(&self, e: &Expr) -> Option<Type> {
+        self.types.and_then(|ts| ts.get(&NodeId::of(e))).cloned()
     }
 
     fn use_(&mut self, name: &str, good: bool) {
@@ -262,6 +360,18 @@ impl Census<'_> {
     fn finish(&mut self) {
         let listed = std::mem::take(&mut self.listed);
         self.candidates.retain(|n, _| listed.contains(n));
+        for w in std::mem::take(&mut self.writes) {
+            if let Some(Candidate {
+                elem: Some((_, elem)),
+                ..
+            }) = self.candidates.get(&w.name)
+            {
+                let ok = keeps(w.op, elem) && (w.op.is_none() || w.ty.as_ref() == Some(elem));
+                if !ok {
+                    self.uses.entry(w.name).or_default().bad += 1;
+                }
+            }
+        }
         for (name, i) in std::mem::take(&mut self.indexes) {
             let len = self.candidates.get(&name).map_or(0, |c| c.len);
             if i < 0 || i as usize >= len {
@@ -276,28 +386,31 @@ impl VisitMut for Census<'_> {
         match &s.kind {
             StmtKind::Var(d) => {
                 let fits = match &d.kind {
-                    DeclKind::Var(_) => true,
+                    DeclKind::Var(_) => Some(None),
                     DeclKind::Typed(t) => array_type(t),
                 };
                 for i in &d.items {
                     self.declare(&i.name.name);
-                    if fits
+                    if let Some(elem) = &fits
                         && self.lambdas == 0
                         && let Some(len) = array_len(i.init.as_ref())
                     {
-                        self.candidates
-                            .insert(i.name.name.clone(), Candidate { len, global: false });
+                        self.candidate(&i.name.name, i.init.as_ref(), len, false, elem);
                     }
                 }
             }
             StmtKind::Global(g) => {
-                let fits = g.ty.as_ref().is_none_or(array_type);
+                let fits = match &g.ty {
+                    None => Some(None),
+                    Some(t) => array_type(t),
+                };
                 for i in &g.items {
                     self.declare(&i.name.name);
                     self.outer.insert(i.name.name.clone());
-                    if fits && let Some(len) = array_len(i.init.as_ref()) {
-                        self.candidates
-                            .insert(i.name.name.clone(), Candidate { len, global: true });
+                    if let Some(elem) = &fits
+                        && let Some(len) = array_len(i.init.as_ref())
+                    {
+                        self.candidate(&i.name.name, i.init.as_ref(), len, true, elem);
                     }
                 }
             }
@@ -328,9 +441,22 @@ impl VisitMut for Census<'_> {
     fn visit_expr(&mut self, e: &mut Expr) {
         // Updates in place (`+=`, `++`, …) behave alike on an element and a variable for
         // numbers and booleans only: `+=` on an array variable appends to the array where the
-        // element gets a new one; a big integer variable's `++` costs more.
+        // element gets a new one; a big integer variable's `++` costs more. The bitwise ones
+        // (`|=`, `&=`, `^=`, shifts) compute the same operator either way, whatever the values.
         let updated = match &e.kind {
-            ExprKind::Binary { op, left, .. } if op.is_assignment() && *op != BinaryOp::Assign => {
+            ExprKind::Binary { op, left, .. }
+                if op.is_assignment()
+                    && !matches!(
+                        op,
+                        BinaryOp::Assign
+                            | BinaryOp::BitOrAssign
+                            | BinaryOp::BitAndAssign
+                            | BinaryOp::BitXorAssign
+                            | BinaryOp::ShlAssign
+                            | BinaryOp::ShrAssign
+                            | BinaryOp::UShrAssign
+                    ) =>
+            {
                 Some(&**left)
             }
             ExprKind::Unary {
@@ -341,6 +467,40 @@ impl VisitMut for Census<'_> {
             | ExprKind::Postfix { operand, .. } => Some(&**operand),
             _ => None,
         };
+        // Values written to elements (checked against typed arrays' element type).
+        match &e.kind {
+            ExprKind::Binary {
+                op, left, right, ..
+            } if op.is_assignment() => {
+                if let ExprKind::Index { target, .. } = &left.kind
+                    && let ExprKind::Ident(n) = &target.kind
+                {
+                    let w = Write {
+                        name: n.clone(),
+                        op: Some(*op),
+                        ty: self.type_of(right),
+                    };
+                    self.writes.push(w);
+                }
+            }
+            ExprKind::Unary {
+                op: UnaryOp::PreInc | UnaryOp::PreDec,
+                operand,
+                ..
+            }
+            | ExprKind::Postfix { operand, .. } => {
+                if let ExprKind::Index { target, .. } = &operand.kind
+                    && let ExprKind::Ident(n) = &target.kind
+                {
+                    self.writes.push(Write {
+                        name: n.clone(),
+                        op: None,
+                        ty: None,
+                    });
+                }
+            }
+            _ => {}
+        }
         if let Some(t) = updated
             && let ExprKind::Index { target, .. } = &t.kind
             && let ExprKind::Ident(n) = &target.kind
@@ -391,8 +551,14 @@ impl VisitMut for Census<'_> {
     }
 }
 
+/// An array's new variables, and their type (a typed array's element type).
+struct Split {
+    names: Vec<String>,
+    elem: Option<TypeExpr>,
+}
+
 struct Replace<'a> {
-    names: &'a HashMap<String, Vec<String>>,
+    names: &'a HashMap<String, Split>,
 }
 
 impl Replace<'_> {
@@ -423,7 +589,8 @@ impl Replace<'_> {
                 StmtKind::Var(d) => {
                     for item in d.items {
                         let (kind, items) = match self.split(&item) {
-                            Some(items) => (DeclKind::Var(span), items),
+                            Some((items, Some(t))) => (DeclKind::Typed(t), items),
+                            Some((items, None)) => (DeclKind::Var(span), items),
                             None => (d.kind.clone(), vec![item]),
                         };
                         out.push(Stmt {
@@ -439,7 +606,7 @@ impl Replace<'_> {
                 StmtKind::Global(g) => {
                     for item in g.items {
                         let (ty, items) = match self.split(&item) {
-                            Some(items) => (None, items),
+                            Some((items, t)) => (t, items),
                             None => (g.ty.clone(), vec![item]),
                         };
                         out.push(Stmt {
@@ -458,8 +625,10 @@ impl Replace<'_> {
         *stmts = out;
     }
 
-    fn split(&self, item: &VarItem) -> Option<Vec<VarItem>> {
-        let fresh = self.names.get(&item.name.name)?;
+    /// The variables replacing `item`, and their type.
+    fn split(&self, item: &VarItem) -> Option<(Vec<VarItem>, Option<TypeExpr>)> {
+        let split = self.names.get(&item.name.name)?;
+        let fresh = &split.names;
         let Some(Expr {
             kind: ExprKind::Array(values),
             ..
@@ -467,7 +636,7 @@ impl Replace<'_> {
         else {
             unreachable!("a replaced array has an array literal initialiser")
         };
-        Some(
+        Some((
             fresh
                 .iter()
                 .zip(values)
@@ -480,7 +649,8 @@ impl Replace<'_> {
                     span: item.span,
                 })
                 .collect(),
-        )
+            split.elem.clone(),
+        ))
     }
 }
 
@@ -493,11 +663,11 @@ impl VisitMut for Replace<'_> {
     fn visit_expr(&mut self, e: &mut Expr) {
         if let ExprKind::Index { target, index, .. } = &e.kind
             && let ExprKind::Ident(n) = &target.kind
-            && let Some(fresh) = self.names.get(n)
+            && let Some(split) = self.names.get(n)
         {
             let i = literal_index(index).expect("checked by the census") as usize;
             *e = Expr {
-                kind: ExprKind::Ident(fresh[i].clone()),
+                kind: ExprKind::Ident(split.names[i].clone()),
                 span: e.span,
             };
             return;

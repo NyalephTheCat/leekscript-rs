@@ -140,7 +140,7 @@ impl VisitMut for Inline<'_> {
         if args.len() != f.params.len() {
             return;
         }
-        let Some(mut body) = substitute(f, args) else {
+        let Some(mut body) = substitute(f, args, self.fns) else {
             return;
         };
         if self.depth == 0 && callee.span.start < callee.span.end {
@@ -168,9 +168,69 @@ fn simple(e: &Expr) -> bool {
     }
 }
 
+/// `a[k]`: a plain variable at an integer literal.
+fn literal_element(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Index {
+            target,
+            index,
+            optional: false,
+        } => {
+            matches!(target.kind, ExprKind::Ident(_))
+                && matches!(
+                    index.kind,
+                    ExprKind::Number(NumberLit {
+                        value: NumberValue::Integer(_),
+                        ..
+                    })
+                )
+        }
+        ExprKind::Paren(x) => literal_element(x),
+        _ => false,
+    }
+}
+
+/// Whether `e` assigns nothing and calls nothing but calm `@inline` functions.
+fn calm(e: &Expr, fns: &HashMap<String, InlineFn>, depth: usize) -> bool {
+    struct Calm<'a> {
+        ok: bool,
+        fns: &'a HashMap<String, InlineFn>,
+        depth: usize,
+    }
+    impl VisitMut for Calm<'_> {
+        fn visit_expr(&mut self, e: &mut Expr) {
+            match &e.kind {
+                ExprKind::Call { callee, .. }
+                    if self.depth < 8
+                        && matches!(&callee.kind, ExprKind::Ident(n)
+                            if self.fns.get(n).is_some_and(|f| calm(&f.body, self.fns, self.depth + 1))) =>
+                    {}
+                ExprKind::Call { .. }
+                | ExprKind::Lambda(_)
+                | ExprKind::Function(_)
+                | ExprKind::Postfix { .. }
+                | ExprKind::Unary {
+                    op: UnaryOp::PreInc | UnaryOp::PreDec | UnaryOp::New,
+                    ..
+                } => self.ok = false,
+                ExprKind::Binary { op, .. } if op.is_assignment() => self.ok = false,
+                _ => {}
+            }
+            walk_expr(self, e);
+        }
+    }
+    let mut c = Calm {
+        ok: true,
+        fns,
+        depth,
+    };
+    c.visit_expr(&mut e.clone());
+    c.ok
+}
+
 /// The function's expression with its parameters replaced by `args`, when that keeps the
 /// call's meaning (module documentation).
-fn substitute(f: &InlineFn, args: &[Expr]) -> Option<Expr> {
+fn substitute(f: &InlineFn, args: &[Expr], fns: &HashMap<String, InlineFn>) -> Option<Expr> {
     // Uses of each parameter, in evaluation (source) order.
     let mut order = Uses {
         params: &f.params,
@@ -183,9 +243,12 @@ fn substitute(f: &InlineFn, args: &[Expr]) -> Option<Expr> {
         return None;
     }
     let mut complex_order = Vec::new();
+    // An element read at a literal index (a plain variable after `crate::scalars`) may be
+    // repeated when nothing in the body can change the element between the reads.
+    let still = calm(&f.body, fns, 0);
     for (i, a) in args.iter().enumerate() {
         let uses = order.seen.iter().filter(|&&p| p == i).count();
-        if !simple(a) {
+        if !simple(a) && !(still && literal_element(a)) {
             if uses != 1 {
                 return None;
             }

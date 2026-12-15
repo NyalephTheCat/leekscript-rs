@@ -3199,7 +3199,35 @@ for (var i = 0; i < 3; i++) {
 var [x, y] = [a * 10, b]
 return [a, b, c, x, y]
 "#;
-    let c = runs_to(&[("main.lsx", src)], &CompileOptions::default(), "[3, 6, 4, 30, 6]");
+    let c = runs_to(
+        &[("main.lsx", src)],
+        &CompileOptions::default(),
+        "[3, 6, 4, 30, 6]",
+    );
     let t = &c.outputs[0].text;
     assert!(c.outputs[0].stats.forwarded >= 2, "{t}");
+}
+
+#[test]
+fn arrays_split_with_bitwise_updates_and_types() {
+    let src = r#"
+global W = [0, 0, 0]
+global Array<integer> T = [1, 2, 3]
+@inline function twice(s) { return s | (s << 1) }
+function f(integer x) {
+	W[0] = x
+	W[1] |= twice(W[0]) & 12
+	W[2] ^= W[1] >> 1
+	T[0] = x
+	T[1] = x * 2
+	return W[0] + W[1] + W[2] + T[0] + T[1] + T[2]
+}
+return f(count([1, 2, 3]))
+"#;
+    let c = runs_to(&[("main.lsx", src)], &CompileOptions::default(), "21");
+    let t = &c.outputs[0].text;
+    assert!(
+        t.contains("global W_0") && t.contains("global integer T_0") && !t.contains("twice"),
+        "{t}"
+    );
 }

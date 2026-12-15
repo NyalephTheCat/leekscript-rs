@@ -128,9 +128,9 @@ impl Forward {
                 StmtKind::Var(d)
                     if matches!(d.kind, DeclKind::Var(_))
                         && d.annotations.is_empty()
-                        && d.items.iter().all(|i| {
-                            i.name.name.starts_with(DESTRUCTURE) && i.init.is_some()
-                        }) =>
+                        && d.items
+                            .iter()
+                            .all(|i| i.name.name.starts_with(DESTRUCTURE) && i.init.is_some()) =>
                 {
                     let names = d.items.iter().map(|i| i.name.name.clone()).collect();
                     let array = d.items.len() == 1
@@ -183,13 +183,22 @@ impl Forward {
                 out.push(s);
                 continue;
             }
-            let copies: Vec<Stmt> = input[k..k + m].iter_mut().filter_map(Option::take).collect();
+            let copies: Vec<Stmt> = input[k..k + m]
+                .iter_mut()
+                .filter_map(Option::take)
+                .collect();
             k += m;
             let StmtKind::Var(d) = s.kind else {
                 unreachable!()
             };
             let values: Vec<Expr> = if array {
-                match d.items.into_iter().next().and_then(|i| i.init).map(|e| e.kind) {
+                match d
+                    .items
+                    .into_iter()
+                    .next()
+                    .and_then(|i| i.init)
+                    .map(|e| e.kind)
+                {
                     Some(ExprKind::Array(v)) => v,
                     _ => unreachable!(),
                 }
