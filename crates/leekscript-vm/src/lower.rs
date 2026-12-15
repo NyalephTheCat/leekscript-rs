@@ -2212,6 +2212,11 @@ impl<'a> Lowerer<'a> {
                     };
                     arms.push((pats, v));
                 }
+                // `_` is taken when no other arm matches, wherever it is written (checked on
+                // the Java generator, 2026-12-15): the default arm goes last.
+                let (mut arms, defaults): (Vec<_>, Vec<_>) =
+                    arms.into_iter().partition(|(p, _)| p.is_some());
+                arms.extend(defaults.into_iter().take(1));
                 (Expr::Match(Box::new(s), arms), cost)
             }
         }

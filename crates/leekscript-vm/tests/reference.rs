@@ -3,7 +3,7 @@
 //! built strings, string equality, hash-key lookups, the integer form of bitwise operators on
 //! values not statically big, integer powers, division by zero, wide `randInt` bounds, exact
 //! integer/real ordering, `search` positions, wide interval slices, object ids in JSON, v5
-//! member visibility, pragmas in comments and strings, `@pure`.
+//! member visibility, pragmas in comments and strings, `@pure`, the place of `_` in `match`.
 //!
 //! Each case: version, code (`{K}` / `{L}`: two distinct 130-character strings of the same
 //! length), and the oracle's result, operation count, run-time error, first compilation error
@@ -329,6 +329,16 @@ var a = true return a AND a;"#,
         None,
         None,
         Some(r#"ANNOTATION_NOT_PURE"#),
+    ),
+    // `_` is taken when no other arm matches, wherever it is written (2026-12-15).
+    (
+        5,
+        r#"var r = []; for (var k in [7, 1, 3]) { r.push(match (k) { 1 => 'a', _ => 'd', 7 => 'b' }) } return r"#,
+        Some(r#"["b", "a", "d"]"#),
+        Some(23),
+        None,
+        None,
+        None,
     ),
 ];
 
