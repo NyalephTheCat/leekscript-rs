@@ -8,8 +8,8 @@
 //! ```
 //!
 //! An `@inline` function whose body is not a single `return expression` (those are
-//! [`crate::inline`]'s) is a block function: it is called only as a statement, and each call
-//! becomes its body in a scope block. Its parameters name the arguments:
+//! [`crate::inline`]'s) is a block function: each call becomes its body in a scope block. Its
+//! parameters name the arguments:
 //! - a parameter the body assigns (`p = …`, `p op= …`, `p++`) is the argument itself, which
 //!   must then be a variable, an element or a field: the caller's variable is updated;
 //! - a parameter given a variable, a literal, `this`, or `a[k]` with a literal `k` is that
@@ -20,6 +20,19 @@
 //! `return f(…)`, `x = f(…)` (a scope block ending with `return e` / `x = e`) or `var x = f(…)`
 //! (in a statement list: the body joins the list, then `var x = e`); called as a statement,
 //! `e` is evaluated only when it may have effects.
+//!
+//! Called inside an expression (`if (near(u, v))`, `a + f(b)`, `x && f(y)`, `while (f(x))`),
+//! the calls run first, in the order the expression evaluates them, into locals the expression
+//! then reads: the operands before a call are kept in locals when the call could change them,
+//! the right side of `&&` / `||` / `??` and the branches of `?:` run only when evaluated
+//! (`var t = a; if (!t) { … t = b }`), a `while` condition is re-evaluated at the top of
+//! `while (true) { …; if (!c) break; … }`, and `return a || b` of booleans is `if (a) return
+//! true; …; return b`. Not in `do … while` or `for` conditions, nor inside an assignment.
+//!
+//! A lambda argument (`(u, v) -> e`) is its expression where the parameter is called; one
+//! whose expression calls block functions (expanded at each call, it would multiply the
+//! code) and reads none of the caller's variables becomes a function (`Square_land_near`, one
+//! per lambda text).
 //!
 //! Parameters have no defaults; their types (and the result's) serve the passes before this
 //! one (a `Hop hop` parameter's `hop.near(…)` resolves to `Hop`'s method) and go with the
@@ -49,6 +62,8 @@ struct BlockFn {
     body: Vec<Stmt>,
     /// Whether the body ends with `return e` (kept as its last statement).
     result: bool,
+    /// Whether that `e` is a boolean (a comparison, `!`, `&&`, `||`, `true`, `false`).
+    boolean: bool,
     /// Variables the body declares (renamed where taken).
     locals: Vec<String>,
     /// Names the body reads that are neither parameters nor its own variables.
@@ -135,6 +150,7 @@ pub fn run(program: &mut Program) -> Vec<Error> {
             BlockFn {
                 assigned: params.iter().map(|p| check.assigned.contains(p)).collect(),
                 params,
+                boolean: matches!(&result, Some(Stmt { kind: StmtKind::Return(ReturnStmt { value: Some(e), .. }), .. }) if boolean(e, &HashSet::new())),
                 result: result.is_some(),
                 body: body.statements,
                 locals: check.locals.into_iter().collect(),
@@ -180,6 +196,9 @@ pub fn run(program: &mut Program) -> Vec<Error> {
         caller: main,
         depth: 0,
         errors: Vec::new(),
+        lifted: Vec::new(),
+        lifted_names: HashMap::new(),
+        booleans: HashSet::new(),
     };
     let list = std::mem::take(&mut program.statements);
     let mut out = Vec::with_capacity(list.len());
@@ -191,6 +210,7 @@ pub fn run(program: &mut Program) -> Vec<Error> {
             out.extend(x.in_list(s));
         }
     }
+    out.append(&mut x.lifted);
     program.statements = out;
     errors.extend(x.errors);
     // Any other use of a block function is an error; the declarations go.
@@ -319,6 +339,11 @@ struct Expand<'a> {
     caller: Caller,
     depth: usize,
     errors: Vec<Error>,
+    /// Functions made of lambda arguments, and their names by the lambda's text.
+    lifted: Vec<Stmt>,
+    lifted_names: HashMap<String, String>,
+    /// Locals holding a boolean result of a lifted call.
+    booleans: HashSet<String>,
 }
 
 /// Where a call stands, and so what becomes of the body's result.
@@ -452,6 +477,9 @@ impl Expand<'_> {
 
     /// A statement of a list: what it becomes (a declaration by a call, two statements).
     fn in_list(&mut self, mut s: Stmt) -> Vec<Stmt> {
+        if let Some(stmts) = self.lift_stmt(&s) {
+            return stmts.into_iter().flat_map(|s| self.in_list(s)).collect();
+        }
         if let Some((_, _, Use::Declare(d))) = block_call(&s, self.fns) {
             // The body in the list (its variables are renamed apart from the caller's), then
             // the declaration with the result.
@@ -482,6 +510,16 @@ impl Expand<'_> {
     }
 
     fn stmt_in_list(&mut self, s: &mut Stmt) {
+        if let Some(stmts) = self.lift_stmt(s) {
+            // (a brace-less body: the statements in a scope block)
+            let span = s.span;
+            let statements = stmts.into_iter().flat_map(|s| self.in_list(s)).collect();
+            *s = Stmt {
+                kind: StmtKind::Block(Block { statements, span }),
+                span,
+            };
+            return;
+        }
         if let Some(b) = self.call(s, None) {
             *s = b;
             return;
@@ -608,7 +646,16 @@ impl Expand<'_> {
                     return None;
                 }
                 subst.insert(p.clone(), a.clone());
-            } else if simple(a) {
+            } else if let Some(f) = self.lift_lambda(name, p, a) {
+                subst.insert(
+                    p.clone(),
+                    Expr {
+                        kind: ExprKind::Ident(f),
+                        span: a.span,
+                    },
+                );
+            } else if simple(a) || lambda(a).is_some() {
+                // (a lambda: its body where it is called)
                 subst.insert(p.clone(), a.clone());
             } else {
                 let fresh = (1..)
@@ -644,6 +691,7 @@ impl Expand<'_> {
         let never_null: HashSet<String> = self
             .functions
             .iter()
+            .chain(self.lifted_names.values())
             .filter(|f| !self.caller.locals.contains(*f))
             .cloned()
             .collect();
@@ -671,6 +719,646 @@ impl Expand<'_> {
     }
 }
 
+/// Lambda arguments made functions.
+impl Expand<'_> {
+    /// A lambda given for parameter `p` of `f` whose body calls block functions (expanded at
+    /// each call, it would multiply the code), and reads no local of the caller: the name of a
+    /// function made of it (one per lambda text).
+    fn lift_lambda(&mut self, f: &str, p: &str, a: &Expr) -> Option<String> {
+        let (params, body) = lambda(a)?;
+        if !self.calls_block(body)
+            || Names::of_expr(body)
+                .0
+                .keys()
+                .any(|n| !params.contains(&n.as_str()) && self.caller.locals.contains(n))
+        {
+            return None;
+        }
+        let key = crate::print::print_expr(a, &crate::print::PrintOptions::default()).ok()?;
+        if let Some(n) = self.lifted_names.get(&key) {
+            return Some(n.clone());
+        }
+        let base = format!("{f}_{p}");
+        let used: HashSet<&String> = self.lifted_names.values().collect();
+        let name = (1..)
+            .map(|k| {
+                if k == 1 {
+                    base.clone()
+                } else {
+                    format!("{base}{k}")
+                }
+            })
+            .find(|c| {
+                !self.top.contains(c) && !used.contains(c) && !self.caller.names.contains_key(c)
+            })
+            .expect("a free name");
+        let ExprKind::Lambda(l) = &a.kind else {
+            unreachable!("a lambda")
+        };
+        let span = a.span;
+        // A call of a block function without a result is a statement; anything else returned.
+        let statement = matches!(&body.kind, ExprKind::Call { callee, .. }
+            if matches!(&callee.kind, ExprKind::Ident(n) if self.fns.get(n).is_some_and(|b| !b.result)));
+        let kind = if statement {
+            StmtKind::Expr(body.clone())
+        } else {
+            StmtKind::Return(ReturnStmt {
+                optional: false,
+                value: Some(body.clone()),
+            })
+        };
+        let mut s = Stmt {
+            kind: StmtKind::Function(Box::new(FunctionDecl {
+                annotations: Vec::new(),
+                name: Ident {
+                    name: name.clone(),
+                    span,
+                },
+                type_params: Vec::new(),
+                params: l
+                    .params
+                    .iter()
+                    .map(|q| Param {
+                        ty: q.ty.clone(),
+                        reference: None,
+                        name: q.name.clone(),
+                        default: None,
+                        span: q.name.span,
+                    })
+                    .collect(),
+                ret: None,
+                body: Block {
+                    statements: vec![Stmt { kind, span }],
+                    span,
+                },
+            })),
+            span,
+        };
+        self.lifted_names.insert(key, name.clone());
+        self.top_stmt(&mut s);
+        self.lifted.push(s);
+        Some(name)
+    }
+}
+
+/// Calls inside expressions.
+impl Expand<'_> {
+    /// Whether `e` calls a block function (lambdas aside: not evaluated there).
+    fn calls_block(&self, e: &Expr) -> bool {
+        struct Find<'a>(&'a HashMap<String, BlockFn>, bool);
+        impl VisitMut for Find<'_> {
+            fn visit_expr(&mut self, e: &mut Expr) {
+                match &e.kind {
+                    ExprKind::Lambda(_) | ExprKind::Function(_) => return,
+                    ExprKind::Call { callee, .. } if matches!(&callee.kind, ExprKind::Ident(n) if self.0.contains_key(n)) =>
+                    {
+                        self.1 = true;
+                    }
+                    _ => {}
+                }
+                walk_expr(self, e);
+            }
+        }
+        let mut f = Find(self.fns, false);
+        f.visit_expr(&mut e.clone());
+        f.1
+    }
+
+    /// A local for the result of a call of `base` (tidied to `base` where that name is free).
+    fn temporary(&mut self, base: &str) -> String {
+        let n = (1..)
+            .map(|k| format!("__lsxB{k}_{base}"))
+            .find(|c| !self.caller.names.contains_key(c) && !self.top.contains(c))
+            .expect("a free name");
+        self.caller.names.insert(n.clone(), 1);
+        n
+    }
+
+    /// A statement where block functions are called inside expressions, as statements calling
+    /// them first (`var t = f(…)`), in the order the expressions evaluate them (`None`: no such
+    /// call, or an error).
+    fn lift_stmt(&mut self, s: &Stmt) -> Option<Vec<Stmt>> {
+        if block_call(s, self.fns).is_some() {
+            return None;
+        }
+        let span = s.span;
+        let stmt = |kind| Stmt { kind, span };
+        let mut pre = Vec::new();
+        match &s.kind {
+            StmtKind::Expr(e) if self.calls_block(e) => {
+                let e = self.lift(e, false, &mut pre)?;
+                // (a bare result is not needed)
+                if !matches!(e.kind, ExprKind::Ident(_)) {
+                    pre.push(stmt(StmtKind::Expr(e)));
+                }
+            }
+            StmtKind::Return(ReturnStmt {
+                optional: false,
+                value: Some(e),
+            }) if self.calls_block(e) => {
+                if let Some(stmts) = self.lift_return(e) {
+                    return Some(stmts);
+                }
+                let e = self.lift(e, false, &mut pre)?;
+                pre.push(stmt(StmtKind::Return(ReturnStmt {
+                    optional: false,
+                    value: Some(e),
+                })));
+            }
+            StmtKind::Var(d)
+                if d.items
+                    .iter()
+                    .any(|i| i.init.as_ref().is_some_and(|e| self.calls_block(e))) =>
+            {
+                // One declaration per item, each item's value lifted.
+                for item in &d.items {
+                    let mut item = item.clone();
+                    if let Some(e) = &item.init {
+                        item.init = Some(self.lift(e, false, &mut pre)?);
+                    }
+                    pre.push(stmt(StmtKind::Var(VarDecl {
+                        items: vec![item],
+                        ..d.clone()
+                    })));
+                }
+            }
+            StmtKind::If(i) if self.chain_calls_block(i) => {
+                let mut i = i.clone();
+                i.cond = self.lift(&i.cond, true, &mut pre)?;
+                // An `else if` evaluating a call: its own statement in an `else`.
+                if let Some(b) = &mut i.else_branch
+                    && let ElseKind::If(next) = &b.kind
+                    && self.chain_calls_block(next)
+                {
+                    let inner = Stmt {
+                        kind: StmtKind::If(next.clone()),
+                        span: b.span,
+                    };
+                    b.kind = ElseKind::Else(Body::Block(Block {
+                        statements: vec![inner],
+                        span: b.span,
+                    }));
+                }
+                pre.push(stmt(StmtKind::If(i)));
+            }
+            StmtKind::While(w) if self.calls_block(&w.cond) => {
+                // while (true) { the calls; if (!c) break; the body }
+                let c = self.lift(&w.cond, true, &mut pre)?;
+                pre.push(stmt(StmtKind::If(IfStmt {
+                    cond: not_test(c),
+                    then_body: Body::Single(Box::new(stmt(StmtKind::Break))),
+                    else_branch: None,
+                })));
+                match &w.body {
+                    Body::Block(b) => pre.extend(b.statements.iter().cloned()),
+                    Body::Single(x) => pre.push((**x).clone()),
+                    Body::Empty(_) => {}
+                }
+                return Some(vec![stmt(StmtKind::While(WhileStmt {
+                    cond: Expr {
+                        kind: ExprKind::Bool(true),
+                        span: w.cond.span,
+                    },
+                    body: Body::Block(Block {
+                        statements: pre,
+                        span,
+                    }),
+                }))]);
+            }
+            StmtKind::DoWhile(d) if self.calls_block(&d.cond) => {
+                self.errors.push(Error::new(
+                    "a block function in a `do … while` condition (write it as `while`)",
+                    d.cond.span,
+                ));
+                return None;
+            }
+            StmtKind::For(f) if self.calls_block(&f.cond) || self.calls_block(&f.incr) => {
+                self.errors.push(Error::new(
+                    "a block function in a `for` condition or update (write it as `while`)",
+                    s.span,
+                ));
+                return None;
+            }
+            _ => return None,
+        }
+        Some(pre)
+    }
+
+    /// `return a || b` / `return a && b` of booleans, `b` calling a block function: `if (a)
+    /// return true;` (`if (!a) return false;`), then `return b` (no local for the result).
+    fn lift_return(&mut self, e: &Expr) -> Option<Vec<Stmt>> {
+        let mut e = e;
+        while let ExprKind::Paren(x) = &e.kind {
+            e = x;
+        }
+        let ExprKind::Binary {
+            op: op @ (BinaryOp::And | BinaryOp::Or),
+            left,
+            right,
+            ..
+        } = &e.kind
+        else {
+            return None;
+        };
+        if !self.calls_block(right) {
+            return None;
+        }
+        let (saved, names) = (self.errors.len(), self.caller.names.clone());
+        let mut pre = Vec::new();
+        let l = self.lift(left, false, &mut pre);
+        let mut rest = Vec::new();
+        let r = self.lift(right, false, &mut rest);
+        let (Some(l), Some(r)) = (l, r) else {
+            self.errors.truncate(saved);
+            self.caller.names = names;
+            return None;
+        };
+        if !boolean(&l, &self.booleans) || !boolean(&r, &self.booleans) {
+            // (lifted again by the general case)
+            self.errors.truncate(saved);
+            self.caller.names = names;
+            return None;
+        }
+        let span = e.span;
+        let ret = |value: Expr| Stmt {
+            kind: StmtKind::Return(ReturnStmt {
+                optional: false,
+                value: Some(value),
+            }),
+            span,
+        };
+        let or = *op == BinaryOp::Or;
+        let guard = if or { l } else { not(l) };
+        pre.push(if_then(
+            guard,
+            vec![ret(Expr {
+                kind: ExprKind::Bool(or),
+                span,
+            })],
+            None,
+            span,
+        ));
+        pre.extend(rest);
+        pre.push(ret(r));
+        Some(pre)
+    }
+
+    /// Whether an `if` or one of its `else if`s calls a block function in its condition.
+    fn chain_calls_block(&self, i: &IfStmt) -> bool {
+        self.calls_block(&i.cond)
+            || matches!(&i.else_branch, Some(b) if matches!(&b.kind, ElseKind::If(next) if self.chain_calls_block(next)))
+    }
+
+    /// `e` with its block calls made statements of `pre` (their results in locals), in order;
+    /// `test`: only its truth matters (a condition).
+    fn lift(&mut self, e: &Expr, test: bool, pre: &mut Vec<Stmt>) -> Option<Expr> {
+        if !self.calls_block(e) {
+            return Some(e.clone());
+        }
+        let span = e.span;
+        let ident = |n: &str| Expr {
+            kind: ExprKind::Ident(n.to_string()),
+            span,
+        };
+        match &e.kind {
+            ExprKind::Paren(x) => self.lift(x, test, pre),
+            ExprKind::Call { callee, args } if matches!(&callee.kind, ExprKind::Ident(n) if self.fns.contains_key(n)) =>
+            {
+                let ExprKind::Ident(f) = &callee.kind else {
+                    unreachable!("a name")
+                };
+                let f = f.clone();
+                let args = self.lift_all(args, pre)?;
+                let t = self.temporary(&f);
+                if self.fns[&f].boolean {
+                    self.booleans.insert(t.clone());
+                }
+                pre.push(declare(
+                    &t,
+                    Some(Expr {
+                        kind: ExprKind::Call {
+                            callee: callee.clone(),
+                            args,
+                        },
+                        span,
+                    }),
+                    span,
+                ));
+                Some(ident(&t))
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Not | UnaryOp::NotKeyword,
+                operand,
+                ..
+            } => Some(not_test(self.lift(operand, true, pre)?)),
+            ExprKind::Binary {
+                op: op @ (BinaryOp::And | BinaryOp::Or | BinaryOp::Coalesce),
+                left,
+                right,
+                ..
+            } if self.calls_block(right) => {
+                // The right side's calls only when the left side does not decide.
+                let l = self.lift(left, test || *op == BinaryOp::Coalesce, pre)?;
+                let t = self.temporary("test");
+                let mut then = Vec::new();
+                let r = self.lift(right, test, &mut then)?;
+                let (init, guard, value) = match op {
+                    BinaryOp::Coalesce => (
+                        Some(l),
+                        Expr {
+                            kind: ExprKind::Binary {
+                                op: BinaryOp::Eq,
+                                op_span: span,
+                                left: Box::new(ident(&t)),
+                                right: Box::new(Expr {
+                                    kind: ExprKind::Null,
+                                    span,
+                                }),
+                            },
+                            span,
+                        },
+                        r,
+                    ),
+                    // In a condition (or of booleans) the local holds the deciding value;
+                    // elsewhere a boolean.
+                    _ if test || (boolean(&l, &self.booleans) && boolean(&r, &self.booleans)) => (
+                        Some(l),
+                        if *op == BinaryOp::And {
+                            ident(&t)
+                        } else {
+                            not_test(ident(&t))
+                        },
+                        r,
+                    ),
+                    _ => (
+                        Some(Expr {
+                            kind: ExprKind::Bool(*op == BinaryOp::Or),
+                            span,
+                        }),
+                        if *op == BinaryOp::And { l } else { not(l) },
+                        not(not(r)),
+                    ),
+                };
+                pre.push(declare(&t, init, span));
+                then.push(assign(&t, value, span));
+                pre.push(if_then(guard, then, None, span));
+                Some(ident(&t))
+            }
+            ExprKind::Ternary {
+                cond,
+                then,
+                otherwise,
+            } => {
+                let c = self.lift(cond, true, pre)?;
+                if !self.calls_block(then) && !self.calls_block(otherwise) {
+                    return Some(Expr {
+                        kind: ExprKind::Ternary {
+                            cond: Box::new(c),
+                            then: then.clone(),
+                            otherwise: otherwise.clone(),
+                        },
+                        span,
+                    });
+                }
+                let t = self.temporary("choice");
+                let mut a = Vec::new();
+                let x = self.lift(then, test, &mut a)?;
+                a.push(assign(&t, x, span));
+                let mut b = Vec::new();
+                let y = self.lift(otherwise, test, &mut b)?;
+                b.push(assign(&t, y, span));
+                pre.push(declare(&t, None, span));
+                pre.push(if_then(c, a, Some(b), span));
+                Some(ident(&t))
+            }
+            ExprKind::Lambda(_) | ExprKind::Function(_) => Some(e.clone()),
+            _ if written(e).is_some() => {
+                self.errors.push(Error::new(
+                    "a block function called inside an assignment's expression (assign its result first)",
+                    span,
+                ));
+                None
+            }
+            _ => {
+                // Operands in order: those before the last call evaluated first, into locals.
+                let mut e = e.clone();
+                let mut operands = operands(&mut e);
+                if operands.is_empty() {
+                    self.errors.push(Error::new(
+                        "a block function called where its expression cannot be split (assign its result first)",
+                        span,
+                    ));
+                    return None;
+                }
+                let owned: Vec<Expr> = operands.iter().map(|o| (**o).clone()).collect();
+                let lifted = self.lift_all(&owned, pre)?;
+                for (o, l) in operands.iter_mut().zip(lifted) {
+                    **o = l;
+                }
+                Some(e)
+            }
+        }
+    }
+
+    /// Operands evaluated in order: each one before the last that calls a block function kept
+    /// in a local when the calls could change it (anything but a constant; a variable only when
+    /// a block function assigns a parameter).
+    fn lift_all(&mut self, xs: &[Expr], pre: &mut Vec<Stmt>) -> Option<Vec<Expr>> {
+        let last = xs.iter().rposition(|x| self.calls_block(x));
+        let assigns = self.fns.values().any(|f| f.assigned.iter().any(|a| *a));
+        let mut out = Vec::new();
+        for (k, x) in xs.iter().enumerate() {
+            let mut v = self.lift(x, false, pre)?;
+            let stays = constant(&v) || (!assigns && matches!(v.kind, ExprKind::Ident(_)));
+            if last.is_some_and(|l| k < l) && !stays {
+                let t = self.temporary("value");
+                pre.push(declare(&t, Some(v), x.span));
+                v = Expr {
+                    kind: ExprKind::Ident(t),
+                    span: x.span,
+                };
+            }
+            out.push(v);
+        }
+        Some(out)
+    }
+}
+
+/// The direct operands of `e`, in evaluation order (none for the forms not split).
+fn operands(e: &mut Expr) -> Vec<&mut Expr> {
+    match &mut e.kind {
+        ExprKind::Binary { left, right, .. } => vec![&mut **left, &mut **right],
+        ExprKind::Unary { operand, .. } | ExprKind::Postfix { operand, .. } => {
+            vec![&mut **operand]
+        }
+        ExprKind::Call { callee, args } => {
+            // (a named function is no value to keep)
+            let mut v: Vec<&mut Expr> = Vec::new();
+            if !matches!(callee.kind, ExprKind::Ident(_)) {
+                v.push(&mut **callee);
+            }
+            v.extend(args.iter_mut());
+            v
+        }
+        ExprKind::Index { target, index, .. } => vec![&mut **target, &mut **index],
+        ExprKind::Member { object, .. } => vec![&mut **object],
+        ExprKind::Array(items) => items.iter_mut().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A value no call can change: a literal, a local the caller holds (made by the lifting), a
+/// function name.
+fn constant(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Number(_)
+        | ExprKind::String(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Null
+        | ExprKind::This => true,
+        ExprKind::Ident(n) => n.starts_with("__lsxB"),
+        ExprKind::Paren(x) => constant(x),
+        _ => false,
+    }
+}
+
+/// Whether `e` is a boolean: a comparison, `!`, `&&`, `||`, a boolean literal, a local in
+/// `locals`.
+fn boolean(e: &Expr, locals: &HashSet<String>) -> bool {
+    match &e.kind {
+        ExprKind::Bool(_) => true,
+        ExprKind::Ident(n) => locals.contains(n),
+        ExprKind::Paren(x) => boolean(x, locals),
+        ExprKind::Unary {
+            op: UnaryOp::Not | UnaryOp::NotKeyword,
+            ..
+        } => true,
+        ExprKind::Binary { op, .. } => matches!(
+            op,
+            BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::StrictEq
+                | BinaryOp::StrictNe
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+                | BinaryOp::And
+                | BinaryOp::Or
+        ),
+        ExprKind::Ternary {
+            then, otherwise, ..
+        } => boolean(then, locals) && boolean(otherwise, locals),
+        _ => false,
+    }
+}
+
+/// `!e` (`!(a != b)` is `a == b`: both booleans).
+fn not(e: Expr) -> Expr {
+    let span = e.span;
+    let e = match e.kind {
+        ExprKind::Paren(x) => *x,
+        _ => e,
+    };
+    if let ExprKind::Binary {
+        op: op @ (BinaryOp::Eq | BinaryOp::Ne | BinaryOp::StrictEq | BinaryOp::StrictNe),
+        op_span,
+        left,
+        right,
+    } = e.kind
+    {
+        let op = match op {
+            BinaryOp::Eq => BinaryOp::Ne,
+            BinaryOp::Ne => BinaryOp::Eq,
+            BinaryOp::StrictEq => BinaryOp::StrictNe,
+            _ => BinaryOp::StrictEq,
+        };
+        return Expr {
+            kind: ExprKind::Binary {
+                op,
+                op_span,
+                left,
+                right,
+            },
+            span,
+        };
+    }
+    Expr {
+        kind: ExprKind::Unary {
+            op: UnaryOp::Not,
+            op_span: span,
+            operand: Box::new(e),
+        },
+        span,
+    }
+}
+
+/// `!e` where only its truth matters (`!!x` is `x` there).
+fn not_test(e: Expr) -> Expr {
+    match e.kind {
+        ExprKind::Unary {
+            op: UnaryOp::Not | UnaryOp::NotKeyword,
+            operand,
+            ..
+        } => *operand,
+        ExprKind::Paren(x) => not_test(*x),
+        _ => not(e),
+    }
+}
+
+fn declare(name: &str, init: Option<Expr>, span: Span) -> Stmt {
+    Stmt {
+        kind: StmtKind::Var(VarDecl {
+            annotations: Vec::new(),
+            kind: DeclKind::Var(span),
+            items: vec![VarItem {
+                name: Ident {
+                    name: name.to_string(),
+                    span,
+                },
+                init,
+                span,
+            }],
+        }),
+        span,
+    }
+}
+
+fn assign(name: &str, value: Expr, span: Span) -> Stmt {
+    Stmt {
+        kind: StmtKind::Expr(Expr {
+            kind: ExprKind::Binary {
+                op: BinaryOp::Assign,
+                op_span: span,
+                left: Box::new(Expr {
+                    kind: ExprKind::Ident(name.to_string()),
+                    span,
+                }),
+                right: Box::new(value),
+            },
+            span,
+        }),
+        span,
+    }
+}
+
+fn if_then(cond: Expr, then: Vec<Stmt>, otherwise: Option<Vec<Stmt>>, span: Span) -> Stmt {
+    let block = |statements| Body::Block(Block { statements, span });
+    Stmt {
+        kind: StmtKind::If(IfStmt {
+            cond,
+            then_body: block(then),
+            else_branch: otherwise.map(|o| {
+                Box::new(ElseBranch {
+                    span,
+                    kind: ElseKind::Else(block(o)),
+                })
+            }),
+        }),
+        span,
+    }
+}
+
 impl VisitMut for Expand<'_> {
     fn visit_block(&mut self, b: &mut Block) {
         let list = std::mem::take(&mut b.statements);
@@ -688,8 +1376,8 @@ impl VisitMut for Expand<'_> {
 struct Subst<'a> {
     subst: &'a HashMap<String, Expr>,
     renames: &'a HashMap<String, String>,
-    /// Function names given as arguments compare unequal to `null`: `then != null` with a
-    /// function for `then` is `true` (with `null`, the folding passes take it).
+    /// Function names and lambdas given as arguments compare unequal to `null`: `then != null`
+    /// with a function for `then` is `true` (with `null`, the folding passes take it).
     never_null: &'a HashSet<String>,
 }
 
@@ -699,6 +1387,65 @@ impl Subst<'_> {
             i.name = n.clone();
         }
     }
+}
+
+/// The expression a lambda returns, and its parameters' names (`(u, v) -> e`, or a body that
+/// is one `return e`).
+fn lambda(e: &Expr) -> Option<(Vec<&str>, &Expr)> {
+    let ExprKind::Lambda(l) = &e.kind else {
+        return None;
+    };
+    let body = match &l.body {
+        LambdaBody::Expr(x) => &**x,
+        LambdaBody::Block(b) => match b.statements.as_slice() {
+            [
+                Stmt {
+                    kind:
+                        StmtKind::Return(ReturnStmt {
+                            optional: false,
+                            value: Some(x),
+                        }),
+                    ..
+                },
+            ] => x,
+            _ => return None,
+        },
+    };
+    Some((
+        l.params.iter().map(|p| p.name.name.as_str()).collect(),
+        body,
+    ))
+}
+
+/// `l(args)` for a lambda `l`: its expression, the arguments for its parameters (`None` when
+/// an argument that is not simple would be evaluated other than once).
+fn reduce(l: &Expr, args: &[Expr]) -> Option<Expr> {
+    let (params, body) = lambda(l)?;
+    if params.len() != args.len() {
+        return None;
+    }
+    let names = Names::of_expr(body);
+    if params
+        .iter()
+        .zip(args)
+        .any(|(p, a)| !simple(a) && names.count(p) != 1)
+    {
+        return None;
+    }
+    let subst: HashMap<String, Expr> = params
+        .iter()
+        .map(|p| p.to_string())
+        .zip(args.iter().cloned())
+        .collect();
+    let mut body = body.clone();
+    Subst {
+        subst: &subst,
+        renames: &HashMap::new(),
+        never_null: &HashSet::new(),
+    }
+    .visit_expr(&mut body);
+    // (the tree keeps the grouping: the printer adds the parentheses it needs)
+    Some(body)
 }
 
 impl VisitMut for Subst<'_> {
@@ -718,6 +1465,19 @@ impl VisitMut for Subst<'_> {
     }
 
     fn visit_expr(&mut self, e: &mut Expr) {
+        // A lambda argument called: its body.
+        if let ExprKind::Call { callee, args } = &mut e.kind
+            && let ExprKind::Ident(p) = &callee.kind
+            && let Some(l) = self.subst.get(p).filter(|a| lambda(a).is_some())
+        {
+            for a in args.iter_mut() {
+                self.visit_expr(a);
+            }
+            if let Some(body) = reduce(l, args) {
+                *e = body;
+                return;
+            }
+        }
         if let ExprKind::Ident(n) = &e.kind {
             if let Some(a) = self.subst.get(n) {
                 // The tree keeps the grouping; the printer adds the parentheses it needs.
@@ -737,7 +1497,9 @@ impl VisitMut for Subst<'_> {
                 let function_arg = |x: &Expr| {
                     matches!(&x.kind, ExprKind::Ident(p) if matches!(
                         self.subst.get(p).map(|a| &a.kind),
-                        Some(ExprKind::Ident(f)) if self.never_null.contains(f)))
+                        Some(ExprKind::Ident(f)) if self.never_null.contains(f))
+                        || self.subst.get(p).is_some_and(|a| matches!(a.kind,
+                            ExprKind::Lambda(_) | ExprKind::Function(_))))
                 };
                 let null = |x: &Expr| matches!(x.kind, ExprKind::Null);
                 ((function_arg(left) && null(right)) || (null(left) && function_arg(right)))

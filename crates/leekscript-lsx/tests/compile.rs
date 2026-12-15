@@ -3698,6 +3698,117 @@ return 1
 }
 
 #[test]
+fn block_calls_in_expressions_and_lambda_arguments() {
+    // Block functions called inside conditions, operands, `&&` / `||` / `??` / `?:`, `while`
+    // conditions: their bodies run first, in evaluation order, the right side of a
+    // short-circuit only when needed (the log). A lambda argument is the code at its calls; one
+    // whose body calls block functions becomes a function.
+    let src = r#"
+global LOG = []
+@inline function f(x) {
+	push(LOG, x)
+	var y = x * 2
+	return y
+}
+@inline function g(x) {
+	push(LOG, -x)
+	var z = x > 2
+	return z
+}
+@inline function apply(p, a, b) {
+	var r = p(a, b)
+	return r
+}
+@inline function each(xs, then) {
+	for (var x in xs) {
+		if (then != null) then(x)
+	}
+}
+function plain(a) { return a + 100 }
+function main() {
+	var out = []
+	var k = 3
+	if (g(1) || g(k)) push(out, "a")
+	if (g(1) && g(k)) push(out, "b")
+	else if (f(2) > 3) push(out, "c")
+	var v = plain(k) + f(k)
+	push(out, v)
+	push(out, g(5) ? f(1) : f(2))
+	push(out, g(1) ? f(1) : f(2))
+	var n = 0
+	while (g(n)) n++
+	var m = 0
+	while (!g(m)) m++
+	push(out, m)
+	push(out, apply((a, b) -> a * 10 + b, 4, 2))
+	push(out, apply((a, b) -> f(a) + b, 4, 2))
+	var w = null
+	push(out, w ?? f(7))
+	push(out, f(1) + f(2) * f(3))
+	each([1, 2], (x) -> push(out, x * 100))
+	each([1, 2], null)
+	return [out, LOG]
+}
+return main()
+"#;
+    let c = runs_to(
+        &[("main.lsx", src)],
+        &CompileOptions::default(),
+        "[[\"a\", \"c\", 109, 2, 4, 3, 42, 10, 14, 26, 100, 200], [-1, -3, -1, 2, 3, -5, 1, -1, 2, 0, 0, -1, -2, -3, 4, 7, 1, 2, 3]]",
+    );
+    let t = &c.outputs[0].text;
+    assert!(
+        !t.contains("->") && !t.contains("function (") && !t.contains("__lsxB"),
+        "{t}"
+    );
+    assert!(t.contains("function apply_p(a, b) {"), "{t}");
+
+    // `return a || b` of booleans: no local for the result.
+    let or = r#"
+@inline function near(x) {
+	var y = x * 3
+	return y > 10
+}
+function both(a, b) {
+	return near(a) || near(b)
+}
+var one = count([0])
+return [both(one, 2), both(one, 5), both(4, one - 1)]
+"#;
+    let c = runs_to(
+        &[("main.lsx", or)],
+        &CompileOptions::default(),
+        "[false, true, true]",
+    );
+    let t = &c.outputs[0].text;
+    assert!(t.contains("return true;") && !t.contains("test"), "{t}");
+
+    // What is still refused.
+    let bad = r#"
+@inline function f(x) {
+	var y = x + 1
+	return y
+}
+var a = 0
+do { a++ } while (f(a) < 3)
+for (var i = 0; i < f(2); i++) {}
+var b = 1
+b += f(b)
+return a
+"#;
+    let c = build(&[("main.lsx", bad)], &CompileOptions::default());
+    let errors: Vec<String> = c.errors.iter().map(|e| e.message.clone()).collect();
+    assert!(
+        errors.iter().any(|e| e.contains("`do … while`")),
+        "{errors:?}"
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("`for` condition")),
+        "{errors:?}"
+    );
+}
+
+#[test]
 fn build_time_fields_split_across_classes() {
     // Two tables of 3000 elements: together near the Java method limit, one class each.
     let src = r#"

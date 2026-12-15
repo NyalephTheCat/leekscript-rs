@@ -119,9 +119,17 @@ fn readable_temporaries(program: &mut Program) {
             temps.sort();
             let mut taken: HashSet<String> = used.0.into_keys().collect();
             for t in temps {
-                // (only the name itself: `a2` for a cached `a` would mislead)
-                let n = readable(&t).expect("a temporary").to_string();
-                if !taken.contains(&n) && !self.top.contains_key(&n) && !(self.avoid)(&n) {
+                // Only the name itself for a cached value (`a2` for a cached `a` would mislead);
+                // a numbered one for a call's result (`test2`).
+                let base = readable(&t).expect("a temporary").to_string();
+                let numbered = t.starts_with("__lsxB");
+                let free = |n: &String| {
+                    !taken.contains(n) && !self.top.contains_key(n) && !(self.avoid)(n)
+                };
+                let n = std::iter::once(base.clone())
+                    .chain((2..100).filter(|_| numbered).map(|k| format!("{base}{k}")))
+                    .find(free);
+                if let Some(n) = n {
                     taken.insert(n.clone());
                     map.insert(t, n);
                 }
