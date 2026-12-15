@@ -306,6 +306,11 @@ pub fn lower_to(
             );
             errors.extend(enums::to_v4(&mut tree, &a));
         }
+        errors.extend(lower::methods_to_v4(
+            &mut tree,
+            front.sources.text(),
+            options.strict,
+        ));
         errors.extend(lower::to_v4(&mut tree));
     }
     (tree, errors)

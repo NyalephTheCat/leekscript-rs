@@ -1477,3 +1477,147 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[patch.unused]]
+name = "lab-arena"
+version = "0.3.4"
+
+[[patch.unused]]
+name = "lab-jobs"
+version = "0.3.4"
+
+[[patch.unused]]
+name = "lab-ledger"
+version = "0.3.4"
+
+[[patch.unused]]
+name = "lab-loadout"
+version = "0.3.4"
+
+[[patch.unused]]
+name = "lab-search"
+version = "0.3.4"
+
+[[patch.unused]]
+name = "lab-tune"
+version = "0.3.4"
+
+[[patch.unused]]
+name = "leekwars-api"
+version = "0.1.4"
+
+[[patch.unused]]
+name = "leekwars-data"
+version = "0.1.4"
+
+[[patch.unused]]
+name = "leekwars-fightlog"
+version = "0.1.4"
+
+[[patch.unused]]
+name = "leekwars-batch"
+version = "0.2.11"
+
+[[patch.unused]]
+name = "leekwars-boss"
+version = "0.2.11"
+
+[[patch.unused]]
+name = "leekwars-capi"
+version = "0.2.11"
+
+[[patch.unused]]
+name = "leekwars-controller"
+version = "0.2.11"
+
+[[patch.unused]]
+name = "leekwars-engine"
+version = "0.2.11"
+
+[[patch.unused]]
+name = "leekwars-ls"
+version = "0.2.11"
+
+[[patch.unused]]
+name = "leekwars-replay"
+version = "0.2.11"
+
+[[patch.unused]]
+name = "leekwars-scenario"
+version = "0.2.11"
+
+[[patch.unused]]
+name = "leekwars-wasm"
+version = "0.2.11"
+
+[[patch.unused]]
+name = "lab-arena"
+version = "0.3.4"
+
+[[patch.unused]]
+name = "lab-jobs"
+version = "0.3.4"
+
+[[patch.unused]]
+name = "lab-ledger"
+version = "0.3.4"
+
+[[patch.unused]]
+name = "lab-loadout"
+version = "0.3.4"
+
+[[patch.unused]]
+name = "lab-search"
+version = "0.3.4"
+
+[[patch.unused]]
+name = "lab-tune"
+version = "0.3.4"
+
+[[patch.unused]]
+name = "leekwars-api"
+version = "0.1.4"
+
+[[patch.unused]]
+name = "leekwars-batch"
+version = "0.2.11"
+
+[[patch.unused]]
+name = "leekwars-boss"
+version = "0.2.11"
+
+[[patch.unused]]
+name = "leekwars-capi"
+version = "0.2.11"
+
+[[patch.unused]]
+name = "leekwars-controller"
+version = "0.2.11"
+
+[[patch.unused]]
+name = "leekwars-data"
+version = "0.1.4"
+
+[[patch.unused]]
+name = "leekwars-engine"
+version = "0.2.11"
+
+[[patch.unused]]
+name = "leekwars-fightlog"
+version = "0.1.4"
+
+[[patch.unused]]
+name = "leekwars-ls"
+version = "0.2.11"
+
+[[patch.unused]]
+name = "leekwars-replay"
+version = "0.2.11"
+
+[[patch.unused]]
+name = "leekwars-scenario"
+version = "0.2.11"
+
+[[patch.unused]]
+name = "leekwars-wasm"
+version = "0.2.11"

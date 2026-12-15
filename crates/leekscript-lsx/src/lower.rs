@@ -16,6 +16,10 @@
 //!
 //! For a v4 output, v5 namespace calls written in lsx (`Array.push(a, x)`, `Math.sqrt(x)`)
 //! become the free functions (`push(a, x)`, `sqrt(x)`).
+//! [`methods_to_v4`] does the same for the method form (`s.length()`, `a.push(x)`) when the
+//! receiver's type is known (declared, or inferred for a local); a library method name called
+//! on a value of unknown type, which no class declares, is an error (v4 would fail at run
+//! time).
 //!
 //! `match` compares with loose equality in v5 and with `==` here: lsx requires patterns of the
 //! subject's kind. Modules (`import`, `export`, `package`, `depends`) have no v4 form: lsx
@@ -767,4 +771,135 @@ impl VisitMut for Lower {
             _ => {}
         }
     }
+}
+
+/// The v5 method form of library functions (`s.length()`, `xs.push(x)`) as the free
+/// functions of v4 (`length(s)`, `push(xs, x)`), by the receiver's static type.
+pub fn methods_to_v4(program: &mut Program, source: &str, strict: bool) -> Vec<Error> {
+    use leekscript_analysis::{NodeId, Type, analyze_program};
+    use leekscript_runtime::stdlib::{FUNCTIONS, Receiver, lookup_method};
+    use std::collections::{HashMap, HashSet};
+
+    /// Names some class declares (a method or a field): `x.name()` may be one of them.
+    #[derive(Default)]
+    struct Members(HashSet<String>);
+    impl VisitMut for Members {
+        fn visit_member(&mut self, m: &mut ClassMember) {
+            if let MemberKind::Method { name, .. } | MemberKind::Field { name, .. } = &m.kind {
+                self.0.insert(name.name.clone());
+            }
+            walk_member(self, m);
+        }
+    }
+
+    struct Plan<'a> {
+        classes: crate::operators::Classes<'a>,
+        members: &'a HashSet<String>,
+        rewrites: HashMap<NodeId, &'static str>,
+        errors: Vec<Error>,
+    }
+    impl VisitMut for Plan<'_> {
+        fn visit_expr(&mut self, e: &mut Expr) {
+            walk_expr(self, e);
+            let ExprKind::Call { callee, .. } = &e.kind else {
+                return;
+            };
+            let ExprKind::Member {
+                object,
+                name,
+                optional: false,
+            } = &callee.kind
+            else {
+                return;
+            };
+            if self.members.contains(&name.name) {
+                return;
+            }
+            let receiver = match self.classes.type_of(object) {
+                Some(Type::Str) => Some(Receiver::String),
+                Some(Type::Int | Type::Real | Type::Big) => Some(Receiver::Number),
+                Some(Type::Array(_)) => Some(Receiver::Array),
+                Some(Type::Map(..)) => Some(Receiver::Map),
+                Some(Type::Set(_)) => Some(Receiver::Set),
+                Some(Type::Interval(_)) => Some(Receiver::Interval),
+                Some(Type::Any) | None => None,
+                // A class instance, a class value (namespace call), a function…
+                Some(_) => return,
+            };
+            let Some(r) = receiver else {
+                // A library method on a value of unknown type.
+                if FUNCTIONS
+                    .iter()
+                    .any(|d| d.receiver.is_some() && d.method_name() == name.name)
+                {
+                    self.errors.push(Error::new(
+                        format!(
+                            "`.{}()`: the type of this value is not known, and LeekScript 4 \
+                             has no method form (declare its type)",
+                            name.name
+                        ),
+                        name.span,
+                    ));
+                }
+                return;
+            };
+            match lookup_method(r, &name.name, 5) {
+                Some(d) if d.since <= 4 && d.until.is_none_or(|(u, _)| u >= 4) => {
+                    self.rewrites.insert(NodeId::of(e), d.name);
+                }
+                Some(_) => self.errors.push(Error::new(
+                    format!("`.{}()` has no LeekScript 4 form", name.name),
+                    name.span,
+                )),
+                None => {}
+            }
+        }
+    }
+
+    struct Apply(HashMap<NodeId, &'static str>);
+    impl VisitMut for Apply {
+        fn visit_expr(&mut self, e: &mut Expr) {
+            if let Some(f) = self.0.get(&NodeId::of(e)).copied()
+                && let ExprKind::Call { callee, args } = &mut e.kind
+            {
+                let span = match &callee.kind {
+                    ExprKind::Member { name, .. } => name.span,
+                    _ => callee.span,
+                };
+                let old = std::mem::replace(
+                    &mut **callee,
+                    Expr {
+                        kind: ExprKind::Ident(f.to_string()),
+                        span,
+                    },
+                );
+                if let ExprKind::Member { object, .. } = old.kind {
+                    args.insert(0, *object);
+                }
+            }
+            walk_expr(self, e);
+        }
+    }
+
+    let mut members = Members::default();
+    walk_program(&mut members, program);
+    let a = analyze_program(program, source, 5, strict);
+    let operators = HashMap::new();
+    let locals = crate::operators::infer_locals(program, &a, &operators);
+    let mut plan = Plan {
+        classes: crate::operators::Classes {
+            a: &a,
+            locals: &locals,
+            operators: &operators,
+        },
+        members: &members.0,
+        rewrites: HashMap::new(),
+        errors: Vec::new(),
+    };
+    walk_program(&mut plan, program);
+    let errors = plan.errors;
+    if !plan.rewrites.is_empty() {
+        walk_program(&mut Apply(plan.rewrites), program);
+    }
+    errors
 }

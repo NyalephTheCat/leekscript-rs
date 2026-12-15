@@ -72,6 +72,7 @@ rewrote. A source map (`<stem>.vN.map.json`: output line → file and line) goes
 | `match` on enum constants | a `match` whose patterns are all constants of one (non-`@flags`) enum must list them all or have `_`: a missing constant is an error |
 | v5 syntax (`match`, `"${x}"`, `for x in a`, scope blocks, generics, variables shadowing functions or globals) | lowered for the v4 output |
 | `Array.push(a, x)`, `Math.sqrt(x)` | v4: `push(a, x)`, `sqrt(x)` (same cost) |
+| `s.length()`, `xs.push(x)` (v5 method form) | v4: `length(s)`, `push(xs, x)` when the receiver's type is known (declared, or inferred for a local or a `for` variable over typed elements); a library method name on a value of unknown type that no class declares is an error (v4 would fail at run time) |
 | `for (var i in unroll(n)) body` | one copy of `body` per value, `i` a literal in each (`unroll(a, b)`, `unroll([x, y])`, `unroll(f(…))` with `f` `@comptime`; with a key, the key is the position): no loop costs, and indexes fold. At most 4096 copies; the body may not `break`/`continue` the loop or assign `i` |
 
 ## Optimiser

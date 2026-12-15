@@ -271,6 +271,10 @@ struct Infer<'a> {
 impl Infer<'_> {
     fn write(&mut self, v: VarId, value: Option<&Expr>) {
         let t = value.and_then(|e| self.classes.type_of(e));
+        self.write_type(v, t);
+    }
+
+    fn write_type(&mut self, v: VarId, t: Option<Type>) {
         let entry = self.seen.entry(v).or_insert_with(|| t.clone());
         if *entry != t {
             *entry = None;
@@ -288,6 +292,22 @@ impl VisitMut for Infer<'_> {
                     self.write(v, i.init.as_ref());
                 }
             }
+        }
+        // `for (var x in xs)` over instances: x is one (the analysis types it in strict
+        // mode only).
+        if let StmtKind::ForIn(f) = &s.kind
+            && matches!(f.value.decl, ForDecl::Var(_))
+            && let Some(&v) = self.classes.a.decls.get(&NodeId::of(&f.value))
+        {
+            let t = self
+                .classes
+                .type_of(&f.iterable)
+                .and_then(|t| match t {
+                    Type::Array(e) | Type::Set(e) | Type::Map(_, e) => Some(*e),
+                    _ => None,
+                })
+                .filter(|t| matches!(t, Type::Instance(_)));
+            self.write_type(v, t);
         }
         walk_stmt(self, s);
     }

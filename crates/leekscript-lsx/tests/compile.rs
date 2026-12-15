@@ -2385,3 +2385,133 @@ return [quarter(8).unwrapOr(-1), quarter(6).unwrapErr(), firstOfFirst([[7, 8]]).
     .errors;
     assert!(e[0].message.contains("ends a statement value"), "{e:?}");
 }
+
+/// Every lsx feature in one multi-file program (modules, records-style classes with
+/// operators, an extension, a generic function, a payload enum with methods and matches, an
+/// interface with a default method, Result with `?`, Option, comprehensions, a pipeline,
+/// destructuring, v5 string methods): the same result in v4 and v5, optimised or not
+/// (also checked on the Java generator: identical results and operation counts).
+#[test]
+fn every_feature_together() {
+    const GEO: &str = r#"export class Vec {
+	integer x
+	integer y
+	constructor(integer x, integer y) { this.x = x; this.y = y }
+	static Vec zero() { return new Vec(0, 0) }
+	@operator("+") Vec plus(Vec o) { return new Vec(x + o.x, y + o.y) }
+	@operator("-") Vec minus(Vec o) { return new Vec(x - o.x, y - o.y) }
+	@operator("<") boolean less(Vec o) { return x * x + y * y < o.x * o.x + o.y * o.y }
+	string string() { return "(" + x + ", " + y + ")" }
+}
+export @extension function norm1(Vec v) { return abs(v.x) + abs(v.y) }
+export function sum<T>(Array<T> xs, T zero) {
+	var acc = zero
+	for (T x in xs) acc = acc + x
+	return acc
+}
+"#;
+    const PLAN: &str = r#"import { Vec, norm1, sum } from "geo"
+export enum Action {
+	Move(to), Strike(target, damage), Rest
+	cost() { return match (this) { Move(to) -> to.norm1(), Strike(t, d) -> 3, Rest -> 0 } }
+	describe() {
+		return match (this) {
+			Move(to) -> "move " + to.string(),
+			Strike(t, d) -> "strike " + t + " for " + d,
+			Rest -> "rest"
+		}
+	}
+}
+interface Scored {
+	score()
+	better(o) { return score() > o.score() }
+}
+export class Plan implements Scored {
+	Array<Action> actions
+	constructor(Array<Action> actions) { this.actions = actions }
+	score() {
+		var s = 0
+		for (var a in actions) s += match (a) { Strike(t, d) -> d, Move(to) -> -1, Rest -> 0 }
+		return s
+	}
+	integer cost() { return sum([a.cost() for a in actions], 0) }
+}
+export function budget(Plan p, integer tp) -> Result {
+	var c = p.cost()
+	if (c > tp) return Err("over by " + (c - tp))
+	return Ok(c)
+}
+export function choose(Array plans, integer tp) -> Result {
+	var best = null
+	for (var p in plans) {
+		var c = budget(p, tp)?
+		if (best == null || p.better(best)) best = p
+	}
+	return Ok(best)
+}
+"#;
+    const MAIN: &str = r#"import { Vec, sum } from "geo"
+import { Plan, choose, budget } from "plan"
+function first(Array xs) -> Option { return count(xs) > 0 ? Some(xs[0]) : None }
+var steps = [new Vec(1, 2), new Vec(-3, 1), new Vec(0, 4)]
+var [far, near] = [sum(steps, Vec.zero()), Vec.zero()]
+var hits = [Strike("e" + i, d) for i in [1, 2] for d in [10, 25] if d > i * 10]
+var plans = [new Plan([Move(far), Strike("e1", 30)]), new Plan(hits), new Plan([Rest])]
+Plan chosen = choose(plans, 20).unwrapOr(null)
+var tooMuch = choose(plans, 3).unwrapErr()
+var words = plans |> count
+var labels = [a.describe() for a in chosen.actions]
+var head = first(labels).map((string s) => s.length()).unwrapOr(-1)
+var none = first([]).isNone()
+return [far.string(), near < far, count(hits), words, labels, tooMuch, head, none, [p.cost() for p in plans]]
+"#;
+    for optimize in [false, true] {
+        runs_to(
+            &[("main.lsx", MAIN), ("geo", GEO), ("plan", PLAN)],
+            &CompileOptions {
+                optimize,
+                ..CompileOptions::default()
+            },
+            r#"["(-2, 7)", true, 2, 3, ["strike e1 for 25", "strike e2 for 25"], "over by 9", 16, true, [12, 6, 0]]"#,
+        );
+    }
+}
+
+#[test]
+fn v5_methods_lowered_for_v4_by_type() {
+    let c = runs_to(
+        &[(
+            "main.lsx",
+            "var f = (string s) => s.length()\nfunction g(Array<integer> xs) { xs.push(4); return xs.count() }\nvar u = [1, 2]\nreturn [f(\"ab\"), g([1]), u.count(), (2.5).floor()]",
+        )],
+        &CompileOptions::default(),
+        "[2, 2, 2, 2]",
+    );
+    let v4 = &c.outputs[0].text;
+    assert!(
+        v4.contains("length(s)") && v4.contains("push(xs, 4)") && v4.contains("count(u)"),
+        "{v4}"
+    );
+    // A library method on a value of unknown type: v4 has no method form.
+    let e = build(
+        &[(
+            "main.lsx",
+            "function h(x) { return x.length() }\nreturn h(\"a\")",
+        )],
+        &CompileOptions::default(),
+    )
+    .errors;
+    assert!(
+        e[0].message.contains("type of this value is not known"),
+        "{e:?}"
+    );
+    // A class's own method of that name: left alone.
+    runs_to(
+        &[(
+            "main.lsx",
+            "class Bag { length() { return 7 } }\nfunction h(x) { return x.length() }\nreturn h(new Bag())",
+        )],
+        &CompileOptions::default(),
+        "7",
+    );
+}
