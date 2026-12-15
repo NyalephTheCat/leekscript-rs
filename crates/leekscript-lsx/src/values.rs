@@ -456,10 +456,16 @@ pub fn run(program: &mut Program, source: &str) -> Vec<Error> {
     {
         let a = analyze_program(program, source, 5, false);
         let locals = infer_locals(program, &a, &ops);
+        let mut nulls = Nulls {
+            a: &a,
+            maybe: HashSet::new(),
+        };
+        walk_program(&mut nulls, program);
         walk_program(
             &mut TypeLocals {
                 a: &a,
                 locals: &locals,
+                nullable: &nulls.maybe,
                 values: &values,
                 by_name: &by_name,
             },
@@ -472,6 +478,28 @@ pub fn run(program: &mut Program, source: &str) -> Vec<Error> {
         errors: &mut errors,
     };
     walk_program(&mut erase, program);
+    if !errors.is_empty() {
+        return errors;
+    }
+    // A member of a value class left on a scalar: its receiver's type was not known (and
+    // another class has a member of that name, so step 3 took it for that class's).
+    {
+        let a = analyze_program(program, source, 5, false);
+        let mut left = Leftovers {
+            a: &a,
+            names: &value_names,
+            found: Vec::new(),
+        };
+        walk_program(&mut left, program);
+        for (name, span) in left.found {
+            errors.push(Error::new(
+                format!(
+                    "`.{name}` on a value of a @value class whose type was not known here (declare it)"
+                ),
+                span,
+            ));
+        }
+    }
     program.statements.retain_mut(|s| {
         let StmtKind::Class(c) = &mut s.kind else {
             return true;
@@ -874,10 +902,92 @@ impl VisitMut for Apply {
     }
 }
 
-/// `var x = <value>` → `T x = …` for the untyped locals only given values of a value class.
+/// Whether a value of `e` may be null: its static type, or the declared type of the field,
+/// method or function it reads, admits null.
+fn may_be_null(a: &Analysis, e: &Expr) -> bool {
+    let admits = |t: &Type| match t {
+        Type::Null => true,
+        Type::Union(xs) => xs.contains(&Type::Null),
+        _ => false,
+    };
+    if a.types.get(&NodeId::of(e)).is_some_and(admits) {
+        return true;
+    }
+    match &e.kind {
+        ExprKind::Null => true,
+        ExprKind::Paren(x) => may_be_null(a, x),
+        ExprKind::Ternary {
+            then, otherwise, ..
+        } => may_be_null(a, then) || may_be_null(a, otherwise),
+        ExprKind::Binary {
+            op: BinaryOp::Assign,
+            right,
+            ..
+        } => may_be_null(a, right),
+        // A field or method of any class with that name declared nullable (the receiver's
+        // class may not be known here: conservative).
+        ExprKind::Member { name, .. } => a.classes.iter().any(|c| {
+            c.fields
+                .iter()
+                .any(|f| f.name == name.name && f.declared.as_ref().is_some_and(admits))
+        }),
+        ExprKind::Call { callee, .. } => match &callee.kind {
+            ExprKind::Member { name, .. } => a.classes.iter().any(|c| {
+                c.methods.iter().any(|m| {
+                    m.name == name.name
+                        && a.funcs
+                            .get(m.func)
+                            .is_some_and(|f| f.ret_declared && admits(&f.ret))
+                })
+            }),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// The locals some value given to may be null.
+struct Nulls<'a> {
+    a: &'a Analysis,
+    maybe: HashSet<VarId>,
+}
+
+impl VisitMut for Nulls<'_> {
+    fn visit_stmt(&mut self, s: &mut Stmt) {
+        if let StmtKind::Var(d) = &s.kind {
+            for i in &d.items {
+                if let Some(&v) = self.a.decls.get(&NodeId::of(i))
+                    && i.init.as_ref().is_none_or(|e| may_be_null(self.a, e))
+                {
+                    self.maybe.insert(v);
+                }
+            }
+        }
+        walk_stmt(self, s);
+    }
+
+    fn visit_expr(&mut self, e: &mut Expr) {
+        if let ExprKind::Binary {
+            op: BinaryOp::Assign,
+            left,
+            right,
+            ..
+        } = &e.kind
+            && let Some(Binding::Local(v)) = self.a.bindings.get(&NodeId::of(&**left))
+            && may_be_null(self.a, right)
+        {
+            self.maybe.insert(*v);
+        }
+        walk_expr(self, e);
+    }
+}
+
+/// `var x = <value>` → `T x = …` (`T? x` when a value may be null) for the untyped locals only
+/// given values of a value class.
 struct TypeLocals<'a> {
     a: &'a Analysis,
     locals: &'a HashMap<VarId, Type>,
+    nullable: &'a HashSet<VarId>,
     values: &'a [Value],
     by_name: &'a HashMap<String, usize>,
 }
@@ -889,11 +999,11 @@ impl VisitMut for TypeLocals<'_> {
         {
             let mut class = None;
             let mut all = !d.items.is_empty();
+            let mut null = false;
             for i in &d.items {
-                let k = self
-                    .a
-                    .decls
-                    .get(&NodeId::of(i))
+                let var = self.a.decls.get(&NodeId::of(i));
+                null |= var.is_some_and(|v| self.nullable.contains(v));
+                let k = var
                     .and_then(|v| self.locals.get(v))
                     .and_then(|t| match t {
                         Type::Instance(c) => self.a.classes.get(*c),
@@ -907,7 +1017,15 @@ impl VisitMut for TypeLocals<'_> {
                 }
             }
             if all && let Some(k) = class {
-                d.kind = DeclKind::Typed(self.values[k].ty.clone());
+                let t = self.values[k].ty.clone();
+                d.kind = DeclKind::Typed(if null {
+                    TypeExpr {
+                        span: t.span,
+                        kind: TypeKind::Nullable(Box::new(t)),
+                    }
+                } else {
+                    t
+                });
             }
         }
         walk_stmt(self, s);
@@ -1032,6 +1150,35 @@ impl VisitMut for Erase<'_> {
             }
             let x = args.pop().expect("one argument");
             *e = paren(x);
+        }
+        walk_expr(self, e);
+    }
+}
+
+/// Member reads of value-class names on scalar values.
+struct Leftovers<'a> {
+    a: &'a Analysis,
+    names: &'a HashSet<String>,
+    found: Vec<(String, Span)>,
+}
+
+impl VisitMut for Leftovers<'_> {
+    fn visit_expr(&mut self, e: &mut Expr) {
+        if let ExprKind::Member { object, name, .. } = &e.kind
+            && self.names.contains(&name.name)
+        {
+            let scalar = |t: &Type| matches!(t, Type::Int | Type::Real | Type::Big | Type::Bool);
+            let t = self.a.types.get(&NodeId::of(&**object));
+            let is_scalar = match t {
+                Some(Type::Union(xs)) => {
+                    xs.iter().all(|x| *x == Type::Null || scalar(x)) && xs.iter().any(|x| scalar(x))
+                }
+                Some(t) => scalar(t),
+                None => false,
+            };
+            if is_scalar {
+                self.found.push((name.name.clone(), name.span));
+            }
         }
         walk_expr(self, e);
     }

@@ -2686,6 +2686,10 @@ fn value_class_errors() {
             "@value class A { integer x\n get() { return x } }\nfunction f(a) { return a.get() }\nreturn f(new A(1))",
             "not known",
         ),
+        (
+            "@value class A { integer x }\nclass B { integer x }\nfunction f(A a) { var y = a\n integer z = y\n return z.x }\nreturn f(new A(1))",
+            "whose type was not known",
+        ),
     ];
     for (src, want) in cases {
         let c = build(&[("main.lsx", src)], &CompileOptions::default());

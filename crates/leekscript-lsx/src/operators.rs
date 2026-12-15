@@ -167,26 +167,29 @@ fn informative(t: &Type) -> bool {
     }
 }
 
+/// `T | null` (an array element, a nullable value) taken as `T`: a null value fails the same
+/// with the method as with the operator.
+fn non_null(t: &Type) -> &Type {
+    match t {
+        Type::Union(xs) => {
+            let mut rest = xs.iter().filter(|x| **x != Type::Null);
+            match (rest.next(), rest.next()) {
+                (Some(x), None) => x,
+                _ => t,
+            }
+        }
+        _ => t,
+    }
+}
+
 impl Classes<'_> {
     /// The type of `e`'s values: its static type, an inferred local's type, or the declared
     /// return type of a method (or an overloaded operator) applied to a value of known class.
     pub(crate) fn type_of(&self, e: &Expr) -> Option<Type> {
-        if let Some(t) = self.a.types.get(&NodeId::of(e)) {
-            // `T | null` (an array element, a nullable value) is taken as `T`: a null value
-            // fails the same with the method as with the operator.
-            let t = match t {
-                Type::Union(xs) => {
-                    let mut rest = xs.iter().filter(|x| **x != Type::Null);
-                    match (rest.next(), rest.next()) {
-                        (Some(x), None) => x,
-                        _ => t,
-                    }
-                }
-                _ => t,
-            };
-            if informative(t) {
-                return Some(t.clone());
-            }
+        if let Some(t) = self.a.types.get(&NodeId::of(e)).map(non_null)
+            && informative(t)
+        {
+            return Some(t.clone());
         }
         match &e.kind {
             ExprKind::Paren(x) => self.type_of(x),
@@ -239,7 +242,12 @@ impl Classes<'_> {
         loop {
             let info = self.a.classes.get(c)?;
             if let Some(f) = info.fields.iter().find(|f| f.name == name) {
-                return f.declared.clone().filter(informative);
+                return f
+                    .declared
+                    .as_ref()
+                    .map(non_null)
+                    .filter(|t| informative(t))
+                    .cloned();
             }
             c = info.parent?;
         }
@@ -251,7 +259,8 @@ impl Classes<'_> {
             let info = self.a.classes.get(c)?;
             if let Some(m) = info.methods.iter().find(|m| m.name == name) {
                 let f = self.a.funcs.get(m.func)?;
-                return (f.ret_declared && informative(&f.ret)).then(|| f.ret.clone());
+                let t = non_null(&f.ret);
+                return (f.ret_declared && informative(t)).then(|| t.clone());
             }
             c = info.parent?;
         }
