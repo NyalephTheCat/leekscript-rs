@@ -320,8 +320,8 @@ pub fn run(program: &mut Program, source: &str) -> Vec<Error> {
                 }]
             );
             // An `@inline` method with a statement body is a block function
-            // ([`crate::blocks`]): untyped, its receiver the caller's variable (assigning the
-            // field updates it in place).
+            // ([`crate::blocks`]): its other parameters untyped, its receiver the caller's
+            // variable (assigning the field updates it in place).
             let block = !single && annotations.iter().any(|a| a.name.name == "inline");
             let mutates = changes[&name.name] && !block;
             v.methods.insert(name.name.clone(), (f.clone(), mutates));
@@ -387,8 +387,9 @@ pub fn run(program: &mut Program, source: &str) -> Vec<Error> {
                     span: name.span,
                 });
             }
+            // (typed even in a block method: calls on it resolve by its type)
             let mut all = vec![Param {
-                ty: (!block).then(|| named(&v.name, name.span)),
+                ty: Some(named(&v.name, name.span)),
                 reference: None,
                 name: Ident {
                     name: THIS.into(),

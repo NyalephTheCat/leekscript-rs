@@ -125,11 +125,17 @@ pub(crate) fn type_names(t: &TypeExpr, out: &mut HashSet<String>) {
 }
 
 /// The functions and classes of `stmts` that `roots` reach by name (transitively), in order.
-pub(crate) fn reached(stmts: &[Stmt], mut roots: HashSet<String>) -> Vec<Stmt> {
+pub(crate) fn reached(stmts: &[Stmt], roots: HashSet<String>) -> Vec<Stmt> {
+    reached_with(stmts, roots, false)
+}
+
+/// [`reached`], the globals reached too when `globals`.
+pub(crate) fn reached_with(stmts: &[Stmt], mut roots: HashSet<String>, globals: bool) -> Vec<Stmt> {
     let decls: Vec<(Vec<String>, HashSet<String>)> = stmts
         .iter()
         .map(|s| {
-            let named = matches!(s.kind, StmtKind::Function(_) | StmtKind::Class(_));
+            let named = matches!(s.kind, StmtKind::Function(_) | StmtKind::Class(_))
+                || (globals && matches!(s.kind, StmtKind::Global(_)));
             let names = names_in(|n| n.visit_stmt(&mut s.clone()));
             (if named { declared(s) } else { Vec::new() }, names)
         })

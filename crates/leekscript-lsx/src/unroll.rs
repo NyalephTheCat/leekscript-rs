@@ -11,8 +11,8 @@
 //! |---|---|
 //! | `unroll(n)` | `0`, …, `n - 1` |
 //! | `unroll(a, b)` | `a`, …, `b - 1` |
-//! | `unroll([x, y, z])` | the literals `x`, `y`, `z` |
-//! | `unroll(f(…))`, `f` `@comptime` | its result, evaluated at build time: a count or an array |
+//! | `unroll([x, y, z])` | the literals `x`, `y`, `z` (or arrays of literals: an inner `unroll(x)` loops over one) |
+//! | `unroll(f(…))`, `f` `@comptime` | its result, evaluated at build time (with the functions, classes and the globals holding literals): a count or an array |
 //!
 //! With a key (`for (var k : var v in unroll(…))`), the key is the position. Bounds are
 //! literals after `@define` substitution and folding. The body may not `break` or `continue`
@@ -62,10 +62,18 @@ pub fn run(program: &mut Program) -> Vec<Error> {
                 .statements
                 .iter()
                 .filter(|s| {
-                    matches!(s.kind, StmtKind::Function(_) | StmtKind::Class(_))
+                    (matches!(s.kind, StmtKind::Function(_) | StmtKind::Class(_))
+                        || literal_global(s))
                         && !mentions_unroll(s)
                 })
                 .cloned()
+                .map(|mut s| {
+                    // (a global's type may be a class gone by now: a `@value` class's)
+                    if let StmtKind::Global(g) = &mut s.kind {
+                        g.ty = None;
+                    }
+                    s
+                })
                 .collect(),
             ..program.clone()
         });
@@ -169,6 +177,24 @@ pub(crate) fn literal(e: &Expr) -> Option<Expr> {
     .then_some(e)
 }
 
+/// A global whose items all hold literals (or arrays of them): bounds may read it.
+fn literal_global(s: &Stmt) -> bool {
+    matches!(&s.kind, StmtKind::Global(g)
+        if g.items.iter().all(|i| i.init.as_ref().is_some_and(|e| literal_value(e).is_some())))
+}
+
+/// A literal, or an array of them (nested arrays too): a value an unrolled copy may hold.
+fn literal_value(e: &Expr) -> Option<Expr> {
+    match &e.kind {
+        ExprKind::Array(items) => Some(Expr {
+            kind: ExprKind::Array(items.iter().map(literal_value).collect::<Option<_>>()?),
+            span: e.span,
+        }),
+        ExprKind::Paren(x) => literal_value(x),
+        _ => literal(e),
+    }
+}
+
 fn int(e: &Expr) -> Option<i64> {
     match literal(e)?.kind {
         ExprKind::Number(NumberLit {
@@ -237,11 +263,25 @@ impl Unroll {
 
     fn values(&mut self, args: &[Expr], span: Span) -> Option<Vec<Expr>> {
         let range = |a: i64, b: i64| (a..b).map(|i| int_expr(i, span)).collect::<Vec<_>>();
+        // (folded first: `g[1]` of a copy's `[k, [w, …]]` is its list)
+        let folded: Vec<Expr> = args
+            .iter()
+            .map(|a| {
+                let mut a = a.clone();
+                Fold {
+                    arith: true,
+                    folded: 0,
+                }
+                .visit_expr(&mut a);
+                a
+            })
+            .collect();
+        let args = &folded[..];
         // A bound computed by `@comptime` functions: a count or a list of values.
         let evaluated;
         let args = match args {
             [x] if literal(x).is_none()
-                && !matches!(x.kind, ExprKind::Array(_))
+                && matches!(x.kind, ExprKind::Call { .. })
                 && self.decls.is_some() =>
             {
                 let errors = self.errors.len();
@@ -263,11 +303,11 @@ impl Unroll {
                 };
                 let mut v = Vec::new();
                 for it in items {
-                    match literal(it) {
+                    match literal_value(it) {
                         Some(l) => v.push(l),
                         None => {
                             self.errors.push(Error::new(
-                                "unroll([…]): the values must be literals",
+                                "unroll([…]): the values must be literals (or arrays of them)",
                                 it.span,
                             ));
                             return None;

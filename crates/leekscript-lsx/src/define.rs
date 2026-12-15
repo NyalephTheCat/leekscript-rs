@@ -501,6 +501,30 @@ fn num_expr(n: Num, span: Span) -> Option<Expr> {
 /// `null`, big integers and `**` stay (their conversions differ between versions).
 pub(crate) fn fold_value(e: &Expr) -> Option<Expr> {
     let span = e.span;
+    // `[x, y, …][k]`, the items literals (or arrays of them) and `k` an index in range: the item.
+    if let ExprKind::Index { target, index, .. } = &e.kind {
+        let mut t = target.as_ref();
+        while let ExprKind::Paren(x) = &t.kind {
+            t = x;
+        }
+        let ExprKind::Array(items) = &t.kind else {
+            return None;
+        };
+        let Num::Int(k) = num(index)? else {
+            return None;
+        };
+        fn plain(e: &Expr) -> bool {
+            match &e.kind {
+                ExprKind::Array(xs) => xs.iter().all(plain),
+                ExprKind::Paren(x) => plain(x),
+                _ => num(e).is_some() || matches!(e.kind, ExprKind::Bool(_) | ExprKind::Null),
+            }
+        }
+        if !items.iter().all(plain) {
+            return None;
+        }
+        return usize::try_from(k).ok().and_then(|k| items.get(k)).cloned();
+    }
     let v = match &e.kind {
         ExprKind::Unary { op, operand, .. } => match (op, num(operand)?) {
             (UnaryOp::Neg, Num::Int(i)) => Num::Int(i.checked_neg()?),

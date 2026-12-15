@@ -3701,8 +3701,7 @@ return 1
 fn block_calls_in_expressions_and_lambda_arguments() {
     // Block functions called inside conditions, operands, `&&` / `||` / `??` / `?:`, `while`
     // conditions: their bodies run first, in evaluation order, the right side of a
-    // short-circuit only when needed (the log). A lambda argument is the code at its calls; one
-    // whose body calls block functions becomes a function.
+    // short-circuit only when needed (the log). A lambda argument is the code at its calls.
     let src = r#"
 global LOG = []
 @inline function f(x) {
@@ -3761,7 +3760,6 @@ return main()
         !t.contains("->") && !t.contains("function (") && !t.contains("__lsxB"),
         "{t}"
     );
-    assert!(t.contains("function apply_p(a, b) {"), "{t}");
 
     // `return a || b` of booleans: no local for the result.
     let or = r#"
@@ -3939,5 +3937,64 @@ return b
     assert!(
         errors.iter().any(|e| e.contains("inside an assignment")),
         "{errors:?}"
+    );
+}
+
+#[test]
+fn struct_globals_and_unrolled_build_time_lists() {
+    // A global of a multi-field value class is a global per field, shared by the functions.
+    // `unroll` loops over a `@comptime` list of lists (reading a literal global), an inner one
+    // over an element of the outer one's copy.
+    let src = r#"
+@value class Sq {
+	Array<integer> rows
+	integer top
+	integer bottom
+	@inline widen() {
+		top--
+		bottom++
+	}
+	@inline size() { return bottom - top }
+}
+global Sq S = new Sq([0, 0], 0, 0)
+global R = 3
+@comptime function groups(i) {
+	var out = []
+	for (var w = 0; w < R; w++) {
+		if (w != i) push(out, [w * 10, [w, i]])
+	}
+	return out
+}
+function masks(k) {
+	return [k + p for p in [0..3]]
+}
+function level() {
+	S.widen()
+}
+function sum(a, p) {
+	var t = 0
+	for (var i in unroll(0, 2)) {
+		for (var g in unroll(groups(i))) {
+			var x = 0
+			for (var w in unroll(g[1])) x |= a[w]
+			t += x * masks(g[0])[p]
+		}
+	}
+	return t
+}
+function main(n) {
+	S = new Sq([1, 2], 5, 5)
+	for (var k = 0; k < n; k++) level()
+	return [S.size(), sum([1, 2, 4], n - 2)]
+}
+return main(count([1, 2, 3]))
+"#;
+    // sum, p = 1: i = 0: g [10, [1, 0]] 3 * 11, [20, [2, 0]] 5 * 21; i = 1: [0, [0, 1]] 3 * 1,
+    // [20, [2, 1]] 6 * 21: 33 + 105 + 3 + 126 = 267.
+    let c = runs_to(&[("main.lsx", src)], &CompileOptions::default(), "[6, 267]");
+    let t = &c.outputs[0].text;
+    assert!(
+        t.contains("S__top") && !t.contains("groups") && !t.contains("for (var g"),
+        "{t}"
     );
 }

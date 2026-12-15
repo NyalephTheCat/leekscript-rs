@@ -27,7 +27,10 @@
 //!   They may not assign the fields (return a new value instead). Static members stay in the
 //!   class.
 //!
-//! Not supported (errors): values stored in arrays, maps, fields or globals, compared,
+//! - A global `global C X = new C(…)` is the globals `X__f1`, …, `X__fn`; the functions use it
+//!   as a variable of `C` (a local of the same name hides it).
+//!
+//! Not supported (errors): values stored in arrays, maps or fields, compared,
 //! converted, or passed where the type is not `C`; lambdas with parameters of type `C`.
 
 use std::collections::{HashMap, HashSet};
@@ -431,6 +434,16 @@ pub fn run(program: &mut Program) -> Vec<Error> {
         errors: &mut errors,
     };
     let mut top = std::mem::take(&mut program.statements);
+    // Struct globals (`global C X …`): struct variables of every function too.
+    for s in &top {
+        if let StmtKind::Global(g) = &s.kind
+            && let Some(c) = g.ty.as_ref().and_then(|t| l.struct_type(t))
+        {
+            for i in &g.items {
+                l.declare(&i.name.name, &c);
+            }
+        }
+    }
     for s in &mut top {
         if let StmtKind::Function(f) = &mut s.kind {
             l.function(f, receivers.get(&f.name.name).cloned());
@@ -803,6 +816,48 @@ impl Lower<'_> {
     fn expand(&mut self, s: Stmt) -> Vec<Stmt> {
         let span = s.span;
         match s.kind {
+            // `global C X = new C(a, …)`: a global per field (`global T X__f = a`).
+            StmtKind::Global(g) if g.ty.as_ref().and_then(|t| self.struct_type(t)).is_some() => {
+                let c = g.ty.as_ref().and_then(|t| self.struct_type(t)).unwrap_or_default();
+                let fields = self.structs[&c].fields.clone();
+                let mut out = Vec::new();
+                for item in g.items {
+                    let values = match item.init {
+                        None => vec![None; fields.len()],
+                        Some(e) => match self.value(e) {
+                            v @ Value::New(_) => match self.fields_of(&c, v, item.span) {
+                                Some(vs) => vs.into_iter().map(Some).collect(),
+                                None => continue,
+                            },
+                            _ => {
+                                self.error(
+                                    &format!("a global of {c}: its value a construction `new {c}(…)`"),
+                                    item.span,
+                                );
+                                continue;
+                            }
+                        },
+                    };
+                    for ((f, t), init) in fields.iter().zip(values) {
+                        out.push(Stmt {
+                            kind: StmtKind::Global(GlobalDecl {
+                                annotations: g.annotations.clone(),
+                                ty: Some(t.clone()),
+                                items: vec![VarItem {
+                                    name: Ident {
+                                        name: field_var(&item.name.name, f),
+                                        span: item.name.span,
+                                    },
+                                    init,
+                                    span: item.span,
+                                }],
+                            }),
+                            span,
+                        });
+                    }
+                }
+                out
+            }
             StmtKind::Var(d) => {
                 let declared = match &d.kind {
                     DeclKind::Typed(t) => self.struct_type(t),

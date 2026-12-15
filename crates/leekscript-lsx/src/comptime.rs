@@ -267,10 +267,9 @@ pub fn run(program: &mut Program) -> Vec<Error> {
     errors
 }
 
-/// `e` evaluated at build time with the functions and classes of `decls` (a program holding
-/// only those) it reaches: its literal form (a scalar or an array, map, … of literals).
+/// `e` evaluated at build time with the functions, classes and globals of `decls` it reaches: its literal form (a scalar or an array, map, … of literals).
 pub(crate) fn evaluate_expr(decls: &Program, e: &Expr) -> Result<Expr, String> {
-    evaluate_expr_in(decls, e, Version::V5, "")
+    evaluate_with(decls, e, Version::V5, "", true)
 }
 
 /// [`evaluate_expr`] with the semantics of `version` (4 or 5): the program lowered as the
@@ -281,9 +280,24 @@ pub(crate) fn evaluate_expr_in(
     version: Version,
     source: &str,
 ) -> Result<Expr, String> {
+    evaluate_with(decls, e, version, source, false)
+}
+
+/// The evaluation; `globals`: the globals of `decls` that `e` reaches are kept.
+fn evaluate_with(
+    decls: &Program,
+    e: &Expr,
+    version: Version,
+    source: &str,
+    globals: bool,
+) -> Result<Expr, String> {
     let span = Span::default();
     let mut eval = Program {
-        statements: crate::shake::reached(&decls.statements, crate::shake::expr_names(e)),
+        statements: crate::shake::reached_with(
+            &decls.statements,
+            crate::shake::expr_names(e),
+            globals,
+        ),
         ..decls.clone()
     };
     // `@inline` (the optimiser's) is nothing to the evaluator.

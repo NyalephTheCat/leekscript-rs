@@ -32,12 +32,11 @@
 //! `e` is calm: its calls are of `@inline` functions that assign only variables they declare
 //! (so running them before the place is read changes nothing).
 //!
-//! A lambda argument (`(u, v) -> e`) is its expression where the parameter is called; one
-//! whose expression calls block functions (expanded at each call, it would multiply the
-//! code) and reads none of the caller's variables (those of the bodies expanded into it
-//! included) becomes a function (`Square_land_near`, one per lambda text). A lambda with a
+//! A lambda argument (`(u, v) -> e`) is its expression where the parameter is called, so
+//! its calls see the caller's build-time values (an unrolled loop's index); a lambda with a
 //! statement body (`(i) -> { … }`, no `return`) called as a statement is its statements, its
-//! parameters renamed with the body's variables.
+//! parameters renamed with the body's variables. (The code multiplies with the calls: a
+//! method too large for the JVM is split by the author into functions.)
 //!
 //! Parameters have no defaults; their types (and the result's) serve the passes before this
 //! one (a `Hop hop` parameter's `hop.near(…)` resolves to `Hop`'s method) and go with the
@@ -203,8 +202,6 @@ pub fn run(program: &mut Program) -> Vec<Error> {
         caller: main,
         depth: 0,
         errors: Vec::new(),
-        lifted: Vec::new(),
-        lifted_names: HashMap::new(),
         booleans: HashSet::new(),
     };
     let list = std::mem::take(&mut program.statements);
@@ -217,7 +214,6 @@ pub fn run(program: &mut Program) -> Vec<Error> {
             out.extend(x.in_list(s));
         }
     }
-    out.append(&mut x.lifted);
     program.statements = out;
     errors.extend(x.errors);
     // Any other use of a block function is an error; the declarations go.
@@ -451,9 +447,6 @@ struct Expand<'a> {
     caller: Caller,
     depth: usize,
     errors: Vec<Error>,
-    /// Functions made of lambda arguments, and their names by the lambda's text.
-    lifted: Vec<Stmt>,
-    lifted_names: HashMap<String, String>,
     /// Locals holding a boolean result of a lifted call.
     booleans: HashSet<String>,
 }
@@ -760,14 +753,6 @@ impl Expand<'_> {
                     return None;
                 }
                 subst.insert(p.clone(), a.clone());
-            } else if let Some(f) = self.lift_lambda(name, p, a) {
-                subst.insert(
-                    p.clone(),
-                    Expr {
-                        kind: ExprKind::Ident(f),
-                        span: a.span,
-                    },
-                );
             } else if simple(a) || matches!(a.kind, ExprKind::Lambda(_)) {
                 // (a lambda: its body where it is called)
                 subst.insert(p.clone(), a.clone());
@@ -806,7 +791,6 @@ impl Expand<'_> {
         let never_null: HashSet<String> = self
             .functions
             .iter()
-            .chain(self.lifted_names.values())
             .filter(|f| !self.caller.locals.contains(*f))
             .cloned()
             .collect();
@@ -831,88 +815,6 @@ impl Expand<'_> {
             }),
             span,
         })
-    }
-}
-
-/// Lambda arguments made functions.
-impl Expand<'_> {
-    /// A lambda given for parameter `p` of `f` whose body calls block functions (expanded at
-    /// each call, it would multiply the code), and reads no local of the caller: the name of a
-    /// function made of it (one per lambda text).
-    fn lift_lambda(&mut self, f: &str, p: &str, a: &Expr) -> Option<String> {
-        let (params, body) = lambda(a)?;
-        if !self.calls_block(body)
-            || Names::of_expr(body)
-                .0
-                .keys()
-                .any(|n| !params.contains(&n.as_str()) && self.caller.locals.contains(n))
-        {
-            return None;
-        }
-        let key = crate::print::print_expr(a, &crate::print::PrintOptions::default()).ok()?;
-        if let Some(n) = self.lifted_names.get(&key) {
-            return Some(n.clone());
-        }
-        let base = format!("{f}_{p}");
-        let used: HashSet<&String> = self.lifted_names.values().collect();
-        let name = (1..)
-            .map(|k| {
-                if k == 1 {
-                    base.clone()
-                } else {
-                    format!("{base}{k}")
-                }
-            })
-            .find(|c| {
-                !self.top.contains(c) && !used.contains(c) && !self.caller.names.contains_key(c)
-            })
-            .expect("a free name");
-        let ExprKind::Lambda(l) = &a.kind else {
-            unreachable!("a lambda")
-        };
-        let span = a.span;
-        // A call of a block function without a result is a statement; anything else returned.
-        let statement = matches!(&body.kind, ExprKind::Call { callee, .. }
-            if matches!(&callee.kind, ExprKind::Ident(n) if self.fns.get(n).is_some_and(|b| !b.result)));
-        let kind = if statement {
-            StmtKind::Expr(body.clone())
-        } else {
-            StmtKind::Return(ReturnStmt {
-                optional: false,
-                value: Some(body.clone()),
-            })
-        };
-        let mut s = Stmt {
-            kind: StmtKind::Function(Box::new(FunctionDecl {
-                annotations: Vec::new(),
-                name: Ident {
-                    name: name.clone(),
-                    span,
-                },
-                type_params: Vec::new(),
-                params: l
-                    .params
-                    .iter()
-                    .map(|q| Param {
-                        ty: q.ty.clone(),
-                        reference: None,
-                        name: q.name.clone(),
-                        default: None,
-                        span: q.name.span,
-                    })
-                    .collect(),
-                ret: None,
-                body: Block {
-                    statements: vec![Stmt { kind, span }],
-                    span,
-                },
-            })),
-            span,
-        };
-        self.lifted_names.insert(key, name.clone());
-        self.top_stmt(&mut s);
-        self.lifted.push(s);
-        Some(name)
     }
 }
 
