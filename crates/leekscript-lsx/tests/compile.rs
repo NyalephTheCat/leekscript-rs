@@ -3857,3 +3857,87 @@ return [A[k], B[k + 1], count(A) + count(B)]
         );
     }
 }
+
+#[test]
+fn statement_lambdas_and_block_calls_in_assignments() {
+    // A lambda argument with a statement body is its statements where it is called, its
+    // parameters renamed with the body's variables. A block function changing nothing but its
+    // own variables may be called on the right of `place op= …` (the place a variable or
+    // `a[k]`); one writing elsewhere may not. A lambda reading a variable of an expanded body
+    // stays where it is (it does not become a function).
+    let src = r#"
+global G = [0]
+@inline function twice(x) {
+	var s = x + x
+	return s
+}
+@inline function bump(x) {
+	G[0] += x
+	return G[0]
+}
+@inline function onPair(odd, f) {
+	if (odd) {
+		for (var i in unroll([1, 3])) f(i)
+	} else {
+		for (var i in unroll([0, 2])) f(i)
+	}
+}
+@inline function fill(a, odd) {
+	onPair(odd, (i) -> {
+		var s = i * 10
+		a[i] = s + odd
+	})
+}
+@inline function add(a, odd) {
+	var t = odd + 1
+	onPair(odd, (i) -> { a[i] += twice(t) })
+}
+@inline function howMany(xs, test) {
+	var n = 0
+	for (var x in xs) if (test(x)) n++
+	return n
+}
+@inline function above(xs, lim) {
+	var l2 = lim
+	var r = howMany(xs, (x) -> twice(x) > l2)
+	return r
+}
+function main(one) {
+	var a = [0, 0, 0, 0]
+	fill(a, one)
+	fill(a, 1 - one)
+	var b = [1, 1, 1, 1]
+	var k = one + 1
+	b[k] |= twice(4)
+	b[0] = twice(k) + 1
+	add(b, 1 - one)
+	var c = above([1, 2, 3], 3 * one)
+	return [a, b, c]
+}
+return main(count([0]))
+"#;
+    let c = runs_to(
+        &[("main.lsx", src)],
+        &CompileOptions::default(),
+        "[[0, 11, 20, 31], [7, 1, 11, 1], 2]",
+    );
+    let t = &c.outputs[0].text;
+    assert!(!t.contains("->") && !t.contains("function howMany"), "{t}");
+
+    let bad = r#"
+global G = [0]
+@inline function bump(x) {
+	G[0] += x
+	return G[0]
+}
+var b = [1]
+b[0] += bump(2)
+return b
+"#;
+    let c = build(&[("main.lsx", bad)], &CompileOptions::default());
+    let errors: Vec<String> = c.errors.iter().map(|e| e.message.clone()).collect();
+    assert!(
+        errors.iter().any(|e| e.contains("inside an assignment")),
+        "{errors:?}"
+    );
+}

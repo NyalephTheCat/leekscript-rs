@@ -27,12 +27,17 @@
 //! the right side of `&&` / `||` / `??` and the branches of `?:` run only when evaluated
 //! (`var t = a; if (!t) { … t = b }`), a `while` condition is re-evaluated at the top of
 //! `while (true) { …; if (!c) break; … }`, and `return a || b` of booleans is `if (a) return
-//! true; …; return b`. Not in `do … while` or `for` conditions, nor inside an assignment.
+//! true; …; return b`. Not in `do … while` or `for` conditions. In an assignment
+//! `place op= e` only when the place is a variable or `a[k]` (`k` a variable or a literal) and
+//! `e` is calm: its calls are of `@inline` functions that assign only variables they declare
+//! (so running them before the place is read changes nothing).
 //!
 //! A lambda argument (`(u, v) -> e`) is its expression where the parameter is called; one
 //! whose expression calls block functions (expanded at each call, it would multiply the
-//! code) and reads none of the caller's variables becomes a function (`Square_land_near`, one
-//! per lambda text).
+//! code) and reads none of the caller's variables (those of the bodies expanded into it
+//! included) becomes a function (`Square_land_near`, one per lambda text). A lambda with a
+//! statement body (`(i) -> { … }`, no `return`) called as a statement is its statements, its
+//! parameters renamed with the body's variables.
 //!
 //! Parameters have no defaults; their types (and the result's) serve the passes before this
 //! one (a `Hop hop` parameter's `hop.near(…)` resolves to `Hop`'s method) and go with the
@@ -189,8 +194,10 @@ pub fn run(program: &mut Program) -> Vec<Error> {
             _ => None,
         })
         .collect();
+    let calm = calm_functions(program);
     let mut x = Expand {
         fns: &fns,
+        calm: &calm,
         top: &top,
         functions: &functions,
         caller: main,
@@ -229,6 +236,87 @@ pub fn run(program: &mut Program) -> Vec<Error> {
     errors
 }
 
+/// The `@inline` functions that change nothing but their own variables: they assign only
+/// variables they declare (not elements or fields), and call only such functions.
+fn calm_functions(program: &Program) -> HashSet<String> {
+    let inline: Vec<&FunctionDecl> = program
+        .statements
+        .iter()
+        .filter_map(|s| match &s.kind {
+            StmtKind::Function(f) if f.annotations.iter().any(|a| a.name.name == "inline") => {
+                Some(&**f)
+            }
+            _ => None,
+        })
+        .collect();
+    let mut calm: HashSet<String> = inline.iter().map(|f| f.name.name.clone()).collect();
+    loop {
+        let before = calm.len();
+        for f in &inline {
+            let mut locals = HashSet::new();
+            let mut body = f.body.clone();
+            walk_block(&mut Decls(&mut locals), &mut body);
+            for p in &f.params {
+                locals.remove(&p.name.name);
+            }
+            if !calm_block(&f.body, &locals, &calm) {
+                calm.remove(&f.name.name);
+            }
+        }
+        if calm.len() == before {
+            return calm;
+        }
+    }
+}
+
+/// Whether `e` changes nothing but the variables `locals`, calling only `calm` functions.
+fn calm_expr(e: &Expr, locals: &HashSet<String>, calm: &HashSet<String>) -> bool {
+    !crate::query::any_expr(e, |x| {
+        if let Some(w) = written(x) {
+            return !matches!(root(w), Some((n, true)) if locals.contains(n));
+        }
+        match &x.kind {
+            ExprKind::Call { callee, .. } => {
+                !matches!(&callee.kind, ExprKind::Ident(n) if calm.contains(n))
+            }
+            ExprKind::Unary {
+                op: UnaryOp::New, ..
+            }
+            | ExprKind::Lambda(_)
+            | ExprKind::Function(_) => true,
+            _ => false,
+        }
+    })
+}
+
+fn calm_block(b: &Block, locals: &HashSet<String>, calm: &HashSet<String>) -> bool {
+    struct V<'a> {
+        locals: &'a HashSet<String>,
+        calm: &'a HashSet<String>,
+        ok: bool,
+    }
+    impl VisitMut for V<'_> {
+        fn visit_stmt(&mut self, s: &mut Stmt) {
+            if matches!(s.kind, StmtKind::Function(_) | StmtKind::Class(_)) {
+                self.ok = false;
+                return;
+            }
+            walk_stmt(self, s);
+        }
+        fn visit_expr(&mut self, e: &mut Expr) {
+            // (the whole expression at once: `calm_expr` looks inside it)
+            self.ok &= calm_expr(e, self.locals, self.calm);
+        }
+    }
+    let mut v = V {
+        locals,
+        calm,
+        ok: true,
+    };
+    walk_block(&mut v, &mut b.clone());
+    v.ok
+}
+
 /// Validity of a body, its variables and the parameters it assigns.
 #[derive(Default)]
 struct Check {
@@ -246,6 +334,19 @@ impl Check {
         if self.bad.is_none() {
             self.bad = Some((what, span));
         }
+    }
+}
+
+/// A variable, or `a[k]` with `a` a variable and `k` a variable or a literal.
+fn stable_place(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Ident(_) => true,
+        ExprKind::Paren(x) => stable_place(x),
+        ExprKind::Index { target, index, .. } => {
+            matches!(target.kind, ExprKind::Ident(_))
+                && matches!(index.kind, ExprKind::Ident(_) | ExprKind::Number(_))
+        }
+        _ => false,
     }
 }
 
@@ -278,6 +379,15 @@ impl VisitMut for Check {
     }
 
     fn visit_expr(&mut self, e: &mut Expr) {
+        // (a lambda's parameters are the body's variables, renamed with them)
+        if let ExprKind::Lambda(l) = &e.kind {
+            self.locals
+                .extend(l.params.iter().map(|p| p.name.name.clone()));
+        }
+        if let ExprKind::Function(f) = &e.kind {
+            self.locals
+                .extend(f.params.iter().map(|p| p.name.name.clone()));
+        }
         match &e.kind {
             ExprKind::Lambda(_) | ExprKind::Function(_) => {
                 self.lambda += 1;
@@ -333,6 +443,8 @@ impl VisitMut for Decls<'_> {
 
 struct Expand<'a> {
     fns: &'a HashMap<String, BlockFn>,
+    /// `@inline` functions that change nothing outside their own variables.
+    calm: &'a HashSet<String>,
     top: &'a HashSet<String>,
     /// Top-level functions (never null).
     functions: &'a HashSet<String>,
@@ -629,9 +741,11 @@ impl Expand<'_> {
                     .find(|c| !taken(c, &self.caller) && !f.locals.contains(c))
                     .expect("a free name");
                 self.caller.names.insert(fresh.clone(), 1);
+                self.caller.locals.insert(fresh.clone());
                 renames.insert(l.clone(), fresh);
             } else {
                 self.caller.names.insert(l.clone(), 1);
+                self.caller.locals.insert(l.clone());
             }
         }
         let mut stmts = Vec::new();
@@ -654,7 +768,7 @@ impl Expand<'_> {
                         span: a.span,
                     },
                 );
-            } else if simple(a) || lambda(a).is_some() {
+            } else if simple(a) || matches!(a.kind, ExprKind::Lambda(_)) {
                 // (a lambda: its body where it is called)
                 subst.insert(p.clone(), a.clone());
             } else {
@@ -663,6 +777,7 @@ impl Expand<'_> {
                     .find(|c| !taken(c, &self.caller) && !f.locals.contains(c))
                     .expect("a free name");
                 self.caller.names.insert(fresh.clone(), 1);
+                self.caller.locals.insert(fresh.clone());
                 stmts.push(Stmt {
                     kind: StmtKind::Var(VarDecl {
                         annotations: Vec::new(),
@@ -845,6 +960,33 @@ impl Expand<'_> {
         let stmt = |kind| Stmt { kind, span };
         let mut pre = Vec::new();
         match &s.kind {
+            // `place op= e`, the place a variable or `a[k]` (k a variable or a literal), e
+            // changing nothing but its own variables: its calls run before the place is read.
+            StmtKind::Expr(Expr {
+                kind:
+                    ExprKind::Binary {
+                        op,
+                        left,
+                        right,
+                        ..
+                    },
+                ..
+            }) if op.is_assignment()
+                && self.calls_block(right)
+                && stable_place(left)
+                && calm_expr(right, &HashSet::new(), self.calm) =>
+            {
+                let r = self.lift(right, false, &mut pre)?;
+                let mut e = s.clone();
+                if let StmtKind::Expr(Expr {
+                    kind: ExprKind::Binary { right, .. },
+                    ..
+                }) = &mut e.kind
+                {
+                    **right = r;
+                }
+                pre.push(e);
+            }
             StmtKind::Expr(e) if self.calls_block(e) => {
                 let e = self.lift(e, false, &mut pre)?;
                 // (a bare result is not needed)
@@ -1448,8 +1590,79 @@ fn reduce(l: &Expr, args: &[Expr]) -> Option<Expr> {
     Some(body)
 }
 
+/// `l(args);` for a lambda `l` with a statement body (no `return`): its statements, the
+/// arguments for its parameters (`None` when an argument that is not simple would be
+/// evaluated other than once).
+fn reduce_statement(l: &Expr, args: &[Expr]) -> Option<Stmt> {
+    let ExprKind::Lambda(l) = &l.kind else {
+        return None;
+    };
+    let LambdaBody::Block(b) = &l.body else {
+        return None;
+    };
+    let mut returns = false;
+    let mut body = b.clone();
+    struct R<'a>(&'a mut bool);
+    impl VisitMut for R<'_> {
+        fn visit_stmt(&mut self, s: &mut Stmt) {
+            *self.0 |= matches!(s.kind, StmtKind::Return(_));
+            walk_stmt(self, s);
+        }
+        fn visit_expr(&mut self, _: &mut Expr) {}
+    }
+    walk_block(&mut R(&mut returns), &mut body);
+    if returns || l.params.len() != args.len() {
+        return None;
+    }
+    let mut names = Names::default();
+    walk_block(&mut names, &mut body);
+    if l
+        .params
+        .iter()
+        .zip(args)
+        .any(|(p, a)| !simple(a) && names.count(&p.name.name) != 1)
+    {
+        return None;
+    }
+    let subst: HashMap<String, Expr> = l
+        .params
+        .iter()
+        .map(|p| p.name.name.clone())
+        .zip(args.iter().cloned())
+        .collect();
+    let mut sub = Subst {
+        subst: &subst,
+        renames: &HashMap::new(),
+        never_null: &HashSet::new(),
+    };
+    walk_block(&mut sub, &mut body);
+    let span = body.span;
+    Some(Stmt {
+        kind: StmtKind::Block(body),
+        span,
+    })
+}
+
 impl VisitMut for Subst<'_> {
     fn visit_stmt(&mut self, s: &mut Stmt) {
+        // A lambda argument with a statement body, called as a statement: its statements.
+        if let StmtKind::Expr(Expr {
+            kind: ExprKind::Call { callee, args },
+            ..
+        }) = &mut s.kind
+            && let ExprKind::Ident(p) = &callee.kind
+            && let Some(l) = self.subst.get(p)
+            && matches!(&l.kind, ExprKind::Lambda(x) if matches!(x.body, LambdaBody::Block(_)))
+        {
+            let l = l.clone();
+            for a in args.iter_mut() {
+                self.visit_expr(a);
+            }
+            if let Some(b) = reduce_statement(&l, args) {
+                *s = b;
+                return;
+            }
+        }
         match &mut s.kind {
             StmtKind::Var(d) => d.items.iter_mut().for_each(|i| self.ident(&mut i.name)),
             StmtKind::For(f) => self.ident(&mut f.binding.name),
@@ -1477,6 +1690,11 @@ impl VisitMut for Subst<'_> {
                 *e = body;
                 return;
             }
+        }
+        match &mut e.kind {
+            ExprKind::Lambda(l) => l.params.iter_mut().for_each(|p| self.ident(&mut p.name)),
+            ExprKind::Function(f) => f.params.iter_mut().for_each(|p| self.ident(&mut p.name)),
+            _ => {}
         }
         if let ExprKind::Ident(n) = &e.kind {
             if let Some(a) = self.subst.get(n) {
