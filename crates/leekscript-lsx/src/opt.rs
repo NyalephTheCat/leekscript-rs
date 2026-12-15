@@ -58,6 +58,8 @@ pub struct Stats {
     pub specialised: usize,
     /// Untyped locals given their inferred types ([`crate::types`]).
     pub typed: usize,
+    /// Idioms rewritten ([`crate::patterns`]).
+    pub patterns: usize,
     /// Constants propagated and expressions folded ([`crate::fold`]).
     pub folded: usize,
     /// Integer products by powers of two made shifts.
@@ -118,6 +120,8 @@ pub fn optimize(program: &mut Program, source: &str, version: Version, strict: b
     stats.tuples = crate::tuples::run(program);
     // Inlining has exposed constant arguments.
     stats.folded = crate::fold::run(program);
+    let a = analyze_program(program, source, version.number(), strict);
+    stats.patterns = crate::patterns::run(program, &a, version.number() >= 5);
     // Arrays indexed by literals only (unrolled loops) become variables, then fold again.
     let a = analyze_program(program, source, version.number(), strict);
     stats.scalars = crate::scalars::run(program, &a, strict);

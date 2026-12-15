@@ -53,6 +53,7 @@ pub mod modules;
 pub mod normalize;
 pub mod operators;
 pub mod opt;
+pub mod patterns;
 pub mod print;
 pub mod profile;
 pub mod properties;

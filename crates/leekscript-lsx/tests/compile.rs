@@ -2918,3 +2918,48 @@ return [p.get(), q.get(), m == ((1L << 70) | 7), n, u.x, w.x, i]
         );
     }
 }
+
+#[test]
+fn push_loops_become_fill() {
+    let src = r#"
+var a = []
+for (var i = 0; i < 300; i++) push(a, -1)
+var b = []
+for (var i = 0; i < 4; ++i) { b += "x" }
+var c = []
+for (var i = 0; i < 3; i++) push(c, [])
+var d = [7]
+for (var i = 0; i < 3; i++) push(d, 0)
+push(c[0], 1)
+return [count(a), a[299], b, c, d]
+"#;
+    let expected = r#"[300, -1, ["x", "x", "x", "x"], [[1], [], []], [7, 0, 0, 0]]"#;
+    let plain = runs_to(
+        &[("main.lsx", src)],
+        &CompileOptions {
+            optimize: false,
+            ..CompileOptions::default()
+        },
+        expected,
+    );
+    let c = runs_to(&[("main.lsx", src)], &CompileOptions::default(), expected);
+    for (o, p) in c.outputs.iter().zip(&plain.outputs) {
+        assert_eq!(o.stats.patterns, 2, "{}", o.text);
+        assert!(
+            o.text.contains("fill(a, -1, 300);") && o.text.contains("push(c, [])") && o.text.contains("push(d, 0)"),
+            "{}",
+            o.text
+        );
+        let ops = |t: &str| {
+            run(
+                t,
+                &RunOptions {
+                    version: o.version,
+                    ..RunOptions::default()
+                },
+            )
+            .ops
+        };
+        assert!(ops(&o.text) + 1000 < ops(&p.text), "{} vs {}", ops(&o.text), ops(&p.text));
+    }
+}
