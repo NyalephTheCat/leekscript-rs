@@ -1452,7 +1452,32 @@ impl<'a> Lowerer<'a> {
         ) {
             return strip_content(conv_of(target));
         }
-        self.store_conv(target, &self.an.type_of(e))
+        let vt = self.an.type_of(e);
+        // The reference checks the content of a value whose static type is exactly `any`
+        // (`JavaWriter.contentCheckCode`); a ternary or `??` mixing `any` with another type is a
+        // compound type there (`any | Array<integer>`, `any | null`): not checked (oracle).
+        if vt.is_any() && !self.exactly_any(x) {
+            return strip_content(conv_of(target));
+        }
+        self.store_conv(target, &vt)
+    }
+
+    /// Whether the reference types `e` as exactly `any` (not a compound type containing it):
+    /// `Type.compound` keeps `any | T` apart from `any` for a ternary's branches and for `??`.
+    fn exactly_any(&self, e: &ast::Expr) -> bool {
+        match &e.kind {
+            ExprKind::Paren(x) => self.exactly_any(x),
+            ExprKind::Ternary {
+                then, otherwise, ..
+            } => self.exactly_any(then) && self.exactly_any(otherwise),
+            ExprKind::Binary {
+                op: ast::BinaryOp::Coalesce,
+                left,
+                right,
+                ..
+            } => self.exactly_any(left) && self.exactly_any(right),
+            _ => self.an.type_of(e).is_any(),
+        }
     }
 
     /// The slot conversion for a value of static type `vt` stored into `target`.
