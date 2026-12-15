@@ -177,6 +177,9 @@ enum LsxCommand {
         /// Print the outputs' warnings too.
         #[arg(long)]
         warnings: bool,
+        /// Grammar of the sources (default: 5 for `.lsx` files, 4 for others).
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(4..=5))]
+        source: Option<u32>,
     },
 }
 
@@ -257,8 +260,10 @@ fn main() -> ExitCode {
                     features,
                     manifest,
                     warnings,
+                    source,
                 },
         } => lsx::build(&lsx::BuildArgs {
+            source,
             file,
             out_dir: output,
             targets,

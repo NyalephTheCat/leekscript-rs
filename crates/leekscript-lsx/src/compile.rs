@@ -19,6 +19,10 @@ use crate::{comptime, define, inline, lower};
 /// Options of [`compile`].
 #[derive(Debug, Clone)]
 pub struct CompileOptions {
+    /// Grammar of the sources: 5 for lsx files (the default), 4 for plain LeekScript 4 code
+    /// compiled as it is (its operator precedences and `return` rule kept). A `// @version`
+    /// pragma in the root file overrides it.
+    pub source: Version,
     /// Versions to emit (each gets its own output).
     pub targets: Vec<Version>,
     /// Values given to `@define` globals, as LeekScript literals (`"true"`, `"3"`, `"'x'"`),
@@ -32,6 +36,7 @@ pub struct CompileOptions {
 impl Default for CompileOptions {
     fn default() -> Self {
         Self {
+            source: Version::V5,
             targets: vec![Version::V4, Version::V5],
             defines: BTreeMap::new(),
             features: Vec::new(),
@@ -140,7 +145,7 @@ pub fn compile(
 ) -> Compiled {
     let parse_options = ParseOptions {
         lsx: true,
-        ..ParseOptions::new(Version::V5)
+        ..ParseOptions::new(options.source)
     };
     let parsed = parse_with_includes(root_name, root, &parse_options, resolver);
     let sources = parsed.sources;

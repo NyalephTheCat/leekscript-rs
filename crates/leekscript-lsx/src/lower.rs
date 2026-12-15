@@ -37,43 +37,200 @@ pub fn to_v4(program: &mut Program) -> Vec<Error> {
 /// Rewrites the free calls of library functions v5 removed into their v5 form; returns the
 /// calls that have none.
 pub fn to_v5(program: &mut Program) -> Vec<Error> {
-    let mut user: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Names declared at the top level shadow library functions everywhere.
+    let mut top = std::collections::HashSet::new();
     for s in &program.statements {
         match &s.kind {
             StmtKind::Function(f) => {
-                user.insert(f.name.name.clone());
+                top.insert(f.name.name.clone());
             }
-            StmtKind::Global(g) => user.extend(g.items.iter().map(|i| i.name.name.clone())),
             StmtKind::Class(c) => {
-                user.insert(c.name.name.clone());
+                top.insert(c.name.name.clone());
             }
+            StmtKind::Global(g) => top.extend(g.items.iter().map(|i| i.name.name.clone())),
+            StmtKind::Var(v) => top.extend(v.items.iter().map(|i| i.name.name.clone())),
             _ => {}
         }
     }
     let mut l = Stdlib5 {
-        user,
+        scopes: vec![top],
+        classes: Vec::new(),
+        members: Vec::new(),
         errors: Vec::new(),
     };
     walk_program(&mut l, program);
     l.errors
 }
 
+/// Every local name a function body declares (parameters, variables, loop variables, nested
+/// lambdas' parameters): a conservative scope for the body.
+#[derive(Default)]
+struct Declared(std::collections::HashSet<String>);
+
+impl VisitMut for Declared {
+    fn visit_stmt(&mut self, s: &mut Stmt) {
+        match &s.kind {
+            StmtKind::Var(v) => self.0.extend(v.items.iter().map(|i| i.name.name.clone())),
+            StmtKind::For(f) => {
+                self.0.insert(f.binding.name.name.clone());
+            }
+            StmtKind::ForIn(f) => {
+                self.0.insert(f.value.name.name.clone());
+                if let Some(k) = &f.key {
+                    self.0.insert(k.name.name.clone());
+                }
+            }
+            _ => {}
+        }
+        walk_stmt(self, s);
+    }
+
+    fn visit_param(&mut self, p: &mut Param) {
+        self.0.insert(p.name.name.clone());
+        crate::visit::walk_param(self, p);
+    }
+
+    fn visit_expr(&mut self, e: &mut Expr) {
+        if let ExprKind::Lambda(l) = &e.kind {
+            self.0.extend(l.params.iter().map(|p| p.name.name.clone()));
+        }
+        walk_expr(self, e);
+    }
+}
+
+fn locals_of(params: &mut [Param], body: &mut Block) -> std::collections::HashSet<String> {
+    let mut d = Declared::default();
+    for p in params.iter_mut() {
+        d.visit_param(p);
+    }
+    d.visit_block(body);
+    d.0
+}
+
+/// Class members by name: `None` for a field (any call shadows), else the arities
+/// (min, max parameters) of the methods of that name (methods are found by name and arity).
+type Members = std::collections::HashMap<String, Option<Vec<(usize, usize)>>>;
+
+fn add_member(m: &mut Members, member: &MemberKind) {
+    match member {
+        MemberKind::Field { name, .. } => {
+            m.insert(name.name.clone(), None);
+        }
+        MemberKind::Method { name, params, .. } => {
+            let max = params.len();
+            let min = params.iter().filter(|p| p.default.is_none()).count();
+            match m
+                .entry(name.name.clone())
+                .or_insert_with(|| Some(Vec::new()))
+            {
+                Some(v) => v.push((min, max)),
+                None => {}
+            }
+        }
+        MemberKind::Constructor { .. } => {}
+    }
+}
+
+fn member_shadows(m: &Members, name: &str, args: usize) -> bool {
+    match m.get(name) {
+        None => false,
+        Some(None) => true,
+        Some(Some(arities)) => arities.iter().any(|&(lo, hi)| lo <= args && args <= hi),
+    }
+}
+
 struct Stdlib5 {
-    /// Top-level names the program declares (they shadow library functions).
-    user: std::collections::HashSet<String>,
+    /// Names in scope that shadow library functions: top level, then members and locals.
+    scopes: Vec<std::collections::HashSet<String>>,
+    /// Members of the classes being visited: (static, instance) members.
+    classes: Vec<(Members, Members)>,
+    /// Members visible in the member being visited.
+    members: Vec<Members>,
     errors: Vec<Error>,
 }
 
 impl VisitMut for Stdlib5 {
+    fn visit_stmt(&mut self, s: &mut Stmt) {
+        match &mut s.kind {
+            StmtKind::Function(f) => {
+                let scope = locals_of(&mut f.params, &mut f.body);
+                self.scopes.push(scope);
+                walk_stmt(self, s);
+                self.scopes.pop();
+            }
+            StmtKind::Class(c) => {
+                // Members are called implicitly inside their class: static members everywhere
+                // in it, instance members in instance methods and constructors (syntax spec
+                // §7.3).
+                let (mut st, mut inst) = (Members::new(), Members::new());
+                for m in &c.members {
+                    if m.static_span.is_some() {
+                        add_member(&mut st, &m.kind);
+                    } else {
+                        add_member(&mut inst, &m.kind);
+                    }
+                }
+                self.classes.push((st, inst));
+                walk_stmt(self, s);
+                self.classes.pop();
+            }
+            _ => walk_stmt(self, s),
+        }
+    }
+
+    fn visit_member(&mut self, m: &mut ClassMember) {
+        let scope = match &mut m.kind {
+            MemberKind::Method { params, body, .. } | MemberKind::Constructor { params, body } => {
+                locals_of(params, body)
+            }
+            MemberKind::Field { .. } => std::collections::HashSet::new(),
+        };
+        let mut visible = Members::new();
+        if let Some((st, inst)) = self.classes.last() {
+            visible.extend(st.iter().map(|(k, v)| (k.clone(), v.clone())));
+            if m.static_span.is_none() {
+                for (k, v) in inst {
+                    match (visible.get_mut(k), v) {
+                        (Some(Some(a)), Some(b)) => a.extend(b.iter().copied()),
+                        _ => {
+                            visible.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            }
+        }
+        self.scopes.push(scope);
+        self.members.push(visible);
+        walk_member(self, m);
+        self.members.pop();
+        self.scopes.pop();
+    }
+
     fn visit_expr(&mut self, e: &mut Expr) {
+        let scope = match &mut e.kind {
+            ExprKind::Function(f) => Some(locals_of(&mut f.params, &mut f.body)),
+            _ => None,
+        };
+        let pushed = scope.is_some();
+        if let Some(sc) = scope {
+            self.scopes.push(sc);
+        }
         walk_expr(self, e);
-        let ExprKind::Call { callee, .. } = &mut e.kind else {
+        if pushed {
+            self.scopes.pop();
+        }
+        let ExprKind::Call { callee, args } = &mut e.kind else {
             return;
         };
         let ExprKind::Ident(name) = &callee.kind else {
             return;
         };
-        if self.user.contains(name) {
+        if self.scopes.iter().any(|s| s.contains(name))
+            || self
+                .members
+                .last()
+                .is_some_and(|m| member_shadows(m, name, args.len()))
+        {
             return;
         }
         use leekscript_runtime::stdlib::{Lookup, lookup};

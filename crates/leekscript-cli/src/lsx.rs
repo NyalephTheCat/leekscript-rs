@@ -19,6 +19,7 @@ pub struct BuildArgs {
     pub features: Vec<String>,
     pub manifest: Option<PathBuf>,
     pub warnings: bool,
+    pub source: Option<u32>,
 }
 
 /// Compiles, writes `<stem>.v<N>.leek` and `<stem>.v<N>.map.json` per target, then checks
@@ -43,7 +44,15 @@ pub fn build(args: &BuildArgs) -> Result<ExitCode, String> {
             .map(|n| Version::from_number(*n).ok_or(format!("unknown version {n}")))
             .collect::<Result<_, _>>()?
     };
+    // `.lsx` files use the v5 grammar; other files are plain LeekScript 4 by default.
+    let lsx_file = args.file.extension().is_some_and(|e| e == "lsx");
+    let source = args
+        .source
+        .or(if lsx_file { None } else { Some(4) })
+        .and_then(Version::from_number)
+        .unwrap_or(Version::V5);
     let options = CompileOptions {
+        source,
         targets,
         defines,
         features: args.features.clone(),
