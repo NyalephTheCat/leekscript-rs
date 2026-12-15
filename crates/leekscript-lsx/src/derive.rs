@@ -357,7 +357,7 @@ fn record_constructor(program: &Program, class: &str) -> Option<String> {
 }
 
 /// Gives generated nodes the class name's range (errors point at the class).
-struct Respan(Span);
+pub(crate) struct Respan(pub(crate) Span);
 
 impl VisitMut for Respan {
     fn visit_expr(&mut self, e: &mut Expr) {

@@ -2747,3 +2747,96 @@ return [h.bits.size(), rest.size()]
     let v4 = &c.outputs[0].text;
     assert!(!v4.contains("new (") && !v4.contains("UNUSED"), "{v4}");
 }
+
+#[test]
+fn properties() {
+    let src = r#"
+class Unit {
+	integer life = 100
+	integer maxLife = 150
+	set life(integer v) { life = v < 0 ? 0 : v > maxLife ? maxLife : v }
+	get boolean alive() { return life > 0 }
+	static get integer LIMIT() { return 8 }
+	@packed("pos", 10) integer cell = 306
+	@packed("pos", 6) integer mp = 3
+	heal(integer n) { life += n }
+	boolean full() { return life == maxLife && alive }
+}
+@value class Pos {
+	@packed("v", 6) integer x
+	@packed("v", 6) integer y
+	integer sum() { return x + y }
+}
+var u = new Unit()
+u.life -= 30
+var a = u.life
+u.heal(500)
+var b = u.full()
+u.life = -5
+var c = [u.alive, u.life]
+u.mp = 4
+u.cell += 1
+u.mp++
+Pos p = new Pos(0)
+p.x = 5
+p.y = 9
+p.y += 1
+return [a, b, c, Unit.LIMIT, u.cell, u.mp, u.pos, p.x, p.y, p.sum(), p]
+"#;
+    let c = runs_to(
+        &[("main.lsx", src)],
+        &CompileOptions::default(),
+        "[70, true, [false, 0], 8, 307, 5, 5427, 5, 10, 15, 645]",
+    );
+    let v4 = &c.outputs[0].text;
+    // Packed: one storage field, pre-negated masks; the @value class is an integer.
+    assert!(v4.contains("integer pos = 3378;"), "{v4}");
+    assert!(
+        v4.contains("this.pos = (this.pos & -64513) | (v << 10);"),
+        "{v4}"
+    );
+    assert!(
+        v4.contains("integer p = (0);") && v4.contains("p = (p & -64) | 5;"),
+        "{v4}"
+    );
+}
+
+#[test]
+fn property_errors() {
+    let cases = [
+        (
+            "class A { get integer x() { return 1 } }\nvar a = new A()\na.x = 2\nreturn 1",
+            "no setter",
+        ),
+        (
+            "class A { integer y\n set x(v) { y = v } }\nvar a = new A()\nreturn a.x",
+            "no getter",
+        ),
+        (
+            "class A { integer x\n set x(v) { x = v } }\nvar a = new A()\nreturn a.x = 3",
+            "is a statement",
+        ),
+        (
+            "class A { get x(v) { return 1 } }\nreturn 1",
+            "no parameters",
+        ),
+        ("class A { set x(a, b) { } }\nreturn 1", "one parameter"),
+        (
+            "class A { x() {}\n get x() { return 1 } }\nreturn 1",
+            "both a method and a property",
+        ),
+        (
+            "class A { @packed(\"s\", 40) integer a\n @packed(\"s\", 40) integer b }\nreturn 1",
+            "more than 64 bits",
+        ),
+        (
+            "class A { @packed(\"s\", 4) integer a = 16 }\nreturn 1",
+            "fits",
+        ),
+    ];
+    for (src, want) in cases {
+        let c = build(&[("main.lsx", src)], &CompileOptions::default());
+        let errors: Vec<String> = c.errors.iter().map(|e| e.message.clone()).collect();
+        assert!(errors.iter().any(|e| e.contains(want)), "{src}: {errors:?}");
+    }
+}

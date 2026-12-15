@@ -89,6 +89,32 @@ var both = seen | other         // big_integer both = (seen | other)
 - Untyped locals of the class are declared with the field's type, which matters for big
   integers: v4 computes `|`, `&`, `>>` on them correctly only when they are typed.
 
+## Properties and packed fields
+
+```leekscript
+class Leek {
+	integer life
+	integer maxLife
+	set life(integer v) { life = v < 0 ? 0 : v > maxLife ? maxLife : v }   // `life`: the field
+	get boolean alive() { return life > 0 }
+	@packed("pos", 10) integer cell      // bits 0..9 of the integer field `pos`
+	@packed("pos", 6) integer mp         // bits 10..15
+}
+
+leek.life -= 30         // leek.set_life(leek.life - 30): clamped
+if (leek.alive) …       // inlined: leek.life > 0
+leek.mp = 4             // leek.pos = (leek.pos & -64513) | (4 << 10)
+
+@value class Pos {      // a struct that is one integer
+	@packed("v", 6) integer x
+	@packed("v", 6) integer y
+}
+```
+
+- A property is resolved by the static type of its receiver, like a method.
+- Writing through a setter is a statement: `a = o.p = 3` is refused.
+- Packed values are unsigned and must fit their bits: the setter does not mask them.
+
 ## Enums with fields, Option and Result
 
 ```leekscript

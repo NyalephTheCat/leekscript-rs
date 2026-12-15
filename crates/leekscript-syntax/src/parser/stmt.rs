@@ -44,6 +44,9 @@ pub(crate) const LSX_ANNOTATIONS: &[&str] = &[
     "extension",
     "operator",
     "value",
+    "get",
+    "set",
+    "packed",
 ];
 /// v5 test-framework annotations.
 const TEST_ANNOTATIONS: &[&str] = &["test", "skip", "fails", "before", "after", "bench"];
@@ -1343,6 +1346,22 @@ impl Parser<'_> {
         }
         if self.cur().text == "final" {
             final_span = Some(self.bump().span);
+        }
+        // lsx accessors: `get [Type] name() {…}` / `set name(v) {…}`, kept as a method with
+        // a `get` / `set` annotation spanning the keyword (crate `leekscript-lsx`, properties).
+        if self.lsx
+            && (self.cur().is_ident("get") || self.cur().is_ident("set"))
+            && self.peek(1).kind == TokenKind::Ident
+        {
+            let t = self.bump();
+            annotations.push(Annotation {
+                name: Ident {
+                    name: t.text,
+                    span: t.span,
+                },
+                args: Vec::new(),
+                span: t.span,
+            });
         }
         let Some(kind) = self.parse_plain_member(static_span.is_some())? else {
             return Ok(None);
