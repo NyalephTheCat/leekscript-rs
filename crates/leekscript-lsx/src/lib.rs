@@ -20,6 +20,7 @@ pub mod define;
 pub mod inline;
 pub mod lower;
 pub mod normalize;
+pub mod opt;
 pub mod print;
 pub mod visit;
 

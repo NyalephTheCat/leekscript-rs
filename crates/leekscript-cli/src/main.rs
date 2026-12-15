@@ -177,6 +177,12 @@ enum LsxCommand {
         /// Print the outputs' warnings too.
         #[arg(long)]
         warnings: bool,
+        /// Emit the program as written, without the optimisations (inlining, …).
+        #[arg(long)]
+        no_opt: bool,
+        /// The AI runs in strict mode (the optimiser then keeps every static type).
+        #[arg(long)]
+        strict: bool,
         /// Grammar of the sources (default: 5 for `.lsx` files, 4 for others).
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(4..=5))]
         source: Option<u32>,
@@ -261,9 +267,13 @@ fn main() -> ExitCode {
                     manifest,
                     warnings,
                     source,
+                    no_opt,
+                    strict,
                 },
         } => lsx::build(&lsx::BuildArgs {
             source,
+            no_opt,
+            strict,
             file,
             out_dir: output,
             targets,

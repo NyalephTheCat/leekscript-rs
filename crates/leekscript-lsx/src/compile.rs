@@ -14,7 +14,7 @@ use leekscript_syntax::{IncludeResolver, ParseOptions, SourceMap, Version, parse
 
 use crate::print::{PrintOptions, print_program};
 use crate::visit::{VisitMut, walk_block, walk_member, walk_program, walk_stmt};
-use crate::{comptime, define, inline, lower};
+use crate::{comptime, define, inline, lower, opt};
 
 /// Options of [`compile`].
 #[derive(Debug, Clone)]
@@ -31,6 +31,11 @@ pub struct CompileOptions {
     /// Enabled build features: declarations under `@cfg("name")` are kept only when `name`
     /// is enabled.
     pub features: Vec<String>,
+    /// Optimise the outputs ([`crate::opt`]): fewer operations, same results.
+    pub optimize: bool,
+    /// The outputs run in strict mode (types inferred and checked): the optimiser keeps
+    /// every expression's static type.
+    pub strict: bool,
 }
 
 impl Default for CompileOptions {
@@ -40,6 +45,8 @@ impl Default for CompileOptions {
             targets: vec![Version::V4, Version::V5],
             defines: BTreeMap::new(),
             features: Vec::new(),
+            optimize: true,
+            strict: false,
         }
     }
 }
@@ -72,6 +79,8 @@ pub struct Output {
     /// For each emitted line holding a statement start: (output line, file index, source
     /// line), all 0-based; files are [`Compiled::sources`]'s.
     pub lines: Vec<(u32, u32, u32)>,
+    /// What the optimiser rewrote.
+    pub stats: opt::Stats,
 }
 
 /// The result of [`compile`].
@@ -188,6 +197,11 @@ pub fn compile(
             if !errors.is_empty() {
                 break;
             }
+            let stats = if options.optimize {
+                opt::optimize(&mut tree, sources.text(), version, options.strict)
+            } else {
+                opt::Stats::default()
+            };
             match print_program(&tree, &PrintOptions { version }) {
                 Ok(p) => {
                     let lines = p
@@ -202,6 +216,7 @@ pub fn compile(
                         version,
                         text: p.text,
                         lines,
+                        stats,
                     });
                 }
                 Err(e) => errors.push(Error::new(e.to_string(), Span::default())),

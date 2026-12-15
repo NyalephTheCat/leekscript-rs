@@ -229,11 +229,12 @@ var u = dist(36, 72)
 var keep = twice
 return [u, t, keep(2)]
 "#;
-    let c = runs_to(
-        &[("main.lsx", src)],
-        &CompileOptions::default(),
-        "[2, 6, 4]",
-    );
+    // Without the optimiser, which would inline `twice` and `f` too.
+    let options = CompileOptions {
+        optimize: false,
+        ..CompileOptions::default()
+    };
+    let c = runs_to(&[("main.lsx", src)], &options, "[2, 6, 4]");
     let v4 = &c.outputs[0].text;
     // dist and x/y inlined and removed; twice kept (used as a value, and its call with a
     // complex argument used twice stays a call).
@@ -261,6 +262,7 @@ fn inline_saves_operations() {
             &[("main.lsx", src)],
             &CompileOptions {
                 targets: vec![Version::V4],
+                optimize: false,
                 ..CompileOptions::default()
             },
             "332833500",
@@ -268,4 +270,41 @@ fn inline_saves_operations() {
         run(&c.outputs[0].text, &RunOptions::default()).ops
     };
     assert_eq!(ops(&plain) - ops(&inlined), 1000);
+}
+
+#[test]
+fn optimizer_inlines_getters() {
+    let src = r#"
+class P {
+    integer x
+    constructor(integer x) { this.x = x }
+    integer getX() { return x }
+    real half() { return x / 2 }
+}
+function sum(a, b) { return a + b }
+P p = new P(7)
+integer s = 0
+for (integer i = 0; i < 100; i++) {
+    if (p != null) s = s + sum(p.getX(), i)
+}
+return [s, p.half()]
+"#;
+    let ops = |optimize: bool| {
+        let c = runs_to(
+            &[("main.lsx", src)],
+            &CompileOptions {
+                optimize,
+                ..CompileOptions::default()
+            },
+            "[5650, 3.5]",
+        );
+        (
+            run(&c.outputs[0].text, &RunOptions::default()).ops,
+            c.outputs[0].text.clone(),
+        )
+    };
+    let ((plain, _), (fast, text)) = (ops(false), ops(true));
+    // Per iteration: sum() 1, getX() 1, `!= null` 1, `s = s +` 1; half(): call 1, `/ 2` 3.
+    assert_eq!(plain - fast, 400 + 1 + 3, "{text}");
+    assert!(text.contains("s += p.x + i;"), "{text}");
 }

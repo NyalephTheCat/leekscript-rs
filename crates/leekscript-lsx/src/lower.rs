@@ -119,12 +119,11 @@ fn add_member(m: &mut Members, member: &MemberKind) {
         MemberKind::Method { name, params, .. } => {
             let max = params.len();
             let min = params.iter().filter(|p| p.default.is_none()).count();
-            match m
+            if let Some(v) = m
                 .entry(name.name.clone())
                 .or_insert_with(|| Some(Vec::new()))
             {
-                Some(v) => v.push((min, max)),
-                None => {}
+                v.push((min, max))
             }
         }
         MemberKind::Constructor { .. } => {}

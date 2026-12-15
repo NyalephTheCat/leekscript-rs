@@ -19,6 +19,8 @@ pub struct BuildArgs {
     pub features: Vec<String>,
     pub manifest: Option<PathBuf>,
     pub warnings: bool,
+    pub no_opt: bool,
+    pub strict: bool,
     pub source: Option<u32>,
 }
 
@@ -56,6 +58,8 @@ pub fn build(args: &BuildArgs) -> Result<ExitCode, String> {
         targets,
         defines,
         features: args.features.clone(),
+        optimize: !args.no_opt,
+        strict: args.strict,
     };
     let compiled = compile(
         &name,
@@ -93,7 +97,7 @@ pub fn build(args: &BuildArgs) -> Result<ExitCode, String> {
             &out.text,
             &VmOptions {
                 version: out.version,
-                strict: false,
+                strict: args.strict,
                 manifest: project.manifest.as_ref(),
                 name: &file_name,
             },
@@ -123,10 +127,15 @@ pub fn build(args: &BuildArgs) -> Result<ExitCode, String> {
             }
         }
         failed |= errors > 0;
+        let s = &out.stats;
         println!(
-            "{} ({} lines, {errors} errors, {warnings} warnings)",
+            "{} ({} lines, {errors} errors, {warnings} warnings; optimised: {} calls inlined, {} null tests, {} compound assignments, {} divisions)",
             path.display(),
-            out.text.lines().count()
+            out.text.lines().count(),
+            s.inlined,
+            s.null_tests,
+            s.compound,
+            s.halvings
         );
     }
     Ok(if failed {

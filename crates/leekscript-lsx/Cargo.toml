@@ -12,6 +12,7 @@ categories = ["compilers"]
 
 [dependencies]
 leekscript-syntax = { version = "0.27.0", path = "../leekscript-syntax" }
+leekscript-analysis = { version = "0.27.0", path = "../leekscript-analysis" }
 leekscript-vm = { version = "0.27.0", path = "../leekscript-vm" }
 leekscript-runtime = { version = "0.27.0", path = "../leekscript-runtime" }
 
