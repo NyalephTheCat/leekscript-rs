@@ -262,7 +262,10 @@ fn keeps(op: Option<BinaryOp>, elem: &Type) -> bool {
         (op, elem),
         (Some(Assign), _)
             | (None, Type::Int)
-            | (Some(AddAssign | SubAssign | MulAssign), Type::Int | Type::Real)
+            | (
+                Some(AddAssign | SubAssign | MulAssign),
+                Type::Int | Type::Real
+            )
             | (Some(DivAssign), Type::Real)
             | (
                 Some(

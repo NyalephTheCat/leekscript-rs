@@ -21,6 +21,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use leekscript_runtime::LogEntry;
 use leekscript_runtime::value::Value;
 use leekscript_syntax::ast::*;
 use leekscript_syntax::span::Span;
@@ -269,14 +270,16 @@ pub fn run(program: &mut Program) -> Vec<Error> {
 /// `e` evaluated at build time with the functions and classes of `decls` (a program holding
 /// only those) it reaches: its literal form (a scalar or an array, map, … of literals).
 pub(crate) fn evaluate_expr(decls: &Program, e: &Expr) -> Result<Expr, String> {
-    evaluate_expr_in(decls, e, Version::V5)
+    evaluate_expr_in(decls, e, Version::V5, "")
 }
 
-/// [`evaluate_expr`] with the semantics of `version` (4 or 5).
+/// [`evaluate_expr`] with the semantics of `version` (4 or 5): the program lowered as the
+/// output of that version is (`source`: the text the spans of `decls` refer to).
 pub(crate) fn evaluate_expr_in(
     decls: &Program,
     e: &Expr,
     version: Version,
+    source: &str,
 ) -> Result<Expr, String> {
     let span = Span::default();
     let mut eval = Program {
@@ -296,7 +299,9 @@ pub(crate) fn evaluate_expr_in(
     let lowering = if version.number() >= 5 {
         crate::lower::to_v5(&mut eval)
     } else {
-        crate::lower::to_v4(&mut eval)
+        let mut errors = crate::lower::methods_to_v4(&mut eval, source, false);
+        errors.extend(crate::lower::to_v4(&mut eval));
+        errors
     };
     if let Some(err) = lowering.into_iter().next() {
         return Err(err.message);
@@ -346,6 +351,15 @@ fn evaluate_in(program: &Program, version: Version) -> Result<Vec<Value>, String
     let turn = ai.run_turn(&mut NoHost, BUDGET);
     if let Some(e) = turn.error {
         return Err(format!("{e:?}{}", turn.trace.unwrap_or_default()));
+    }
+    // A logged error lets the run go on with a value the author did not mean (a v5 method
+    // run in v4 is `UNKNOWN_FIELD`, then the array is left as it was).
+    if let Some(LogEntry::System { code, trace, .. }) = turn
+        .logs
+        .iter()
+        .find(|l| matches!(l, LogEntry::System { error: true, .. }))
+    {
+        return Err(format!("{}{trace}", code.name()));
     }
     match turn.result {
         Value::Array(a) => Ok(a.to_vec()),

@@ -286,7 +286,7 @@ pub fn run(program: &mut Program, source: &str, versions: &[Version]) -> (usize,
     let evaluate = |decls: &Program, e: &Expr| -> Option<Expr> {
         let mut out: Option<Expr> = None;
         for v in versions {
-            let lit = evaluate_expr_in(decls, e, *v).ok()?;
+            let lit = evaluate_expr_in(decls, e, *v, source).ok()?;
             match &out {
                 None => out = Some(lit),
                 Some(o) if *o == lit => {}

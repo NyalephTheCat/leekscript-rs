@@ -3231,3 +3231,37 @@ return f(count([1, 2, 3]))
         "{t}"
     );
 }
+
+#[test]
+fn automatic_comptime_matches_each_target() {
+    // v4: a v5 method is lowered before the build-time run, and `m | (1L << id)` with an
+    // untyped `m` keeps the big integer's bits (oracle).
+    let src = r#"
+function t() {
+	Array<integer> a = []
+	a.fill(-1, 3)
+	return a
+}
+global A = t()
+function g() {
+	var m = 0L
+	for (var id = 0; id < 70; id++) m = m | (1L << id)
+	return m
+}
+global G = g()
+return [A, G]
+"#;
+    for t in [4, 5] {
+        let o = CompileOptions {
+            targets: vec![Version::from_number(t).unwrap()],
+            ..CompileOptions::default()
+        };
+        let c = runs_to(
+            &[("main.lsx", src)],
+            &o,
+            "[[-1, -1, -1], 1180591620...7411303423]",
+        );
+        let text = &c.outputs[0].text;
+        assert!(text.contains("static final A = [-1, -1, -1]"), "{text}");
+    }
+}
