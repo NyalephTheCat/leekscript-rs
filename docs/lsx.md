@@ -104,6 +104,7 @@ conformance cases: same results, fewer operations).
 | single-instance classes | a class whose only instance is `global G = new C(…)`, used only through `G.x`/`G.m()` and `this.x`/`this.m()`, gets static fields and methods (a field access and an `o.m()` call each cost 1 more than their static forms) |
 | tuple returns | a function returning `[x, y]` (every `return`) only to destructurings returns `x` and leaves `y` in a global: 11 operations per call against 17 |
 | arrays split | a local or global array literal used only as `a[0]`, `a[1]`, … (literal indexes, as in an unrolled loop) becomes one variable per element (an element access costs 1 more than a variable). Not in strict mode; `+=`, `++` on an element only when it is a number or boolean |
+| temporaries forwarded | a destructuring temporary (`var [a, b] = …`, `[a, b] = …`, struct values) copied right after into its variables gives them the values directly: `var t0 = e0, t1 = e1; x = t0; y = t1` → `x = e0; y = e1` (also from `var t = [e0, e1]; x = t[0]; …`). Values keep their order; a write a later value may read (by name or through a call) waits, from its temporary: `[a, b, c] = [b, c + a, a]` → `var t = b; b = c + a; c = a; a = t` |
 | constants | locals initialised with a literal and never written, and `static final` scalars, replaced by their literal where an operator, condition or index reads them; arithmetic, bit operations and string concatenation on literals computed (`y * 2 + 1` costs 3, a literal 0) |
 
 ## Code size

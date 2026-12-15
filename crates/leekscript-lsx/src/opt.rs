@@ -74,6 +74,8 @@ pub struct Stats {
     pub scalars: usize,
     /// Functions returning tuples through globals ([`crate::tuples`]).
     pub tuples: usize,
+    /// Destructuring temporaries forwarded to their copies ([`crate::forward`]).
+    pub forwarded: usize,
 }
 
 /// Optimises `program` (the text its spans index is `source`) for `version`, run in
@@ -125,7 +127,8 @@ pub fn optimize(program: &mut Program, source: &str, version: Version, strict: b
     // Arrays indexed by literals only (unrolled loops) become variables, then fold again.
     let a = analyze_program(program, source, version.number(), strict);
     stats.scalars = crate::scalars::run(program, &a, strict);
-    if stats.scalars > 0 {
+    stats.forwarded = crate::forward::run(program);
+    if stats.scalars + stats.forwarded > 0 {
         stats.folded += crate::fold::run(program);
     }
     // Last: inlined getters have become field reads.

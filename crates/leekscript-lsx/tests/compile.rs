@@ -3186,3 +3186,20 @@ fn multi_field_value_class_errors() {
         );
     }
 }
+
+#[test]
+fn destructuring_temporaries_forwarded() {
+    let src = r#"
+var a = 1
+var b = 2
+var c = 3
+for (var i = 0; i < 3; i++) {
+	[a, b, c] = [b, c + a, a]
+}
+var [x, y] = [a * 10, b]
+return [a, b, c, x, y]
+"#;
+    let c = runs_to(&[("main.lsx", src)], &CompileOptions::default(), "[3, 6, 4, 30, 6]");
+    let t = &c.outputs[0].text;
+    assert!(c.outputs[0].stats.forwarded >= 2, "{t}");
+}

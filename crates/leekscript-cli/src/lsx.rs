@@ -165,7 +165,7 @@ pub fn build(args: &BuildArgs) -> Result<ExitCode, String> {
         }
         let s = &out.stats;
         println!(
-            "{} ({} lines, {errors} errors, {warnings} warnings; optimised: {} calls inlined, {} null tests, {} compound assignments, {} divisions, {} constructors, {} copies, {} cached reads, {} specialised functions, {} types declared, {} patterns, {} constants folded, {} shifts, {} switches, {} unused declarations removed, {} singletons, {} arrays split, {} tuple returns)",
+            "{} ({} lines, {errors} errors, {warnings} warnings; optimised: {} calls inlined, {} null tests, {} compound assignments, {} divisions, {} constructors, {} copies, {} cached reads, {} specialised functions, {} types declared, {} patterns, {} constants folded, {} shifts, {} switches, {} unused declarations removed, {} singletons, {} arrays split, {} tuple returns, {} temporaries forwarded)",
             path.display(),
             out.text.lines().count(),
             s.inlined,
@@ -184,7 +184,8 @@ pub fn build(args: &BuildArgs) -> Result<ExitCode, String> {
             s.shaken,
             s.singletons,
             s.scalars,
-            s.tuples
+            s.tuples,
+            s.forwarded
         );
     }
     Ok(if failed {
