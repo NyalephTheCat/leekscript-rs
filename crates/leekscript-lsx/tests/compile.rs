@@ -727,3 +727,85 @@ return [a.equals(b), a.equals(c), a.hash() == b.hash(), a.hash() == c.hash(), a.
         "{errors:?}"
     );
 }
+
+#[test]
+fn memoised_functions() {
+    let src = r#"
+global CALLS = 0
+global NULLS = 0
+@memo
+function fib(n) {
+    CALLS++
+    if (n < 2) return n
+    return fib(n - 1) + fib(n - 2)
+}
+@memo("fight")
+function sq(x) {
+    CALLS++
+    var f = function(y) { return y * 2 }
+    return f(x) * x / 2
+}
+@memo
+function none(x) { NULLS++ return null }
+class M {
+    @memo
+    static integer add(integer a, integer b) { CALLS++ return a + b }
+}
+var before = CALLS
+var r = [fib(40), M.add(2, 3), M.add(2, 3), M.add(3, 2), sq(7), sq(7), none(1), none(1)]
+return [r, CALLS - before, NULLS]
+"#;
+    use leekscript_vm::{
+        Ai, AiOptions, CompileOptions as VmOptions, NoHost, compile as vm_compile,
+    };
+    // Turn 1: fib(40) in 41 calls, add twice, sq once. Turn 2: the per-turn caches are empty
+    // again (fib 41, add 2), sq's fight cache still holds 7.
+    let turn1 = "[[102334155, 5, 5, 5, 49.0, 49.0, null, null], 44, 2]";
+    let turn2 = "[[102334155, 5, 5, 5, 49.0, 49.0, null, null], 43, 4]";
+    for optimize in [false, true] {
+        let c = runs_to(
+            &[("main.lsx", src)],
+            &CompileOptions {
+                optimize,
+                ..CompileOptions::default()
+            },
+            turn1,
+        );
+        for o in &c.outputs {
+            let compiled = vm_compile(
+                &o.text,
+                &VmOptions {
+                    version: o.version,
+                    strict: false,
+                    manifest: None,
+                    name: "memo",
+                },
+            );
+            let mut ai = Ai::new(&compiled, &AiOptions::default()).unwrap();
+            ai.init(&mut NoHost).unwrap();
+            let mut results = Vec::new();
+            for _ in 0..2 {
+                let t = ai.run_turn(&mut NoHost, 10_000_000);
+                assert!(t.error.is_none(), "{:?}", t.error);
+                let r = ai.with_runtime(&mut NoHost, |h| {
+                    leekscript_runtime::render::export(h, &t.result)
+                });
+                results.push(r.unwrap().to_string_lossy().to_string());
+            }
+            assert_eq!(results, [turn1, turn2], "v{}", o.version.number());
+        }
+    }
+    // A parameter assigned in the body: an error.
+    let c = build(
+        &[(
+            "main.lsx",
+            "@memo\nfunction f(n) { n++ return n }\nreturn f(1)\n",
+        )],
+        &CompileOptions::default(),
+    );
+    let errors: Vec<String> = c.errors.iter().map(|e| c.render(e)).collect();
+    assert!(
+        errors.len() == 1 && errors[0].contains("parameter n is assigned"),
+        "{errors:?}"
+    );
+}

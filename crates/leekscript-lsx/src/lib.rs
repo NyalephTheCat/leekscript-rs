@@ -10,6 +10,7 @@
 //! | `@define` constants, `@cfg` declarations, dead branches folded | [`define`] |
 //! | `@comptime` functions and globals evaluated at build time, tables as `static final` | [`comptime`] |
 //! | `@inline` functions expanded at their calls | [`inline`] |
+//! | `@memo` functions and static methods: results cached per turn or fight | [`memo`] |
 //! | `copy`/`equals`/`hash`/`compare`/`string` and `@record` generated | [`derive`] |
 //! | v5-only syntax lowered for a v4 output | [`lower`] |
 //! | v5 enums as `static final` tables and literals in a v4 output | [`enums`] |
@@ -30,6 +31,7 @@ pub mod enums;
 pub mod hoist;
 pub mod inline;
 pub mod lower;
+pub mod memo;
 pub mod normalize;
 pub mod opt;
 pub mod print;
