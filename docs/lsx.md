@@ -34,6 +34,7 @@ lsc lsx build main.lsx --target 4 -o out -D DEBUG=true -F boss
 | `--target N` | output version, repeatable (default 4 and 5) |
 | `-D NAME=VALUE` | value of a `@define` constant |
 | `-F NAME` | enable the `@cfg("NAME")` declarations |
+| `--debug` | debug build: keep `@debug` code and `assert` checks (the feature `debug`) |
 | `--strict` | the AI runs in strict mode: the optimiser keeps every static type (and can do more) |
 | `--no-opt` | the program as written, without the optimiser |
 | `--manifest FILE` | host manifest (fight functions) for checking the outputs |
@@ -48,6 +49,7 @@ rewrote. A source map (`<stem>.vN.map.json`: output line → file and line) goes
 | `include("x")` | bundled into one file (`x.lsx`, `x.leek` or `x.ls`) |
 | `@define global NAME = literal` | the literal at every read; `-D` overrides it; `if (NAME)` folds away |
 | `@cfg("feature") function …` | kept only when the build enables `feature` |
+| `@debug function …`, `assert(c[, message])` | kept only in debug builds (`--debug`): `@debug` declarations (and statements calling `@debug` functions), checks as `if (!(c)) debugE("Assertion failed: …")`; release builds drop them, arguments not evaluated |
 | `@comptime global T = f()` | evaluated at build time; a table becomes a `static final` field (1 operation to initialise, 0 to read) |
 | `@comptime function f()` | build time only; a call with literal arguments (after `@define`, unrolling and folding) is replaced by its result |
 | `@inline function f(a) { return e }` | `e` at each call (a call costs 1) |

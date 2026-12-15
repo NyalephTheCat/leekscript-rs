@@ -6,6 +6,12 @@
 //!   ([`crate::CompileOptions::defines`]). Assigning it is an error.
 //! * `@cfg("feature")` before a declaration (function, class, global, variable) keeps it only
 //!   when the build enables `feature` ([`crate::CompileOptions::features`]).
+//! * Debug-only code, kept when the build enables the feature [`DEBUG`]: `@debug` before a
+//!   declaration is `@cfg("debug")`, and a statement calling a removed `@debug` function goes
+//!   with it (other uses are an error). A statement `assert(c)` / `assert(c, message)` (v5's
+//!   test assert) becomes `if (!(c)) debugE("Assertion failed: …")` (the message, or the
+//!   condition's text) in debug builds, in both versions; other builds remove it, its
+//!   arguments not evaluated. An `assert` in an expression stays v5's function.
 //! * Folding: `!`, `&&`, `||`, `==`, `!=` on boolean, integer and string literals, `<`, `<=`,
 //!   `>`, `>=` on integers, ternaries
 //!   and `if`/`else` on a literal condition are reduced, so `if (DEBUG) log(…)` disappears
@@ -15,7 +21,7 @@
 //! A local variable or parameter named like a `@define` constant would be replaced too:
 //! constants are meant to be named in capitals, apart from local names.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use leekscript_syntax::ast::*;
 use leekscript_syntax::span::Span;
@@ -28,12 +34,27 @@ use crate::visit::{VisitMut, walk_block, walk_body, walk_expr, walk_program, wal
 pub fn run(program: &mut Program, options: &CompileOptions) -> Vec<Error> {
     let mut errors = Vec::new();
     // `@cfg`.
+    for s in &program.statements {
+        if let StmtKind::Function(f) = &s.kind
+            && f.name.name == ASSERT
+        {
+            errors.push(Error::new(
+                format!("`{ASSERT}` is reserved (v5's assert, debug-build checks in lsx)"),
+                f.name.span,
+            ));
+        }
+    }
     let mut cfg = Cfg {
         features: &options.features,
+        debug: options.features.iter().any(|f| f == DEBUG),
+        removed: HashSet::new(),
         errors: &mut errors,
     };
     cfg.filter(&mut program.statements);
     walk_program(&mut cfg, program);
+    program
+        .statements
+        .retain(|s| !matches!(s.kind, StmtKind::Empty));
     // `@define`.
     let mut values: HashMap<String, Expr> = HashMap::new();
     program.statements.retain(|s| {
@@ -110,8 +131,18 @@ fn is_literal(e: &Expr) -> bool {
 
 // -- @cfg ---------------------------------------------------------------------------------------
 
+/// The feature of debug builds.
+pub const DEBUG: &str = "debug";
+
+/// The checks of debug builds.
+pub const ASSERT: &str = "assert";
+
 struct Cfg<'a> {
     features: &'a [String],
+    /// The build enables [`DEBUG`].
+    debug: bool,
+    /// `@debug` functions removed from this build.
+    removed: HashSet<String>,
     errors: &'a mut Vec<Error>,
 }
 
@@ -119,6 +150,13 @@ impl Cfg<'_> {
     /// Whether the annotations keep their declaration.
     fn keeps(&mut self, annotations: &[Annotation]) -> bool {
         let mut keep = true;
+        for a in annotations.iter().filter(|a| a.name.name == "debug") {
+            if !a.args.is_empty() {
+                self.errors
+                    .push(Error::new("@debug takes no argument", a.span));
+            }
+            keep &= self.debug;
+        }
         for a in annotations.iter().filter(|a| a.name.name == "cfg") {
             match a.args.as_slice() {
                 [AnnotationArg { name: None, value }] => match &value.kind {
@@ -137,7 +175,13 @@ impl Cfg<'_> {
 
     fn filter(&mut self, stmts: &mut Vec<Stmt>) {
         stmts.retain(|s| match &s.kind {
-            StmtKind::Function(f) => self.keeps(&f.annotations),
+            StmtKind::Function(f) => {
+                let keep = self.keeps(&f.annotations);
+                if !keep {
+                    self.removed.insert(f.name.name.clone());
+                }
+                keep
+            }
             StmtKind::Class(c) => self.keeps(&c.annotations),
             StmtKind::Global(g) => self.keeps(&g.annotations),
             StmtKind::Var(v) => self.keeps(&v.annotations),
@@ -146,13 +190,123 @@ impl Cfg<'_> {
     }
 }
 
+impl Cfg<'_> {
+    /// `assert(c[, message])` as its debug-build check.
+    fn check(&mut self, args: &[Expr], span: Span) -> Option<StmtKind> {
+        let (cond, message) = match args {
+            [c] => (c, None),
+            [c, m] => (c, Some(m)),
+            _ => {
+                self.errors.push(Error::new(
+                    "assert takes a condition and an optional message",
+                    span,
+                ));
+                return None;
+            }
+        };
+        let text = crate::print::print_expr(
+            cond,
+            &crate::print::PrintOptions {
+                version: Version::V5,
+            },
+        )
+        .unwrap_or_default();
+        let text = match message {
+            Some(m) => Expr {
+                kind: ExprKind::Binary {
+                    op: BinaryOp::Add,
+                    op_span: span,
+                    left: Box::new(crate::comptime::string("Assertion failed: ", span).ok()?),
+                    right: Box::new(m.clone()),
+                },
+                span,
+            },
+            None => crate::comptime::string(&format!("Assertion failed: {text}"), span)
+                .or_else(|_| crate::comptime::string("Assertion failed", span))
+                .ok()?,
+        };
+        let ident = |n: &str| Expr {
+            kind: ExprKind::Ident(n.into()),
+            span,
+        };
+        Some(StmtKind::If(IfStmt {
+            cond: Expr {
+                kind: ExprKind::Unary {
+                    op: UnaryOp::Not,
+                    op_span: span,
+                    operand: Box::new(Expr {
+                        kind: ExprKind::Paren(Box::new(cond.clone())),
+                        span: cond.span,
+                    }),
+                },
+                span,
+            },
+            then_body: Body::Single(Box::new(Stmt {
+                kind: StmtKind::Expr(Expr {
+                    kind: ExprKind::Call {
+                        callee: Box::new(ident("debugE")),
+                        args: vec![text],
+                    },
+                    span,
+                }),
+                span,
+            })),
+            else_branch: None,
+        }))
+    }
+}
+
 impl VisitMut for Cfg<'_> {
     fn visit_block(&mut self, b: &mut Block) {
         self.filter(&mut b.statements);
         walk_block(self, b);
+        b.statements.retain(|s| !matches!(s.kind, StmtKind::Empty));
+    }
+
+    fn visit_body(&mut self, b: &mut Body) {
+        walk_body(self, b);
+        if let Body::Single(s) = b
+            && matches!(s.kind, StmtKind::Empty)
+        {
+            *b = Body::Block(Block {
+                statements: Vec::new(),
+                span: s.span,
+            });
+        }
+    }
+
+    fn visit_expr(&mut self, e: &mut Expr) {
+        if let ExprKind::Ident(n) = &e.kind
+            && self.removed.contains(n)
+        {
+            self.errors.push(Error::new(
+                format!("`{n}` is debug-only: call it as a statement"),
+                e.span,
+            ));
+        }
+        walk_expr(self, e);
     }
 
     fn visit_stmt(&mut self, s: &mut Stmt) {
+        if let StmtKind::Expr(Expr {
+            kind: ExprKind::Call { callee, args },
+            span,
+        }) = &s.kind
+            && let ExprKind::Ident(f) = &callee.kind
+        {
+            if self.removed.contains(f) || (f == ASSERT && !self.debug) {
+                s.kind = StmtKind::Empty;
+                return;
+            }
+            if f == ASSERT {
+                let (args, span) = (args.clone(), *span);
+                if let Some(k) = self.check(&args, span) {
+                    s.kind = k;
+                }
+                walk_stmt(self, s);
+                return;
+            }
+        }
         if let StmtKind::Class(c) = &mut s.kind {
             let mut members = std::mem::take(&mut c.members);
             members.retain(|m| self.keeps(&m.annotations));

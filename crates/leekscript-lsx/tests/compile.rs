@@ -1749,3 +1749,73 @@ fn comptime_calls() {
         c.errors
     );
 }
+
+#[test]
+fn debug_builds() {
+    let src = r#"
+@debug function trace(x) { debug("trace " + x) }
+@debug global CHECKS = 0
+function half(integer n) {
+	assert(n % 2 == 0, "odd " + n)
+	trace(n)
+	if (n > 100) assert(n < 1000)
+	return n \ 2
+}
+var s = 0
+for (var i = 0; i < 10; i++) s += half(i * 2)
+return s
+"#;
+    let release = runs_to(&[("main.lsx", src)], &CompileOptions::default(), "45");
+    for o in &release.outputs {
+        assert!(
+            !o.text.contains("trace") && !o.text.contains("debugE"),
+            "{}",
+            o.text
+        );
+    }
+    let debug = CompileOptions {
+        features: vec!["debug".into()],
+        ..CompileOptions::default()
+    };
+    let c = runs_to(&[("main.lsx", src)], &debug, "45");
+    for o in &c.outputs {
+        assert!(
+            o.text.contains("debugE('Assertion failed: n < 1000')")
+                && o.text.contains("'Assertion failed: ' + (\"odd \" + n)"),
+            "{}",
+            o.text
+        );
+    }
+    // A failing check logs and goes on.
+    let c = runs_to(
+        &[("main.lsx", "var x = 3\nassert(x == 2)\nreturn x")],
+        &debug,
+        "3",
+    );
+    for o in &c.outputs {
+        let r = run(
+            &o.text,
+            &RunOptions {
+                version: o.version,
+                ..RunOptions::default()
+            },
+        );
+        assert!(
+            format!("{:?}", r.logs).contains("Assertion failed: x == 2"),
+            "{:?}",
+            r.logs
+        );
+    }
+    let c = build(
+        &[(
+            "main.lsx",
+            "@debug function t() { return 1 }\nvar y = t()\nreturn y",
+        )],
+        &CompileOptions::default(),
+    );
+    assert!(
+        c.errors[0].message.contains("`t` is debug-only"),
+        "{:?}",
+        c.errors
+    );
+}

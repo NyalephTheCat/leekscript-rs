@@ -171,6 +171,9 @@ enum LsxCommand {
         /// Enable a feature for `@cfg("name")` declarations (repeatable).
         #[arg(short = 'F', long = "feature", value_name = "NAME")]
         features: Vec<String>,
+        /// Debug build: keep `@debug` code and `assert` checks (the feature `debug`).
+        #[arg(long)]
+        debug: bool,
         /// Host manifest (JSON); default: from `leekscript.toml` or `.leekscript/manifest.json`.
         #[arg(long, value_name = "FILE")]
         manifest: Option<PathBuf>,
@@ -263,7 +266,8 @@ fn main() -> ExitCode {
                     output,
                     targets,
                     defines,
-                    features,
+                    mut features,
+                    debug,
                     manifest,
                     warnings,
                     source,
@@ -271,6 +275,12 @@ fn main() -> ExitCode {
                     strict,
                 },
         } => lsx::build(&lsx::BuildArgs {
+            features: {
+                if debug {
+                    features.push("debug".into());
+                }
+                features
+            },
             source,
             no_opt,
             strict,
@@ -278,7 +288,6 @@ fn main() -> ExitCode {
             out_dir: output,
             targets,
             defines,
-            features,
             manifest,
             warnings,
         }),
