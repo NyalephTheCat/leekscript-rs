@@ -130,6 +130,7 @@ fn parse_options(config: &Config) -> ParseOptions {
         version: config.version,
         strict: false,
         allow_unreleased: true,
+        lsx: false,
     }
 }
 

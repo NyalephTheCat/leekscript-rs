@@ -1738,3 +1738,55 @@ fn legacy_function_keyword_quirk() {
         Some(ErrorCode::VariableNameUnavailable)
     );
 }
+
+#[test]
+fn lsx_mode() {
+    let lsx = |code: &str, v: Version| {
+        parse(
+            code,
+            &ParseOptions {
+                lsx: true,
+                ..ParseOptions::new(v)
+            },
+        )
+    };
+    // lsx annotations take literal arguments in every version, without diagnostics.
+    for v in [Version::V4, Version::V5] {
+        let parsed = lsx(
+            "@record(layout: \"array\") class A { @inline m() { return 1 } }\n\
+             @inline @cfg(\"debug\") function f() {}\n@define global DEBUG = false",
+            v,
+        );
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "{v:?}: {:?}",
+            parsed.diagnostics
+        );
+        let StmtKind::Class(c) = &parsed.program.statements[0].kind else {
+            panic!()
+        };
+        assert_eq!(c.annotations[0].name.name, "record");
+        assert_eq!(
+            c.annotations[0].args[0].name.as_ref().unwrap().name,
+            "layout"
+        );
+        assert_eq!(c.members[0].annotations[0].name.name, "inline");
+    }
+    // Without lsx they stay unknown; with arguments `@` is the reference operator.
+    assert_eq!(
+        codes("@inline function f() {}", Version::V5),
+        [ErrorCode::AnnotationUnknown]
+    );
+    assert_eq!(
+        stmt_kinds("@inline(1) function f() {}", Version::V5),
+        ["expr", "function"]
+    );
+    // `include` stays available in version 5.
+    let parsed = lsx("include(\"a\") return 1", Version::V5);
+    assert!(parsed.is_ok(), "{:?}", parsed.diagnostics);
+    assert_eq!(kinds(&parsed.program.statements), ["include", "return"]);
+    assert_eq!(
+        first_error("include(\"a\") return 1", Version::V5),
+        Some(ErrorCode::IncludeRemovedInV5)
+    );
+}

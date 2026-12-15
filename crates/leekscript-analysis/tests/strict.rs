@@ -12,6 +12,7 @@ fn errors(code: &str) -> Vec<(String, Vec<String>)> {
             version: Version::V4,
             strict: true,
             allow_unreleased: true,
+            lsx: false,
         },
     );
     analyze(&parsed, code)

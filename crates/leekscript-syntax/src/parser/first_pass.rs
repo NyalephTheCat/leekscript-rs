@@ -65,7 +65,7 @@ impl Parser<'_> {
 
     fn fp_include(&mut self) -> PResult<()> {
         let kw = self.bump();
-        if self.version.at_least(5) {
+        if self.include_removed() {
             // Spec §3.2 rule 1: v5 reports the removal and skips the argument.
             self.error(ErrorCode::IncludeRemovedInV5, kw.span);
             if self.cur().kind == TokenKind::LParen {

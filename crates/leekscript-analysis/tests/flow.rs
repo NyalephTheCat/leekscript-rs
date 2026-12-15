@@ -24,6 +24,7 @@ fn codes(body: &str) -> (Vec<String>, Vec<String>) {
             version: Version::V5,
             strict: true,
             allow_unreleased: true,
+            lsx: false,
         },
     );
     let keep = |a: leekscript_analysis::Analysis| -> Vec<String> {

@@ -29,6 +29,9 @@ const ANNOTATIONS: &[&str] = &[
     "tailrec",
     "todo",
 ];
+/// lsx annotations (compile-time meaning, crate `leekscript-lsx`): known, with literal
+/// arguments, in every version when parsing lsx.
+pub(crate) const LSX_ANNOTATIONS: &[&str] = &["inline", "comptime", "define", "cfg", "record"];
 /// v5 test-framework annotations.
 const TEST_ANNOTATIONS: &[&str] = &["test", "skip", "fails", "before", "after", "bench"];
 
@@ -1185,10 +1188,12 @@ impl Parser<'_> {
             }
             let name = self.tok(i + 1).text.clone();
             i += 2;
-            if self.version.at_least(5)
-                && self.tok(i).kind == TokenKind::LParen
-                && (ANNOTATIONS.contains(&name.as_str())
-                    || TEST_ANNOTATIONS.contains(&name.as_str()))
+            let lsx = self.lsx && LSX_ANNOTATIONS.contains(&name.as_str());
+            if self.tok(i).kind == TokenKind::LParen
+                && (lsx
+                    || (self.version.at_least(5)
+                        && (ANNOTATIONS.contains(&name.as_str())
+                            || TEST_ANNOTATIONS.contains(&name.as_str()))))
             {
                 let mut depth = 0usize;
                 loop {
@@ -1232,9 +1237,10 @@ impl Parser<'_> {
             name: name_tok.text.clone(),
             span: name_tok.span,
         };
-        let known = ANNOTATIONS.contains(&name.name.as_str());
+        let lsx = self.lsx && LSX_ANNOTATIONS.contains(&name.name.as_str());
+        let known = ANNOTATIONS.contains(&name.name.as_str()) || lsx;
         let test = TEST_ANNOTATIONS.contains(&name.name.as_str());
-        let v5 = self.version.at_least(5);
+        let v5 = self.version.at_least(5) || lsx;
         if !(known || (test && v5)) {
             self.warning(
                 ErrorCode::AnnotationUnknown,
@@ -1291,7 +1297,7 @@ impl Parser<'_> {
                         ..ExprFlags::default()
                     })?
                 };
-                if !test {
+                if !test && !lsx {
                     self.error(ErrorCode::AnnotationArgumentInvalid, name.span);
                 }
                 args.push(AnnotationArg {
@@ -1748,7 +1754,7 @@ impl Parser<'_> {
     // -- include / modules -------------------------------------------------------------------
 
     fn parse_include(&mut self) -> PResult<()> {
-        if self.version.at_least(5) {
+        if self.include_removed() {
             // Reported by the first pass (INCLUDE_REMOVED_IN_V5); the argument is skipped.
             self.bump();
             if self.cur().kind == TokenKind::LParen {

@@ -75,6 +75,10 @@ pub struct ParseOptions {
     /// Whether the owner may use unreleased versions (version 5); this bounds the values a
     /// `// @version` pragma accepts (spec §1.2).
     pub allow_unreleased: bool,
+    /// lsx sources (crate `leekscript-lsx`): `include` stays available in version 5 and the
+    /// lsx annotations (`inline`, `comptime`, `define`, `cfg`, `record`) are known and take
+    /// literal arguments in every version.
+    pub lsx: bool,
 }
 
 impl Default for ParseOptions {
@@ -83,6 +87,7 @@ impl Default for ParseOptions {
             version: Version::V4,
             strict: false,
             allow_unreleased: true,
+            lsx: false,
         }
     }
 }

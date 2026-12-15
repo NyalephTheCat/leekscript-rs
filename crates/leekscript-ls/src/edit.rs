@@ -204,6 +204,7 @@ pub fn format_range(
         version,
         strict: false,
         allow_unreleased: true,
+        lsx: false,
     };
     let a = leekscript_syntax::parse_with_classes(&text, &options, &classes);
     let b = leekscript_syntax::parse_with_classes(&out, &options, &classes);

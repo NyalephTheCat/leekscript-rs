@@ -216,7 +216,7 @@ pub fn parse_with_includes(
     let mut diagnostics = pragmas.diagnostics;
     diagnostics.extend(lexed.diagnostics);
     let mut targets = HashMap::new();
-    if !version.at_least(5) {
+    if !version.at_least(5) || options.lsx {
         let mut stack = vec![0usize];
         while let Some(i) = stack.pop() {
             let found = include_paths(&files[i].tokens, version);
@@ -264,6 +264,7 @@ pub fn parse_with_includes(
     let len = sources.text.len();
     let mut parser = parser::Parser::new(&sources.text, root_tokens, version, diagnostics);
     parser.includes = Some(includes);
+    parser.lsx = options.lsx;
     let statements = parser.run();
     let program = Program {
         statements,

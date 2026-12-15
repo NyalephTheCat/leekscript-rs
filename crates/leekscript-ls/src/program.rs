@@ -103,6 +103,7 @@ impl Analysed {
                 version: options.version,
                 strict: options.strict,
                 allow_unreleased: true,
+                lsx: false,
             },
             &mut resolver,
         );

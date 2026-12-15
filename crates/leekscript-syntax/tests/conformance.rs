@@ -95,6 +95,7 @@ fn conformance() {
                 version,
                 strict,
                 allow_unreleased: true,
+                lsx: false,
             };
             // A lone snippet has no folder: its includes and imports are missing.
             let parsed =

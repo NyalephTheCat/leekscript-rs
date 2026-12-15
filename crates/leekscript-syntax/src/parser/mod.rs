@@ -105,6 +105,8 @@ pub(crate) struct Parser<'s> {
     /// Answers of the arrow look-ahead (spec §4.2 rule 3) for each position of the current
     /// token list, computed on first use (`stmt::arrow_table`).
     pub(crate) arrow_memo: Option<Vec<bool>>,
+    /// lsx sources (see [`crate::ParseOptions::lsx`]).
+    pub(crate) lsx: bool,
 }
 
 impl<'s> Parser<'s> {
@@ -133,6 +135,7 @@ impl<'s> Parser<'s> {
             headers_allowed: true,
             includes: None,
             arrow_memo: None,
+            lsx: false,
         }
     }
 
@@ -267,6 +270,11 @@ impl<'s> Parser<'s> {
     }
 
     /// `true` when a line break separates the end of token `a` from the start of token `b`.
+    /// v5 without lsx: `include` is gone (`INCLUDE_REMOVED_IN_V5`).
+    pub(crate) fn include_removed(&self) -> bool {
+        self.version.at_least(5) && !self.lsx
+    }
+
     pub(crate) fn newline_between(&self, a: usize, b: usize) -> bool {
         let (a, b) = (self.tok(a).span, self.tok(b).span);
         a.end <= b.start && self.src[a.end as usize..b.start as usize].contains('\n')

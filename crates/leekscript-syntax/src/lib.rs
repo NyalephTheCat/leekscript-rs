@@ -103,6 +103,7 @@ pub fn parse_with_classes(source: &str, options: &ParseOptions, classes: &[&str]
     let mut diagnostics = pragmas.diagnostics;
     diagnostics.extend(lexed.diagnostics);
     let mut parser = parser::Parser::new(source, lexed.tokens, version, diagnostics);
+    parser.lsx = options.lsx;
     parser
         .class_names
         .extend(classes.iter().map(|c| (*c).to_string()));

@@ -63,6 +63,7 @@ pub fn skeleton(
             version,
             strict: false,
             allow_unreleased: true,
+            lsx: false,
         },
         &classes,
     );

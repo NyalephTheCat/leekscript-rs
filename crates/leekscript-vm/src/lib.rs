@@ -256,6 +256,7 @@ pub fn compile_with_includes(
             version: options.version,
             strict: options.strict,
             allow_unreleased: true,
+            lsx: false,
         },
         resolver,
     );
