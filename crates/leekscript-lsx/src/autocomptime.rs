@@ -27,6 +27,9 @@
 //!
 //! Not in strict mode (there a global or call's static type is inferred from its value).
 //!
+//! The fields are static final fields of a class `Lsx`, initialised in one Java method: when
+//! they would come near its size limit, [`split`] spreads them over `Lsx`, `Lsx2`, …
+//!
 //! Each value is evaluated with the semantics of every target version (the library differs:
 //! `split('hello', '')`); the versions must agree.
 
@@ -793,4 +796,94 @@ impl<F: Fn(&Program, &Expr) -> Option<Expr>> VisitMut for Calls<'_, F> {
         *e = lsx_member(&name, e.span);
         self.count += 1;
     }
+}
+
+/// Spreads the build-time fields over classes `Lsx`, `Lsx2`, … when they would make too big a
+/// Java method: each class initialises its static fields in its own method. Fields go in
+/// order into the first class with room (half the limit each); reads follow them.
+pub fn split(program: &mut Program) {
+    let Some(k) = program
+        .statements
+        .iter()
+        .position(|s| matches!(&s.kind, StmtKind::Class(c) if c.name.name == CLASS))
+    else {
+        return;
+    };
+    let size = |m: &ClassMember| -> u32 {
+        let mut p = Program {
+            statements: vec![lsx_class(vec![m.clone()], m.span)],
+            ..program.clone()
+        };
+        crate::size::estimate(&mut p)
+            .iter()
+            .filter(|x| x.name.ends_with(".<fields>"))
+            .map(|x| x.bytes)
+            .sum()
+    };
+    let StmtKind::Class(c) = &program.statements[k].kind else {
+        unreachable!()
+    };
+    let sizes: Vec<u32> = c.members.iter().map(size).collect();
+    if sizes.iter().sum::<u32>() < crate::size::WARN {
+        return;
+    }
+    let budget = crate::size::LIMIT / 2;
+    let mut names = crate::tidy::Names::default();
+    walk_program(&mut names, program);
+    let mut bins: Vec<(Vec<ClassMember>, u32)> = Vec::new();
+    let mut home: HashMap<String, usize> = HashMap::new();
+    let StmtKind::Class(c) = &mut program.statements[k].kind else {
+        unreachable!()
+    };
+    for (m, n) in std::mem::take(&mut c.members).into_iter().zip(sizes) {
+        let b = match bins.iter().position(|(_, used)| used + n <= budget) {
+            Some(b) => b,
+            None => {
+                bins.push((Vec::new(), 0));
+                bins.len() - 1
+            }
+        };
+        if let MemberKind::Field { name, .. } = &m.kind {
+            home.insert(name.name.clone(), b);
+        }
+        bins[b].0.push(m);
+        bins[b].1 += n;
+    }
+    // Class names: `Lsx`, then the first free `Lsx2`, `Lsx3`, …
+    let mut class_names = vec![CLASS.to_string()];
+    let mut next = 2;
+    while class_names.len() < bins.len() {
+        let n = format!("{CLASS}{next}");
+        next += 1;
+        if !names.0.contains_key(&n) {
+            class_names.push(n);
+        }
+    }
+    let span = program.statements[k].span;
+    let classes: Vec<Stmt> = bins
+        .into_iter()
+        .zip(&class_names)
+        .map(|((members, _), name)| {
+            let mut s = lsx_class(members, span);
+            if let StmtKind::Class(c) = &mut s.kind {
+                c.name.name = name.clone();
+            }
+            s
+        })
+        .collect();
+    program.statements.splice(k..=k, classes);
+    struct Reads<'a>(&'a HashMap<String, usize>, &'a [String]);
+    impl VisitMut for Reads<'_> {
+        fn visit_expr(&mut self, e: &mut Expr) {
+            if let ExprKind::Member { object, name, .. } = &mut e.kind
+                && matches!(&object.kind, ExprKind::Ident(c) if c == CLASS)
+                && let Some(&b) = self.0.get(&name.name)
+            {
+                object.kind = ExprKind::Ident(self.1[b].clone());
+                return;
+            }
+            walk_expr(self, e);
+        }
+    }
+    walk_program(&mut Reads(&home, &class_names), program);
 }

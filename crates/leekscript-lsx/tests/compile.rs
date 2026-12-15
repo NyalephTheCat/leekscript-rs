@@ -3631,3 +3631,34 @@ return x
         "{errors:?}"
     );
 }
+
+#[test]
+fn build_time_fields_split_across_classes() {
+    // Two tables of 3000 elements: together near the Java method limit, one class each.
+    let src = r#"
+global Array<integer> A = [i * 2 for i in [0..2999]]
+global Array<integer> B = [i * 3 for i in [0..2999]]
+var k = count([1, 2, 3])
+return [A[k], B[k + 1], count(A) + count(B)]
+"#;
+    let c = runs_to(
+        &[("main.lsx", src)],
+        &CompileOptions::default(),
+        "[6, 12, 6000]",
+    );
+    for o in &c.outputs {
+        let t = &o.text;
+        assert!(
+            t.contains("class Lsx {") && t.contains("class Lsx2 {"),
+            "{t}"
+        );
+        assert!(t.contains("Lsx.A[k]") && t.contains("Lsx2.B[k + 1]"), "{t}");
+        assert!(
+            o.methods
+                .iter()
+                .all(|m| m.bytes < leekscript_lsx::size::WARN),
+            "{:?}",
+            o.methods
+        );
+    }
+}

@@ -458,6 +458,7 @@ pub fn compile(
             if options.profile {
                 crate::profile::instrument(&mut tree, version, &f.sources, &f.profiled);
             }
+            crate::autocomptime::split(&mut tree);
             crate::tidy::run(&mut tree);
             let methods = crate::size::estimate(&mut tree);
             let comments = if options.comments {

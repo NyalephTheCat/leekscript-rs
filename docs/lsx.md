@@ -131,7 +131,9 @@ v5 alike), what fits in one method:
 | functions in a program | 16 000 (634 KB of source) | no limit found |
 
 The build estimates each method's size from these (`size.rs`: per statement, expression node,
-array element, map entry and call), prints the largest, and warns from 75% of the limit. A
+array element, map entry and call), prints the largest, and warns from 75% of the limit.
+Build-time tables are static final fields, initialised in their class's one method: past 75%
+they are spread over classes `Lsx`, `Lsx2`, … of at most half the limit each. A
 string literal over 65 534 bytes is an error. A `match` lowered to ternaries with more than 64
 arms whose patterns are integers (enum constants, variant tags) becomes a tree of `subject < k`
 tests over chains of at most 48 arms; with other patterns, more than 64 arms are an error
