@@ -14,7 +14,7 @@ use leekscript_syntax::{IncludeResolver, ParseOptions, SourceMap, Version, parse
 
 use crate::print::{PrintOptions, print_program};
 use crate::visit::{VisitMut, walk_block, walk_member, walk_program, walk_stmt};
-use crate::{comptime, define, inline, lower, opt};
+use crate::{comptime, define, enums, inline, lower, opt};
 
 /// Options of [`compile`].
 #[derive(Debug, Clone)]
@@ -192,6 +192,19 @@ pub fn compile(
             if version.at_least(5) {
                 errors.extend(lower::to_v5(&mut tree));
             } else {
+                if tree
+                    .statements
+                    .iter()
+                    .any(|s| matches!(&s.kind, StmtKind::Class(c) if c.is_enum()))
+                {
+                    let a = leekscript_analysis::analyze_program(
+                        &tree,
+                        sources.text(),
+                        5,
+                        options.strict,
+                    );
+                    errors.extend(enums::to_v4(&mut tree, &a));
+                }
                 errors.extend(lower::to_v4(&mut tree));
             }
             if !errors.is_empty() {

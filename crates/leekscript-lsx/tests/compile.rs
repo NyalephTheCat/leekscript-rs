@@ -496,3 +496,77 @@ return new Q().run()
         );
     }
 }
+
+#[test]
+fn enums_lowered_for_v4() {
+    // Results from the Java generator on the v5 source (2026-12-15); the v4 output matches it
+    // there too, with fewer operations.
+    let src = r#"
+enum Color { RED, GREEN = 5, BLUE;
+    string label() { return this.name() + "!" }
+    boolean warm() { return this == Color.RED }
+    static Color pick(integer i) { return i > 0 ? Color.BLUE : Color.RED }
+}
+enum Dir { UP = "u", DOWN = "d" }
+Color c = Color.GREEN
+var r = []
+push(r, c.name())
+push(r, c.ordinal())
+push(r, c.value())
+push(r, c.label())
+push(r, Color.BLUE.warm())
+push(r, Color.RED.warm())
+push(r, Color.values())
+push(r, Color.fromValue(6))
+push(r, Color.fromValue(7))
+push(r, Color.fromName("RED"))
+push(r, Color.fromName("NOPE"))
+push(r, Color.nameOf(5))
+push(r, Color.nameOf(4))
+push(r, Color.pick(1))
+push(r, Dir.DOWN)
+push(r, Dir.values())
+Dir d = Dir.UP
+push(r, d.name())
+push(r, d.ordinal())
+push(r, 5 instanceof Color)
+push(r, 4 instanceof Color)
+push(r, match (c) { Color.RED -> "r" Color.GREEN -> "g" Color.BLUE -> "b" })
+var m = [:]
+m[Color.BLUE] = "blue"
+push(r, m)
+Color? n = Color.fromValue(c + 1)
+push(r, n)
+return r
+"#;
+    let expected = r#"["GREEN", 1, 5, "GREEN!", false, true, [0, 5, 6], 6, null, 0, null, "GREEN", null, 6, "d", ["u", "d"], "UP", 0, true, false, "g", [6 : "blue"], 6]"#;
+    let original = run(
+        &src.replace("push(", "Array.push("),
+        &RunOptions {
+            version: Version::V5,
+            ..RunOptions::default()
+        },
+    );
+    assert_eq!(original.result.as_deref(), Some(expected));
+    for optimize in [false, true] {
+        let c = runs_to(
+            &[("main.lsx", src)],
+            &CompileOptions {
+                optimize,
+                ..CompileOptions::default()
+            },
+            expected,
+        );
+        let v4 = c.outputs.iter().find(|o| o.version == Version::V4).unwrap();
+        assert!(!v4.text.contains("enum "), "{}", v4.text);
+        let ops = run(
+            &v4.text,
+            &RunOptions {
+                version: Version::V4,
+                ..RunOptions::default()
+            },
+        )
+        .ops;
+        assert!(ops < original.ops, "{ops} ≥ {}", original.ops);
+    }
+}
