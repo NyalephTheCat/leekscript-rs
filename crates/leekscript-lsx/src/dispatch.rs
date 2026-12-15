@@ -80,38 +80,38 @@ impl Dispatch {
     fn rewrite_all(&mut self, stmts: &mut Vec<Stmt>) {
         let mut out = Vec::with_capacity(stmts.len());
         for s in stmts.drain(..) {
-            match self.rewrite(s) {
-                Ok(new) => {
+            match self.rewrite(&s) {
+                Some(new) => {
                     self.count += 1;
                     out.extend(new);
                 }
-                Err(s) => out.push(s),
+                None => out.push(s),
             }
         }
         *stmts = out;
     }
 
-    fn rewrite(&mut self, s: Stmt) -> Result<Vec<Stmt>, Stmt> {
+    fn rewrite(&mut self, s: &Stmt) -> Option<Vec<Stmt>> {
         let span = s.span;
         match &s.kind {
             StmtKind::Return(ReturnStmt {
                 value: Some(e),
                 optional: false,
             }) => match &e.kind {
-                ExprKind::Match(m) => build(m, Sink::Return, 2, span).map(|w| vec![w]).ok_or(s),
-                _ => Err(s),
+                ExprKind::Match(m) => build(m, Sink::Return, 2, span).map(|w| vec![w]),
+                _ => None,
             },
             StmtKind::Expr(e) => match &e.kind {
-                ExprKind::Match(m) => build(m, Sink::Discard, 3, span).map(|w| vec![w]).ok_or(s),
+                ExprKind::Match(m) => build(m, Sink::Discard, 3, span).map(|w| vec![w]),
                 ExprKind::Binary {
                     op, left, right, ..
                 } if op.is_assignment() && simple_target(left) => match &right.kind {
-                    ExprKind::Match(m) => build(m, Sink::Assign(*op, (**left).clone()), 3, span)
-                        .map(|w| vec![w])
-                        .ok_or(s),
-                    _ => Err(s),
+                    ExprKind::Match(m) => {
+                        build(m, Sink::Assign(*op, (**left).clone()), 3, span).map(|w| vec![w])
+                    }
+                    _ => None,
                 },
-                _ => Err(s),
+                _ => None,
             },
             StmtKind::Var(d) if d.items.len() == 1 && d.annotations.is_empty() => {
                 let item = &d.items[0];
@@ -120,18 +120,16 @@ impl Dispatch {
                     ..
                 }) = &item.init
                 else {
-                    return Err(s);
+                    return None;
                 };
                 let target = Expr {
                     kind: ExprKind::Ident(item.name.name.clone()),
                     span: item.name.span,
                 };
-                let Some(switch) = build(m, Sink::Assign(BinaryOp::Assign, target), 4, span) else {
-                    return Err(s);
-                };
+                let switch = build(m, Sink::Assign(BinaryOp::Assign, target), 4, span)?;
                 let mut decl = d.clone();
                 decl.items[0].init = None;
-                Ok(vec![
+                Some(vec![
                     Stmt {
                         kind: StmtKind::Var(decl),
                         span,
@@ -139,7 +137,7 @@ impl Dispatch {
                     switch,
                 ])
             }
-            _ => Err(s),
+            _ => None,
         }
     }
 }
