@@ -1,18 +1,19 @@
 //! lsx: a LeekScript superset compiled to plain LeekScript 4 and 5 (unofficial).
 //!
 //! lsx sources are LeekScript with the version 5 grammar, `include` kept, and compile-time
-//! meaning attached to a few annotations. [`compile`] parses a program, rewrites the tree with
+//! meaning attached to a few annotations. [`compile()`] parses a program, rewrites the tree with
 //! passes ([`visit`]) and prints one bundled file per target version ([`print`]).
 //!
 //! | Feature | Pass |
 //! |---|---|
-//! | `include` bundled into one file | [`compile`] |
+//! | `include` bundled into one file | [`mod@compile`] |
 //! | `@define` constants, `@cfg` declarations, dead branches folded | [`define`] |
 //! | `@comptime` functions and globals evaluated at build time, tables as `static final` | [`comptime`] |
 //! | `@inline` functions expanded at their calls | [`inline`] |
 //! | v5-only syntax lowered for a v4 output | [`lower`] |
 //! | fewer operations: inlining, null tests, compound assignments, halvings | [`opt`] |
 //! | `clone(instance)` through the class's field initialisers | [`copy`] |
+//! | field reads of `this` hoisted out of loops | [`hoist`] |
 //!
 //! Design: leekwars-dev `docs/design/bloom.md` §3.
 
@@ -20,6 +21,7 @@ pub mod compile;
 pub mod comptime;
 pub mod copy;
 pub mod define;
+pub mod hoist;
 pub mod inline;
 pub mod lower;
 pub mod normalize;

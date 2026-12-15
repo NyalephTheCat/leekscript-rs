@@ -50,6 +50,8 @@ pub struct Stats {
     pub halvings: usize,
     /// `clone(instance)` calls made copies through field initialisers ([`crate::copy`]).
     pub copies: usize,
+    /// Field reads of `this` hoisted out of loops ([`crate::hoist`]).
+    pub hoisted: usize,
 }
 
 /// Optimises `program` (the text its spans index is `source`) for `version`, run in
@@ -82,6 +84,9 @@ pub fn optimize(program: &mut Program, source: &str, version: Version, strict: b
         let mut ap = Apply { plan: p.plan };
         walk_program(&mut ap, program);
     }
+    // Last: inlined getters have become field reads.
+    let a = analyze_program(program, source, version.number(), strict);
+    stats.hoisted = crate::hoist::run(program, &a);
     stats
 }
 

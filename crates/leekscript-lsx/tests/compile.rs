@@ -378,3 +378,121 @@ return [c1.id, c1.life, c1.x, c1.name, c1.noInit, c1.arr === u.arr, c1.ef === u.
         assert_eq!(plain - fast, saved, "v{}\n{text}", version.number());
     }
 }
+
+#[test]
+fn field_reads_hoisted_out_of_loops() {
+    let src = r#"
+class N { integer v = 1 }
+class S {
+    integer n = 50
+    Array<integer> data = []
+    real scale = 2.0
+    integer counter = 0
+    N none
+    constructor() { for (var i = 0; i < 50; i++) push(data, i) }
+    real sum() {
+        real s = 0
+        for (var i = 0; i < n; i++) s += data[i] * scale
+        return s
+    }
+    integer bump() {
+        // n is read in the condition, counter written: counter stays a field read.
+        for (var i = 0; i < n; i++) counter += 1
+        return counter
+    }
+    void grow() { scale = scale * 1.0 }
+    real withCalls() {
+        // scale is written outside constructors (grow) and the loop calls user code.
+        real s = 0
+        for (var i = 0; i < n; i++) { grow(); s += scale + data[i] }
+        return s
+    }
+    integer lambdas() {
+        var fs = []
+        for (var i = 0; i < 3; i++) push(fs, () => n + data[i])
+        n = 10
+        return fs[2]()
+    }
+    integer nulls() {
+        var k = 0
+        for (var i = 0; i < 3; i++) if (none == null && none == null) k++
+        return k
+    }
+}
+var s = new S()
+return [s.sum(), s.bump(), s.withCalls(), s.nulls(), s.lambdas()]
+"#;
+    let expected = "[2450.0, 50, 1325.0, 3, 13]";
+    for version in [Version::V4, Version::V5] {
+        let ops = |optimize: bool| {
+            let c = runs_to(
+                &[("main.lsx", src)],
+                &CompileOptions {
+                    optimize,
+                    targets: vec![version],
+                    ..CompileOptions::default()
+                },
+                expected,
+            );
+            let o = &c.outputs[0];
+            (
+                run(
+                    &o.text,
+                    &RunOptions {
+                        version,
+                        ..RunOptions::default()
+                    },
+                )
+                .ops,
+                o.text.clone(),
+                o.stats.hoisted,
+            )
+        };
+        let ((plain, _, _), (fast, text, hoisted)) = (ops(false), ops(true));
+        assert!(
+            !text.contains("this.counter;")
+                && !text.contains("this.scale;\n\t\tfor (var i = 0; i < __lsxF"),
+            "{text}"
+        );
+        assert!(hoisted >= 3, "{hoisted}\n{text}");
+        assert!(
+            plain - fast > 150,
+            "v{}: {plain} → {fast}\n{text}",
+            version.number()
+        );
+    }
+}
+
+#[test]
+fn hoisting_sees_constructors_writing_other_objects() {
+    let src = r#"
+class P {
+    integer v = 0
+    constructor(Q q) { q.v = q.v + 1 }
+}
+class Q {
+    integer v = 0
+    integer run() {
+        integer s = 0
+        for (var i = 0; i < 4; i++) { new P(this); s += v + v }
+        return s
+    }
+}
+return new Q().run()
+"#;
+    for version in [Version::V4, Version::V5] {
+        let c = runs_to(
+            &[("main.lsx", src)],
+            &CompileOptions {
+                targets: vec![version],
+                ..CompileOptions::default()
+            },
+            "20",
+        );
+        assert!(
+            !c.outputs[0].text.contains("__lsxF"),
+            "{}",
+            c.outputs[0].text
+        );
+    }
+}
