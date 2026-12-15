@@ -1,0 +1,82 @@
+# lsx
+
+lsx is a superset of LeekScript compiled to plain LeekScript 4 and 5 (unofficial; crate
+`leekscript-lsx`). Sources are LeekScript with the version 5 grammar, `include` kept, the
+library called in its free form (`push(a, x)`, `count(a)`: valid in 4; the v5 output gets the
+namespace form), and annotations with a compile-time meaning. The goal: write code the way it
+reads best, and get what a careful hand would write for the operation counter.
+
+```leekscript
+include("geo")
+
+@define global DEBUG = false
+
+@record class Pos { integer x integer y }
+
+@memo function distance(integer a, integer b) { return getCellDistance(a, b) }
+
+@inline function far(Pos p, integer r) { return p.x * p.x + p.y * p.y > r * r }
+
+var p = new Pos(2, 3)
+if (DEBUG) debug("at ${p}")
+```
+
+## Building
+
+```text
+lsc lsx build main.lsx            # build/main.v4.leek, build/main.v5.leek (+ .map.json)
+lsc lsx build main.lsx --target 4 -o out -D DEBUG=true -F boss
+```
+
+| Option | Meaning |
+|---|---|
+| `-o DIR` | output folder (default `build/` next to the file) |
+| `--target N` | output version, repeatable (default 4 and 5) |
+| `-D NAME=VALUE` | value of a `@define` constant |
+| `-F NAME` | enable the `@cfg("NAME")` declarations |
+| `--strict` | the AI runs in strict mode: the optimiser keeps every static type (and can do more) |
+| `--no-opt` | the program as written, without the optimiser |
+| `--manifest FILE` | host manifest (fight functions) for checking the outputs |
+
+Each output is checked as the game would check it; the summary line counts what the optimiser
+rewrote. A source map (`<stem>.vN.map.json`: output line → file and line) goes with each output.
+
+## Language
+
+| Feature | What it becomes |
+|---|---|
+| `include("x")` | bundled into one file (`x.lsx`, `x.leek` or `x.ls`) |
+| `@define global NAME = literal` | the literal at every read; `-D` overrides it; `if (NAME)` folds away |
+| `@cfg("feature") function …` | kept only when the build enables `feature` |
+| `@comptime global T = f()` | evaluated at build time; a table becomes a `static final` field (1 operation to initialise, 0 to read) |
+| `@comptime function f()` | build time only |
+| `@inline function f(a) { return e }` | `e` at each call (a call costs 1) |
+| `@memo function f(…)` | results cached per turn (`@memo("fight")`: per fight) |
+| `@record class C { … }` | constructor from the fields, `copy`, `equals`, `hash`, `compare`, `string` |
+| `@derive("copy", "equals")` | the named methods only; called methods are generated anyway |
+| `enum Dir { N, S }` | v5: as is; v4: integer or string constants with `static final` tables |
+| v5 syntax (`match`, `"${x}"`, `for x in a`, scope blocks, generics) | lowered for the v4 output |
+| `Array.push(a, x)`, `Math.sqrt(x)` | v4: `push(a, x)`, `sqrt(x)` (same cost) |
+
+## Optimiser
+
+Every rewrite keeps results and errors; it is taken when it saves operations (checked on the
+conformance cases: same results, fewer operations).
+
+| Pass | Rewrite |
+|---|---|
+| inlining | small functions and getters inlined at their calls |
+| null tests, compound assignments, halvings | `x != null` in conditions, `x = x + y` → `x += y`, `/ 2` |
+| constructors | constructor assignments of constant-ish values become field initialisers (free) |
+| copies | `clone(instance)` through the field initialisers |
+| caching | repeated reads (`this.f`, `o.f`, `count(a)`, `a[i]`) cached in locals out of loops and across runs of statements, when nothing in between can change them |
+| specialisation | a function or static method called with a literal argument gets a copy with it folded in, when that removes branches |
+
+## Editors
+
+The language server analyses an `.lsx` program through its LeekScript 4 lowering, with
+positions in the lsx sources: diagnostics (the compiler's own errors under source `lsx`),
+hover, go to definition, completion and formatting work on `.lsx` files. In VS Code, **Show
+Generated LeekScript (lsx)** (editor title button) opens the v4 output beside the source, with
+the usual operation lenses, and regenerates it on save. The outputs live in
+`~/.cache/leekscript/lsx/`.

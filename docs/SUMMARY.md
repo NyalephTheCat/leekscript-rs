@@ -16,6 +16,7 @@
 - [Compiled AI plugins](plugins.md)
 - [Operation profiles](profiling.md)
 - [Language bindings](bindings.md)
+- [lsx: a LeekScript superset](lsx.md)
 
 # Project
 
