@@ -140,9 +140,18 @@ pub fn run(program: &mut Program) -> Vec<Error> {
             main.scan_stmt(s);
         }
     }
+    let functions: HashSet<String> = program
+        .statements
+        .iter()
+        .filter_map(|s| match &s.kind {
+            StmtKind::Function(f) => Some(f.name.name.clone()),
+            _ => None,
+        })
+        .collect();
     let mut x = Expand {
         fns: &fns,
         top: &top,
+        functions: &functions,
         caller: main,
         depth: 0,
         errors: Vec::new(),
@@ -324,6 +333,8 @@ impl VisitMut for Decls<'_> {
 struct Expand<'a> {
     fns: &'a HashMap<String, BlockFn>,
     top: &'a HashSet<String>,
+    /// Top-level functions (never null).
+    functions: &'a HashSet<String>,
     caller: Caller,
     depth: usize,
     errors: Vec<Error>,
@@ -519,9 +530,16 @@ impl Expand<'_> {
             }
         }
         let mut body = f.body.clone();
+        let never_null: HashSet<String> = self
+            .functions
+            .iter()
+            .filter(|f| !self.caller.locals.contains(*f))
+            .cloned()
+            .collect();
         let mut sub = Subst {
             subst: &subst,
             renames: &renames,
+            never_null: &never_null,
         };
         for s in &mut body {
             sub.visit_stmt(s);
@@ -553,6 +571,9 @@ impl VisitMut for Expand<'_> {
 struct Subst<'a> {
     subst: &'a HashMap<String, Expr>,
     renames: &'a HashMap<String, String>,
+    /// Function names given as arguments compare unequal to `null`: `then != null` with a
+    /// function for `then` is `true` (with `null`, the folding passes take it).
+    never_null: &'a HashSet<String>,
 }
 
 impl Subst<'_> {
@@ -587,6 +608,28 @@ impl VisitMut for Subst<'_> {
             } else if let Some(r) = self.renames.get(n) {
                 e.kind = ExprKind::Ident(r.clone());
             }
+            return;
+        }
+        let param_vs_null = match &e.kind {
+            ExprKind::Binary {
+                op: op @ (BinaryOp::Eq | BinaryOp::Ne | BinaryOp::StrictEq | BinaryOp::StrictNe),
+                left,
+                right,
+                ..
+            } => {
+                let function_arg = |x: &Expr| {
+                    matches!(&x.kind, ExprKind::Ident(p) if matches!(
+                        self.subst.get(p).map(|a| &a.kind),
+                        Some(ExprKind::Ident(f)) if self.never_null.contains(f)))
+                };
+                let null = |x: &Expr| matches!(x.kind, ExprKind::Null);
+                ((function_arg(left) && null(right)) || (null(left) && function_arg(right)))
+                    .then_some(matches!(op, BinaryOp::Ne | BinaryOp::StrictNe))
+            }
+            _ => None,
+        };
+        if let Some(b) = param_vs_null {
+            e.kind = ExprKind::Bool(b);
             return;
         }
         walk_expr(self, e);

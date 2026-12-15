@@ -235,6 +235,8 @@ pub fn run(program: &mut Program) -> Vec<Error> {
                         .filter(|a| a.name.name == "inline")
                         .cloned()
                         .collect();
+                    // Expression `@inline` methods stay inlinable ([`crate::inline`]), with
+                    // their types (`@inline("value")`: the fields' variables have them).
                     let block = !inline.is_empty()
                         && !matches!(
                             body.statements.as_slice(),
@@ -246,6 +248,26 @@ pub fn run(program: &mut Program) -> Vec<Error> {
                                 ..
                             }]
                         );
+                    let inline: Vec<Annotation> = if block {
+                        inline
+                    } else {
+                        inline
+                            .into_iter()
+                            .map(|mut a| {
+                                a.args = vec![AnnotationArg {
+                                    name: None,
+                                    value: Expr {
+                                        kind: ExprKind::String(StringLit {
+                                            value: "value".into(),
+                                            raw: "\"value\"".into(),
+                                        }),
+                                        span: a.span,
+                                    },
+                                }];
+                                a
+                            })
+                            .collect()
+                    };
                     let mut all: Vec<Param> = st
                         .fields
                         .iter()
@@ -264,7 +286,7 @@ pub fn run(program: &mut Program) -> Vec<Error> {
                     receivers.insert(fname.clone(), class.clone());
                     methods_out.push(Stmt {
                         kind: StmtKind::Function(Box::new(FunctionDecl {
-                            annotations: if block { inline } else { Vec::new() },
+                            annotations: inline,
                             name: Ident {
                                 name: fname,
                                 span: name.span,

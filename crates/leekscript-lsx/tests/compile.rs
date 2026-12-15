@@ -3447,3 +3447,25 @@ return [a, u.life, u.alive, u.maxLife]
         assert!(msgs.iter().any(|m| m.contains(want)), "{src}: {msgs:?}");
     }
 }
+
+#[test]
+fn block_inline_callbacks() {
+    // A function or `null` given for a callback parameter: the test is decided at build time.
+    let src = r#"
+global OUT = []
+@inline function each(x, then) {
+	push(OUT, x)
+	if (then != null) then(x)
+}
+function twice(x) { push(OUT, 2 * x) }
+function f(integer n) {
+	each(n, twice)
+	each(n + 1, null)
+	return OUT
+}
+return f(count([1, 2, 3]))
+"#;
+    let c = runs_to(&[("main.lsx", src)], &CompileOptions::default(), "[3, 6, 4]");
+    let t = &c.outputs[0].text;
+    assert!(!t.contains("null"), "{t}");
+}
