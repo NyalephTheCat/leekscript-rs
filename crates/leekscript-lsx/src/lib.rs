@@ -29,6 +29,7 @@
 //! Design: leekwars-dev `docs/design/bloom.md` §3.
 
 pub mod adts;
+pub(crate) mod chain;
 pub mod compile;
 pub mod comprehensions;
 pub mod comptime;
@@ -54,6 +55,7 @@ pub mod print;
 pub mod scalars;
 pub mod shake;
 pub mod singleton;
+pub mod size;
 pub mod specialise;
 pub mod tuples;
 pub mod unroll;

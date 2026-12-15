@@ -84,6 +84,9 @@ pub struct Output {
     pub lines: Vec<(u32, u32, u32)>,
     /// What the optimiser rewrote.
     pub stats: opt::Stats,
+    /// The Java methods Leek Wars makes of it, estimated sizes, largest first
+    /// ([`crate::size`]).
+    pub methods: Vec<crate::size::Method>,
 }
 
 /// The result of [`compile`].
@@ -369,6 +372,19 @@ pub fn compile(
             };
             stats.specialised = f.specialised;
             stats.dispatched = f.dispatched;
+            for span in crate::size::long_strings(&mut tree) {
+                errors.push(Error::new(
+                    format!(
+                        "string literal longer than {} bytes: Leek Wars refuses it (CODE_TOO_LARGE)",
+                        crate::size::MAX_STRING
+                    ),
+                    span,
+                ));
+            }
+            if !errors.is_empty() {
+                break;
+            }
+            let methods = crate::size::estimate(&mut tree);
             match print_program(&tree, &PrintOptions { version }) {
                 Ok(p) => {
                     let lines = p
@@ -384,6 +400,7 @@ pub fn compile(
                         text: p.text,
                         lines,
                         stats,
+                        methods,
                     });
                 }
                 Err(e) => errors.push(Error::new(e.to_string(), Span::default())),

@@ -95,11 +95,38 @@ conformance cases: same results, fewer operations).
 | arrays split | a local or global array literal used only as `a[0]`, `a[1]`, … (literal indexes, as in an unrolled loop) becomes one variable per element (an element access costs 1 more than a variable). Not in strict mode; `+=`, `++` on an element only when it is a number or boolean |
 | constants | locals initialised with a literal and never written, and `static final` scalars, replaced by their literal where an operator, condition or index reads them; arithmetic, bit operations and string concatenation on literals computed (`y * 2 + 1` costs 3, a literal 0) |
 
+## Code size
+
+Leek Wars compiles the main block and each function, method and anonymous function into a
+Java method, limited to 65 535 bytes of bytecode: beyond it the AI is refused
+(`CODE_TOO_LARGE`, farmer log code 66) and never runs. Measured on the Java generator (v4 and
+v5 alike), what fits in one method:
+
+| Construct | Fits | Refused |
+|---|---|---|
+| integer array literal | 5 500 elements | 6 000 |
+| array of pairs `[[a, b], …]` | 1 875 | 2 000 |
+| map literal | 2 000 entries | 4 000 |
+| `x += k;` statements | 3 250 | 3 500 |
+| `x = x > k ? x : k;` statements | 2 000 | 2 500 |
+| string literal | 65 534 bytes | 65 535 |
+| ternaries nested through their branches | 64 | 65 |
+| functions in a program | 16 000 (634 KB of source) | no limit found |
+
+The build estimates each method's size from these (`size.rs`: per statement, expression node,
+array element, map entry and call), prints the largest, and warns from 75% of the limit. A
+string literal over 65 534 bytes is an error. A `match` lowered to ternaries with more than 64
+arms whose patterns are integers (enum constants, variant tags) becomes a tree of `subject < k`
+tests over chains of at most 48 arms; with other patterns, more than 64 arms are an error
+(optimised builds make a statement `match` a switch instead).
+
 ## Editors
 
 The language server analyses an `.lsx` program through its LeekScript 4 lowering, with
 positions in the lsx sources: diagnostics (the compiler's own errors under source `lsx`),
-hover, go to definition, completion and formatting work on `.lsx` files. In VS Code, **Show
+hover, go to definition, completion and formatting work on `.lsx` files. Go to definition
+follows what the lowering removes: a variant built into an array leads to the variant, an
+inlined prelude method to the prelude (written to `~/.cache/leekscript/lsx/prelude.lsx`). In VS Code, **Show
 Generated LeekScript (lsx)** (editor title button) opens the v4 output beside the source, with
 the usual operation lenses, and regenerates it on save. The outputs live in
 `~/.cache/leekscript/lsx/`.

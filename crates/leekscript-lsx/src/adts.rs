@@ -465,7 +465,7 @@ pub fn run(program: &mut Program, source: &str, links: &mut Vec<(Span, Span)>) -
 
 /// The names declared other than as an enum variant: functions, classes, globals, variables,
 /// parameters, loop variables.
-fn collect_declared(program: &mut Program, out: &mut HashSet<String>) {
+pub(crate) fn collect_declared(program: &mut Program, out: &mut HashSet<String>) {
     struct Collect<'a>(&'a mut HashSet<String>);
     impl VisitMut for Collect<'_> {
         fn visit_stmt(&mut self, s: &mut Stmt) {
@@ -894,14 +894,14 @@ impl LowerMatch<'_> {
             },
             span,
         };
-        let test = |tags: &[usize]| {
+        let test = |tags: &[i64]| {
             tags.iter()
                 .map(|&t| Expr {
                     kind: ExprKind::Binary {
                         op: BinaryOp::Eq,
                         op_span: span,
                         left: Box::new(tag.clone()),
-                        right: Box::new(int(t as i64, span)),
+                        right: Box::new(int(t, span)),
                     },
                     span,
                 })
@@ -915,7 +915,7 @@ impl LowerMatch<'_> {
                     span,
                 })
         };
-        let mut chain = match default {
+        let otherwise = match default {
             Some(d) => paren(d),
             None => match arms.pop() {
                 Some((_, v)) => paren(v),
@@ -925,20 +925,41 @@ impl LowerMatch<'_> {
                 },
             },
         };
-        for (tags, value) in arms.into_iter().rev() {
-            let Some(cond) = test(&tags) else {
-                continue;
-            };
-            chain = paren(Expr {
-                kind: ExprKind::Ternary {
-                    cond: Box::new(cond),
-                    then: Box::new(paren(value)),
-                    otherwise: Box::new(chain),
-                },
-                span,
-            });
+        let arms: Vec<(Vec<i64>, Expr)> = arms
+            .into_iter()
+            .map(|(t, v)| (t.into_iter().map(|x| x as i64).collect(), v))
+            .collect();
+        let mut linear = |arms: Vec<(Vec<i64>, Expr)>| {
+            let mut chain = otherwise.clone();
+            for (tags, value) in arms.into_iter().rev() {
+                let Some(cond) = test(&tags) else {
+                    continue;
+                };
+                chain = paren(Expr {
+                    kind: ExprKind::Ternary {
+                        cond: Box::new(cond),
+                        then: Box::new(paren(value)),
+                        otherwise: Box::new(chain),
+                    },
+                    span,
+                });
+            }
+            chain
+        };
+        if arms.len() < crate::chain::MAX_DEPTH {
+            return linear(arms);
         }
-        chain
+        // Too deep for the official compiler: a tree on the tag.
+        let less = |k: i64| Expr {
+            kind: ExprKind::Binary {
+                op: BinaryOp::Lt,
+                op_span: span,
+                left: Box::new(tag.clone()),
+                right: Box::new(int(k, span)),
+            },
+            span,
+        };
+        crate::chain::balanced(arms, &less, &mut linear)
     }
 }
 

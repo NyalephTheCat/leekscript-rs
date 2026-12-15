@@ -17,6 +17,7 @@
 - [Operation profiles](profiling.md)
 - [Language bindings](bindings.md)
 - [lsx: a LeekScript superset](lsx.md)
+  - [lsx in practice](lsx-guide.md)
 
 # Project
 

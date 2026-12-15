@@ -714,6 +714,88 @@ impl VisitMut for Lower {
                     kind: ExprKind::Null,
                     span,
                 };
+                let tested: Vec<&MatchArm> =
+                    m.arms.iter().filter(|a| a.patterns.is_some()).collect();
+                if tested.len() > crate::chain::MAX_DEPTH {
+                    // Too deep a chain for the official compiler: a tree on integer keys.
+                    let keys: Option<Vec<(Vec<i64>, Expr)>> = tested
+                        .iter()
+                        .map(|a| {
+                            let ps = a.patterns.as_ref().expect("tested");
+                            let ks: Option<Vec<i64>> =
+                                ps.iter().map(crate::chain::int_key).collect();
+                            Some((ks?, a.value.clone()))
+                        })
+                        .collect();
+                    let Some(keys) = keys else {
+                        self.errors.push(Error::new(
+                            format!(
+                                "match of {} arms with patterns other than integers: \
+                                 LeekScript 4 refuses its chain of ternaries (CODE_TOO_LARGE); \
+                                 split it (an optimised build makes a statement match a \
+                                 switch)",
+                                tested.len()
+                            ),
+                            span,
+                        ));
+                        return;
+                    };
+                    let otherwise = m.arms.iter().find(|a| a.patterns.is_none()).map_or(
+                        Expr {
+                            kind: ExprKind::Null,
+                            span,
+                        },
+                        |a| a.value.clone(),
+                    );
+                    let test = |op: BinaryOp, k: i64| Expr {
+                        span,
+                        kind: ExprKind::Binary {
+                            op,
+                            op_span: Span::empty(span.start as usize),
+                            left: Box::new(subject.clone()),
+                            right: Box::new(crate::comptime::number(
+                                k.unsigned_abs().to_string(),
+                                k < 0,
+                                NumberValue::Integer(k),
+                                span,
+                            )),
+                        },
+                    };
+                    let mut linear = |arms: Vec<(Vec<i64>, Expr)>| {
+                        let mut chain = otherwise.clone();
+                        for (ks, value) in arms.into_iter().rev() {
+                            let Some(cond) =
+                                ks.into_iter()
+                                    .map(|k| test(BinaryOp::Eq, k))
+                                    .reduce(|a, b| Expr {
+                                        span,
+                                        kind: ExprKind::Binary {
+                                            op: BinaryOp::Or,
+                                            op_span: Span::empty(span.start as usize),
+                                            left: Box::new(a),
+                                            right: Box::new(b),
+                                        },
+                                    })
+                            else {
+                                continue;
+                            };
+                            chain = Expr {
+                                span,
+                                kind: ExprKind::Ternary {
+                                    cond: Box::new(cond),
+                                    then: Box::new(value),
+                                    otherwise: Box::new(chain),
+                                },
+                            };
+                        }
+                        Expr {
+                            kind: ExprKind::Paren(Box::new(chain)),
+                            span,
+                        }
+                    };
+                    *e = crate::chain::balanced(keys, &|k| test(BinaryOp::Lt, k), &mut linear);
+                    return;
+                }
                 // `_` is taken when no other arm matches, wherever it is written: last.
                 let arms: Vec<&MatchArm> = {
                     let mut v: Vec<&MatchArm> =

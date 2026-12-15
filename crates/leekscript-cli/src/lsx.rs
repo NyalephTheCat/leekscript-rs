@@ -127,6 +127,40 @@ pub fn build(args: &BuildArgs) -> Result<ExitCode, String> {
             }
         }
         failed |= errors > 0;
+        // Java methods near the JVM's limit (Leek Wars refuses the AI beyond it).
+        for m in out
+            .methods
+            .iter()
+            .filter(|m| m.bytes >= leekscript_lsx::size::WARN)
+        {
+            let at = if m.span.is_empty() {
+                String::new()
+            } else {
+                let loc = compiled.sources.locate(m.span.start as usize);
+                format!(
+                    " ({}:{})",
+                    compiled.sources.files()[loc.file].name,
+                    loc.pos.line
+                )
+            };
+            eprintln!(
+                "warning: {}: `{}`{at} is about {} bytes of Java bytecode, near the 65 535 limit \
+                 (beyond it Leek Wars refuses the AI: CODE_TOO_LARGE); split it",
+                path.display(),
+                m.name,
+                m.bytes
+            );
+        }
+        if let Some(m) = out.methods.first() {
+            println!(
+                "{}: largest Java method `{}`, about {} bytes of {} ({}%)",
+                path.display(),
+                m.name,
+                m.bytes,
+                leekscript_lsx::size::LIMIT,
+                m.bytes * 100 / leekscript_lsx::size::LIMIT
+            );
+        }
         let s = &out.stats;
         println!(
             "{} ({} lines, {errors} errors, {warnings} warnings; optimised: {} calls inlined, {} null tests, {} compound assignments, {} divisions, {} constructors, {} copies, {} cached reads, {} specialised functions, {} constants folded, {} shifts, {} switches, {} unused declarations removed, {} singletons, {} arrays split, {} tuple returns)",

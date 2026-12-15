@@ -76,6 +76,25 @@ pub fn front(program: &mut Program) -> Vec<Error> {
         }
     }
     if !constants.is_empty() {
+        // A bare constant as a match pattern (`A -> …`): the enum's, when one enum has it and
+        // nothing else is named so.
+        let mut declared = std::collections::HashSet::new();
+        crate::adts::collect_declared(program, &mut declared);
+        let mut owner: HashMap<String, Option<String>> = HashMap::new();
+        for (c, ks) in &constants {
+            for k in ks {
+                owner
+                    .entry(k.clone())
+                    .and_modify(|o| *o = None)
+                    .or_insert_with(|| Some(c.clone()));
+            }
+        }
+        let bare: HashMap<String, String> = owner
+            .into_iter()
+            .filter(|(k, _)| !declared.contains(k))
+            .filter_map(|(k, c)| Some((k, c?)))
+            .collect();
+        walk_program(&mut Patterns(&bare), program);
         let mut check = Exhaustive {
             constants: &constants,
             errors: &mut errors,
@@ -83,6 +102,39 @@ pub fn front(program: &mut Program) -> Vec<Error> {
         walk_program(&mut check, program);
     }
     errors
+}
+
+/// Qualifies bare enum constants in match patterns.
+struct Patterns<'a>(&'a HashMap<String, String>);
+
+impl VisitMut for Patterns<'_> {
+    fn visit_expr(&mut self, e: &mut Expr) {
+        if let ExprKind::Match(m) = &mut e.kind {
+            for p in m
+                .arms
+                .iter_mut()
+                .flat_map(|a| a.patterns.iter_mut().flatten())
+            {
+                if let ExprKind::Ident(n) = &p.kind
+                    && let Some(c) = self.0.get(n)
+                {
+                    let span = p.span;
+                    p.kind = ExprKind::Member {
+                        object: Box::new(Expr {
+                            kind: ExprKind::Ident(c.clone()),
+                            span,
+                        }),
+                        name: Ident {
+                            name: n.clone(),
+                            span,
+                        },
+                        optional: false,
+                    };
+                }
+            }
+        }
+        walk_expr(self, e);
+    }
 }
 
 struct Exhaustive<'a> {

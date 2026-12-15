@@ -2515,3 +2515,97 @@ fn v5_methods_lowered_for_v4_by_type() {
         "7",
     );
 }
+
+/// Matches of more than 64 arms: the official compiler refuses ternaries nested deeper than
+/// 64 (`CODE_TOO_LARGE`, checked on the Java generator); integer keys (enum constants,
+/// variant tags) become a tree of comparisons, other keys an error.
+#[test]
+fn long_matches_within_the_ternary_limit() {
+    let n = 150;
+    let ks: Vec<String> = (0..n).map(|i| format!("K{i}")).collect();
+    let arms: Vec<String> = (0..n)
+        .step_by(2)
+        .map(|i| format!("K{i} -> {}", i * 3))
+        .collect();
+    let plain = format!(
+        "enum K {{ {} }}\nfunction g(K e) {{ return match (e) {{ {}, K1, K3 -> -1, _ -> -2 }} }}\nreturn [g(K.K148), g(K.K0), g(K.K3), g(K.K149), g(K.K77), g(K.K76)]",
+        ks.join(", "),
+        arms.join(", ")
+    );
+    let vs: Vec<String> = (0..n).map(|i| format!("V{i}(x)")).collect();
+    let arms: Vec<String> = (0..n).map(|i| format!("V{i}(x) -> x + {i}")).collect();
+    let payload = format!(
+        "enum E {{ {} }}\nfunction f(E e) {{ return match (e) {{ {} }} }}\nreturn [f(V149(1)), f(V0(1)), f(V75(2)), f(V100(0))]",
+        vs.join(", "),
+        arms.join(", ")
+    );
+    for (src, want) in [
+        (&plain, "[444, 0, -1, -2, -2, 228]"),
+        (&payload, "[150, 1, 77, 100]"),
+    ] {
+        for optimize in [false, true] {
+            let c = runs_to(
+                &[("main.lsx", src)],
+                &CompileOptions {
+                    optimize,
+                    ..CompileOptions::default()
+                },
+                want,
+            );
+            for out in &c.outputs {
+                let p = parse(&out.text, &ParseOptions::new(out.version));
+                let d = leekscript_analysis::analyze(&p, &out.text).diagnostics;
+                assert!(
+                    !d.iter().any(|d| d.code.name() == "CODE_TOO_LARGE"),
+                    "{}",
+                    out.text
+                );
+            }
+        }
+    }
+    let arms: Vec<String> = (0..70).map(|i| format!("\"s{i}\" -> {i}")).collect();
+    let e = build(
+        &[(
+            "main.lsx",
+            &format!(
+                "var s = \"s3\"\nreturn match (s) {{ {}, _ -> -1 }}",
+                arms.join(", ")
+            ),
+        )],
+        // Optimised, a `return match` is a switch.
+        &CompileOptions {
+            optimize: false,
+            ..CompileOptions::default()
+        },
+    )
+    .errors;
+    assert!(e[0].message.contains("70 arms"), "{e:?}");
+}
+
+/// The estimated size of each Java method, and string literals past the official limit.
+#[test]
+fn java_method_sizes() {
+    let ints: Vec<String> = (0..5000).map(|i| (i % 97).to_string()).collect();
+    let src = format!(
+        "function table() {{ return [{}] }}\nreturn count(table())",
+        ints.join(", ")
+    );
+    let c = runs_to(
+        &[("main.lsx", &src)],
+        &CompileOptions {
+            optimize: false,
+            ..CompileOptions::default()
+        },
+        "5000",
+    );
+    let m = &c.outputs[0].methods[0];
+    assert_eq!(m.name, "table");
+    // 5 500 integers fit in one method, 6 000 do not (Java generator).
+    assert!(
+        m.bytes > leekscript_lsx::size::WARN && m.bytes < leekscript_lsx::size::LIMIT,
+        "{m:?}"
+    );
+    let src = format!("var s = \"{}\"\nreturn length(s)", "a".repeat(65_535));
+    let e = build(&[("main.lsx", &src)], &CompileOptions::default()).errors;
+    assert!(e[0].message.contains("65534 bytes"), "{e:?}");
+}

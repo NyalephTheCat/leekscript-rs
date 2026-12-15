@@ -92,6 +92,8 @@ pub(crate) struct Analyzer<'s> {
     strict: bool,
     pre: Vec<Diagnostic>,
     diags: Vec<Diagnostic>,
+    /// Each ternary's nesting depth through its branches (`CODE_TOO_LARGE` past 64).
+    ternary_depth: HashMap<NodeId, u32>,
     out: Analysis,
     scopes: Vec<Scope>,
     fstack: Vec<FCtx>,
@@ -209,6 +211,7 @@ impl<'s> Analyzer<'s> {
             strict,
             pre: Vec::new(),
             diags: Vec::new(),
+            ternary_depth: HashMap::new(),
             out: Analysis::default(),
             scopes: Vec::new(),
             narrowings: vec![Vec::new()],
@@ -3105,6 +3108,26 @@ impl<'s> Analyzer<'s> {
                 let (t, f) = self.cond(cond);
                 let a = self.narrowed_by(t, |s| s.expr(then));
                 let b = self.narrowed_by(f, |s| s.expr(otherwise));
+                // Nesting through the branches only (a branch that is itself a ternary,
+                // parentheses aside); reported by the ternary reaching 65
+                // (`LeekTernaire.java:414-420`).
+                let depth = 1 + [then, otherwise]
+                    .iter()
+                    .map(|x| {
+                        let x = strip_parens(x);
+                        match x.kind {
+                            ExprKind::Ternary { .. } => {
+                                self.ternary_depth.get(&NodeId::of(x)).copied().unwrap_or(0)
+                            }
+                            _ => 0,
+                        }
+                    })
+                    .max()
+                    .unwrap_or(0);
+                self.ternary_depth.insert(NodeId::of(e), depth);
+                if depth == MAX_TERNARY_DEPTH + 1 {
+                    self.err(ErrorCode::CodeTooLarge, e.span, vec![String::new()]);
+                }
                 let a = if a == Type::Void { Type::Null } else { a };
                 let b = if b == Type::Void { Type::Null } else { b };
                 Type::union(vec![a, b])
@@ -5703,6 +5726,9 @@ impl EntryFacts {
         }
     }
 }
+
+/// The deepest ternary nesting through branches the official compiler accepts.
+const MAX_TERNARY_DEPTH: u32 = 64;
 
 fn strip_parens(mut e: &Expr) -> &Expr {
     while let ExprKind::Paren(x) = &e.kind {
