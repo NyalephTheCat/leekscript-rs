@@ -10,6 +10,7 @@
 //! | `@define` constants, `@cfg` declarations, dead branches folded | [`define`] |
 //! | `@comptime` functions and globals evaluated at build time, tables as `static final` | [`comptime`] |
 //! | `@inline` functions expanded at their calls | [`inline`] |
+//! | `copy`/`equals`/`hash`/`compare`/`string` and `@record` generated | [`derive`] |
 //! | v5-only syntax lowered for a v4 output | [`lower`] |
 //! | v5 enums as `static final` tables and literals in a v4 output | [`enums`] |
 //! | fewer operations: inlining, null tests, compound assignments, halvings | [`opt`] |
@@ -24,6 +25,7 @@ pub mod comptime;
 pub mod copy;
 pub mod ctor;
 pub mod define;
+pub mod derive;
 pub mod enums;
 pub mod hoist;
 pub mod inline;

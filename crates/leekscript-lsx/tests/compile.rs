@@ -667,3 +667,63 @@ return [q.a, q.b, q.c, q.arr, q.s, q.d, q2.a, q2.b, q2.s, q.a, t.a, t.arr === q.
         );
     }
 }
+
+#[test]
+fn derived_methods() {
+    let src = r#"
+@record
+class Pos {
+    integer x
+    integer y
+    boolean up = false
+}
+class Unit {
+    integer id
+    integer? cell = null
+    real life = 1.5
+    string name = "u"
+    constructor(integer i) { id = i }
+}
+class Hero extends Unit {
+    integer lvl = 3
+    constructor(integer i) { super(i) }
+}
+var a = new Pos(1, 2)
+var b = new Pos(1, 2)
+var c = new Pos(2, 0)
+Unit u = new Unit(4)
+Unit v = u.copy()
+v.life = 9.0
+Hero h = new Hero(5)
+Hero h2 = h.copy()
+var sorted = [c, b, a]
+sort(sorted, (p, q) => p.compare(q))
+return [a.equals(b), a.equals(c), a.hash() == b.hash(), a.hash() == c.hash(), a.compare(c), c.compare(a), a.compare(b),
+    string(a), u.equals(v), u.life, v.life, string(u), h.equals(h2), h2 instanceof Hero, string(h2), u.equals(h), a.equals(null), sorted[0].x, u.string()]
+"#;
+    let expected = r#"[true, false, true, false, -1, 1, 0, "Pos {x: 1, y: 2, up: false}", false, 1.5, 9.0, "Unit {id: 4, cell: null, life: 1.5, name: "u"}", true, true, "Hero {id: 5, cell: null, life: 1.5, name: "u", lvl: 3}", false, false, 2, "Unit {id: 4, cell: null, life: 1.5, name: "u"}"]"#;
+    for optimize in [false, true] {
+        runs_to(
+            &[("main.lsx", src)],
+            &CompileOptions {
+                optimize,
+                ..CompileOptions::default()
+            },
+            expected,
+        );
+    }
+    // Asked for, impossible: an error at the class.
+    let c = build(
+        &[(
+            "main.lsx",
+            "@derive(\"hash\")\nclass R { real r = 1.0 }\nreturn 0\n",
+        )],
+        &CompileOptions::default(),
+    );
+    let errors: Vec<String> = c.errors.iter().map(|e| c.render(e)).collect();
+    assert!(
+        errors.len() == 1
+            && errors[0].contains("cannot derive R.hash(): field r is not integer or boolean"),
+        "{errors:?}"
+    );
+}

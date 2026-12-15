@@ -14,7 +14,7 @@ use leekscript_syntax::{IncludeResolver, ParseOptions, SourceMap, Version, parse
 
 use crate::print::{PrintOptions, print_program};
 use crate::visit::{VisitMut, walk_block, walk_member, walk_program, walk_stmt};
-use crate::{comptime, define, enums, inline, lower, opt};
+use crate::{comptime, define, derive, enums, inline, lower, opt};
 
 /// Options of [`compile`].
 #[derive(Debug, Clone)]
@@ -184,6 +184,9 @@ pub fn compile(
     if errors.is_empty() {
         errors.extend(inline::run(&mut program));
     }
+    if errors.is_empty() {
+        errors.extend(derive::run(&mut program, sources.text()));
+    }
     walk_program(&mut StripLsxAnnotations, &mut program);
     let mut outputs = Vec::new();
     if errors.is_empty() {
@@ -247,7 +250,9 @@ pub fn compile(
 }
 
 /// lsx annotation names: they mean something to the compiler only.
-const LSX_ANNOTATIONS: &[&str] = &["inline", "comptime", "define", "cfg", "record"];
+const LSX_ANNOTATIONS: &[&str] = &[
+    "inline", "comptime", "define", "cfg", "record", "derive", "memo",
+];
 
 /// Removes the lsx annotations from the tree (the output is plain LeekScript).
 struct StripLsxAnnotations;

@@ -83,6 +83,15 @@ pub fn print_program(program: &Program, options: &PrintOptions) -> Result<Printe
 }
 
 /// Prints one expression (for tests and diagnostics).
+pub fn type_text(t: &TypeExpr) -> String {
+    let mut p = Printer::new(&PrintOptions {
+        version: Version::V5,
+    });
+    p.ty(t);
+    p.out
+}
+
+/// Prints an expression.
 pub fn print_expr(e: &Expr, options: &PrintOptions) -> Result<String, PrintError> {
     let mut p = Printer::new(options);
     p.expr(e, MIN, true)?;
