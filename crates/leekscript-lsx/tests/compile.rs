@@ -1100,3 +1100,43 @@ return [zeroes([3, 0, 5, 0]), drain([1, 2, 3]), drainAlias([1, 2, 3, 4]), growin
         );
     }
 }
+
+#[test]
+fn v5_namespace_calls_lowered_for_v4() {
+    let src = r#"
+var a = [3, 1]
+Array.push(a, 2)
+var s = Math.sqrt(16) + Number.abs(-2)
+return [a, s, Array.count(a), String.length("abc"), Math.max(2, 9)]
+"#;
+    let c = runs_to(
+        &[("main.lsx", src)],
+        &CompileOptions::default(),
+        "[[3, 1, 2], 6.0, 3, 3, 9]",
+    );
+    let v4 = &c
+        .outputs
+        .iter()
+        .find(|o| o.version == Version::V4)
+        .unwrap()
+        .text;
+    assert!(
+        v4.contains("push(a, 2);") && v4.contains("sqrt(16) + abs(-2)"),
+        "{v4}"
+    );
+    // A v5-only namespace function has no v4 form.
+    let c = build(
+        &[("main.lsx", "return Set.sum(<1, 2>)")],
+        &CompileOptions {
+            targets: vec![Version::V4],
+            ..CompileOptions::default()
+        },
+    );
+    let errors: Vec<String> = c.errors.iter().map(|e| c.render(e)).collect();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("Set.sum has no LeekScript 4 form")),
+        "{errors:?}"
+    );
+}

@@ -14,6 +14,9 @@
 //! methods and namespaces; the v5 output calls the namespace form (`Array.push(a, x)`,
 //! `Math.sqrt(x)`), which costs the same as the v4 free call (operations spec §2.4).
 //!
+//! For a v4 output, v5 namespace calls written in lsx (`Array.push(a, x)`, `Math.sqrt(x)`)
+//! become the free functions (`push(a, x)`, `sqrt(x)`).
+//!
 //! `match` compares with loose equality in v5 and with `==` here: lsx requires patterns of the
 //! subject's kind. Modules (`import`, `export`, `package`, `depends`) have no v4 form: lsx
 //! programs use `include`, which the compiler bundles.
@@ -26,12 +29,123 @@ use crate::visit::{VisitMut, walk_expr, walk_member, walk_program, walk_stmt};
 
 /// Lowers `program` in place; returns what could not be lowered.
 pub fn to_v4(program: &mut Program) -> Vec<Error> {
+    let mut n = Namespaces {
+        scopes: vec![top_names(program)],
+        errors: Vec::new(),
+    };
+    walk_program(&mut n, program);
     let mut l = Lower {
         type_vars: Vec::new(),
-        errors: Vec::new(),
+        errors: n.errors,
     };
     walk_program(&mut l, program);
     l.errors
+}
+
+/// Names declared at the top level (they shadow library names everywhere).
+fn top_names(program: &Program) -> std::collections::HashSet<String> {
+    let mut top = std::collections::HashSet::new();
+    for s in &program.statements {
+        match &s.kind {
+            StmtKind::Function(f) => {
+                top.insert(f.name.name.clone());
+            }
+            StmtKind::Class(c) => {
+                top.insert(c.name.name.clone());
+            }
+            StmtKind::Global(g) => top.extend(g.items.iter().map(|i| i.name.name.clone())),
+            StmtKind::Var(v) => top.extend(v.items.iter().map(|i| i.name.name.clone())),
+            _ => {}
+        }
+    }
+    top
+}
+
+/// v5 namespace calls (`Array.push(a, x)`, `Math.sqrt(x)`, `Number` for `Math`) as the free
+/// functions of v4 (`push(a, x)`, `sqrt(x)`: same cost). A namespace function without a v4
+/// form is an error. (The method form `a.push(x)` needs the receiver's type: not lowered.)
+struct Namespaces {
+    scopes: Vec<std::collections::HashSet<String>>,
+    errors: Vec<Error>,
+}
+
+impl Namespaces {
+    fn shadowed(&self, n: &str) -> bool {
+        self.scopes.iter().any(|s| s.contains(n))
+    }
+}
+
+impl VisitMut for Namespaces {
+    fn visit_stmt(&mut self, s: &mut Stmt) {
+        if let StmtKind::Function(f) = &mut s.kind {
+            let scope = locals_of(&mut f.params, &mut f.body);
+            self.scopes.push(scope);
+            walk_stmt(self, s);
+            self.scopes.pop();
+            return;
+        }
+        walk_stmt(self, s);
+    }
+
+    fn visit_member(&mut self, m: &mut ClassMember) {
+        let scope = match &mut m.kind {
+            MemberKind::Method { params, body, .. } | MemberKind::Constructor { params, body } => {
+                locals_of(params, body)
+            }
+            MemberKind::Field { .. } => std::collections::HashSet::new(),
+        };
+        self.scopes.push(scope);
+        walk_member(self, m);
+        self.scopes.pop();
+    }
+
+    fn visit_expr(&mut self, e: &mut Expr) {
+        if let ExprKind::Function(f) = &mut e.kind {
+            let scope = locals_of(&mut f.params, &mut f.body);
+            self.scopes.push(scope);
+            walk_expr(self, e);
+            self.scopes.pop();
+            return;
+        }
+        walk_expr(self, e);
+        let ExprKind::Call { callee, .. } = &mut e.kind else {
+            return;
+        };
+        let ExprKind::Member {
+            object,
+            name,
+            optional: false,
+        } = &callee.kind
+        else {
+            return;
+        };
+        let ExprKind::Ident(class) = &object.kind else {
+            return;
+        };
+        if self.shadowed(class) {
+            return;
+        }
+        let class = if class == "Number" { "Math" } else { class };
+        let v5 = |d: &&leekscript_runtime::stdlib::FnDef| {
+            d.class == Some(class)
+                && d.method_name() == name.name
+                && d.since <= 5
+                && d.until.is_none_or(|(u, _)| u >= 5)
+        };
+        let Some(def) = leekscript_runtime::stdlib::FUNCTIONS.iter().find(v5) else {
+            return;
+        };
+        if def.since <= 4 && def.until.is_none_or(|(u, _)| u >= 4) {
+            let span = callee.span;
+            callee.kind = ExprKind::Ident(def.name.to_string());
+            callee.span = span;
+        } else {
+            self.errors.push(Error::new(
+                format!("{class}.{} has no LeekScript 4 form", name.name),
+                callee.span,
+            ));
+        }
+    }
 }
 
 /// Rewrites the free calls of library functions v5 removed into their v5 form; returns the
