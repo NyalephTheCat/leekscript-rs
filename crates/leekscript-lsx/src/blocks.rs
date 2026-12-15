@@ -36,7 +36,7 @@ use leekscript_syntax::ast::*;
 use leekscript_syntax::{Program, Span};
 
 use crate::compile::Error;
-use crate::tidy::Names;
+use crate::query::{Names, declared, has_effects, is_loop, root, written};
 use crate::visit::*;
 
 /// Nesting limit of expansions (recursion guard).
@@ -231,11 +231,7 @@ impl Check {
 
 /// The variable an assignment target writes, if it is a plain name.
 fn target_name(e: &Expr) -> Option<&str> {
-    match &e.kind {
-        ExprKind::Ident(n) => Some(n),
-        ExprKind::Paren(x) => target_name(x),
-        _ => None,
-    }
+    root(e).filter(|(_, whole)| *whole).map(|(n, _)| n)
 }
 
 impl VisitMut for Check {
@@ -250,32 +246,12 @@ impl VisitMut for Check {
             StmtKind::Function(_) | StmtKind::Class(_) | StmtKind::Global(_) => {
                 self.fail("declarations other than variables in the body", s.span);
             }
-            StmtKind::Var(d) => self
-                .locals
-                .extend(d.items.iter().map(|i| i.name.name.clone())),
             _ => {}
         }
-        let lp = matches!(
-            s.kind,
-            StmtKind::For(_)
-                | StmtKind::ForIn(_)
-                | StmtKind::ForIt(_)
-                | StmtKind::While(_)
-                | StmtKind::DoWhile(_)
-                | StmtKind::Switch(_)
-        );
-        match &s.kind {
-            StmtKind::For(f) => {
-                self.locals.insert(f.binding.name.name.clone());
-            }
-            StmtKind::ForIn(f) => {
-                self.locals.insert(f.value.name.name.clone());
-                if let Some(k) = &f.key {
-                    self.locals.insert(k.name.name.clone());
-                }
-            }
-            _ => {}
-        }
+        self.locals
+            .extend(declared(s).into_iter().map(str::to_string));
+        // (a `break` in a `switch` is the switch's)
+        let lp = is_loop(s) || matches!(s.kind, StmtKind::Switch(_));
         self.loops += usize::from(lp);
         walk_stmt(self, s);
         self.loops -= usize::from(lp);
@@ -289,26 +265,10 @@ impl VisitMut for Check {
                 self.lambda -= 1;
                 return;
             }
-            ExprKind::Binary { op, left, .. } if op.is_assignment() => {
-                if let Some(n) = target_name(left) {
-                    self.assigned.insert(n.to_string());
-                }
-            }
-            ExprKind::Unary {
-                op: UnaryOp::PreInc | UnaryOp::PreDec,
-                operand,
-                ..
-            }
-            | ExprKind::Postfix {
-                op: PostfixOp::Inc | PostfixOp::Dec,
-                operand,
-                ..
-            } => {
-                if let Some(n) = target_name(operand) {
-                    self.assigned.insert(n.to_string());
-                }
-            }
             _ => {}
+        }
+        if let Some(n) = written(e).and_then(target_name) {
+            self.assigned.insert(n.to_string());
         }
         walk_expr(self, e);
     }
@@ -338,20 +298,10 @@ struct Decls<'a>(&'a mut HashSet<String>);
 
 impl VisitMut for Decls<'_> {
     fn visit_stmt(&mut self, s: &mut Stmt) {
-        match &s.kind {
-            StmtKind::Var(d) => self.0.extend(d.items.iter().map(|i| i.name.name.clone())),
-            StmtKind::For(f) => {
-                self.0.insert(f.binding.name.name.clone());
-            }
-            StmtKind::ForIn(f) => {
-                self.0.insert(f.value.name.name.clone());
-                if let Some(k) = &f.key {
-                    self.0.insert(k.name.name.clone());
-                }
-            }
-            StmtKind::Function(_) | StmtKind::Class(_) => return,
-            _ => {}
+        if matches!(s.kind, StmtKind::Function(_) | StmtKind::Class(_)) {
+            return;
         }
+        self.0.extend(declared(s).into_iter().map(str::to_string));
         walk_stmt(self, s);
     }
 
@@ -427,28 +377,6 @@ fn block_call<'a>(
         },
         _ => None,
     }
-}
-
-/// Whether evaluating `e` may have effects (a call, an assignment, `++`/`--`, `new`).
-fn effects(e: &Expr) -> bool {
-    struct Any(bool);
-    impl VisitMut for Any {
-        fn visit_expr(&mut self, e: &mut Expr) {
-            match &e.kind {
-                ExprKind::Call { .. } => self.0 = true,
-                ExprKind::Binary { op, .. } if op.is_assignment() => self.0 = true,
-                ExprKind::Unary {
-                    op: UnaryOp::PreInc | UnaryOp::PreDec | UnaryOp::New,
-                    ..
-                }
-                | ExprKind::Postfix { .. } => self.0 = true,
-                _ => walk_expr(self, e),
-            }
-        }
-    }
-    let mut a = Any(false);
-    a.visit_expr(&mut e.clone());
-    a.0
 }
 
 /// An argument that may stand for its parameter wherever the body uses it.
@@ -598,7 +526,7 @@ impl Expand<'_> {
             };
             let span = last.span;
             let kind = match use_ {
-                Use::Statement if effects(&e) => Some(StmtKind::Expr(e)),
+                Use::Statement if has_effects(&e) => Some(StmtKind::Expr(e)),
                 Use::Statement => None,
                 Use::Return => Some(StmtKind::Return(ReturnStmt {
                     optional: false,

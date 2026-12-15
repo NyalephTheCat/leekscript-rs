@@ -19,7 +19,8 @@ use std::collections::{HashMap, HashSet};
 use leekscript_syntax::Program;
 use leekscript_syntax::ast::*;
 
-use crate::visit::{VisitMut, walk_block, walk_expr, walk_param, walk_program, walk_stmt};
+use crate::query::Names;
+use crate::visit::{VisitMut, walk_block, walk_expr, walk_program, walk_stmt};
 
 /// Runs both rewrites on `program`.
 pub fn run(program: &mut Program) {
@@ -153,55 +154,6 @@ fn readable_temporaries(program: &mut Program) {
         avoid: &avoid,
     };
     walk_program(&mut b, program);
-}
-
-/// Occurrences of every name: variables read or declared, parameters, functions, classes,
-/// type names.
-#[derive(Default)]
-pub(crate) struct Names(pub(crate) HashMap<String, usize>);
-
-impl Names {
-    pub(crate) fn add(&mut self, n: &str) {
-        *self.0.entry(n.to_string()).or_default() += 1;
-    }
-}
-
-impl VisitMut for Names {
-    fn visit_stmt(&mut self, s: &mut Stmt) {
-        match &s.kind {
-            StmtKind::Var(d) => d.items.iter().for_each(|i| self.add(&i.name.name)),
-            StmtKind::Global(g) => g.items.iter().for_each(|i| self.add(&i.name.name)),
-            StmtKind::Function(f) => self.add(&f.name.name),
-            StmtKind::Class(c) => self.add(&c.name.name),
-            StmtKind::For(f) => self.add(&f.binding.name.name),
-            StmtKind::ForIn(f) => {
-                self.add(&f.value.name.name);
-                if let Some(k) = &f.key {
-                    self.add(&k.name.name);
-                }
-            }
-            _ => {}
-        }
-        walk_stmt(self, s);
-    }
-
-    fn visit_expr(&mut self, e: &mut Expr) {
-        if let ExprKind::Ident(n) = &e.kind {
-            self.add(n);
-        }
-        walk_expr(self, e);
-    }
-
-    fn visit_param(&mut self, p: &mut Param) {
-        self.add(&p.name.name);
-        walk_param(self, p);
-    }
-
-    fn visit_type(&mut self, t: &mut TypeExpr) {
-        if let TypeKind::Named(n) = &t.kind {
-            self.add(n);
-        }
-    }
 }
 
 struct Flatten {

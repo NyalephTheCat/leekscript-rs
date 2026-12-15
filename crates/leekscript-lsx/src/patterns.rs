@@ -14,7 +14,7 @@
 
 use std::collections::HashSet;
 
-use leekscript_analysis::{Analysis, Binding, NodeId, Type, VarId};
+use leekscript_analysis::{Analysis, Binding, NodeId, Type, VarId, VarKind};
 use leekscript_syntax::ast::*;
 use leekscript_syntax::span::Span;
 
@@ -154,7 +154,8 @@ fn integer_locals(program: &mut Program, a: &Analysis) -> HashSet<VarId> {
                 && let Some(v) = self.local(left)
             {
                 use BinaryOp::*;
-                let keeps = matches!(
+                // `x op= e` of integers is an integer (not `/=`, `**=`, `??=`).
+                let integer_op = matches!(
                     op,
                     Assign
                         | AddAssign
@@ -169,19 +170,14 @@ fn integer_locals(program: &mut Program, a: &Analysis) -> HashSet<VarId> {
                         | ShrAssign
                         | UShrAssign
                 );
-                self.value(v, keeps.then_some(&**right));
+                self.value(v, integer_op.then_some(&**right));
             }
             walk_expr(self, e);
         }
     }
     let candidate = |v: &VarId| {
         a.vars.get(*v).is_some_and(|i| {
-            i.declared.is_none()
-                && !i.captured
-                && matches!(
-                    i.kind,
-                    leekscript_analysis::VarKind::Local | leekscript_analysis::VarKind::Loop
-                )
+            i.declared.is_none() && !i.captured && matches!(i.kind, VarKind::Local | VarKind::Loop)
         })
     };
     let mut ints: HashSet<VarId> = (0..a.vars.len()).filter(|v| candidate(v)).collect();

@@ -828,7 +828,7 @@ pub fn split(program: &mut Program) {
         return;
     }
     let budget = crate::size::LIMIT / 2;
-    let mut names = crate::tidy::Names::default();
+    let mut names = crate::query::Names::default();
     walk_program(&mut names, program);
     let mut bins: Vec<(Vec<ClassMember>, u32)> = Vec::new();
     let mut home: HashMap<String, usize> = HashMap::new();

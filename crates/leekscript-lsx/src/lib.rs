@@ -63,6 +63,7 @@ pub mod patterns;
 pub mod print;
 pub mod profile;
 pub mod properties;
+pub(crate) mod query;
 pub mod scalars;
 pub mod shake;
 pub mod singleton;
