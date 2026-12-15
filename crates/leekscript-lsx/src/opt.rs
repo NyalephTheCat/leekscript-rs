@@ -66,6 +66,8 @@ pub struct Stats {
     pub shaken: usize,
     /// Single-instance classes made static ([`crate::singleton`]).
     pub singletons: usize,
+    /// Arrays split into variables ([`crate::scalars`]).
+    pub scalars: usize,
 }
 
 /// Optimises `program` (the text its spans index is `source`) for `version`, run in
@@ -110,6 +112,12 @@ pub fn optimize(program: &mut Program, source: &str, version: Version, strict: b
     }
     // Inlining has exposed constant arguments.
     stats.folded = crate::fold::run(program);
+    // Arrays indexed by literals only (unrolled loops) become variables, then fold again.
+    let a = analyze_program(program, source, version.number(), strict);
+    stats.scalars = crate::scalars::run(program, &a, strict);
+    if stats.scalars > 0 {
+        stats.folded += crate::fold::run(program);
+    }
     // Last: inlined getters have become field reads.
     let a = analyze_program(program, source, version.number(), strict);
     stats.hoisted = crate::hoist::run(program, &a);

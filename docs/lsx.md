@@ -57,6 +57,7 @@ rewrote. A source map (`<stem>.vN.map.json`: output line → file and line) goes
 | `enum Dir { N, S }` | v5: as is; v4: integer or string constants with `static final` tables |
 | v5 syntax (`match`, `"${x}"`, `for x in a`, scope blocks, generics) | lowered for the v4 output |
 | `Array.push(a, x)`, `Math.sqrt(x)` | v4: `push(a, x)`, `sqrt(x)` (same cost) |
+| `for (var i in unroll(n)) body` | one copy of `body` per value, `i` a literal in each (`unroll(a, b)`, `unroll([x, y])`; with a key, the key is the position): no loop costs, and indexes fold. At most 4096 copies; the body may not `break`/`continue` the loop or assign `i` |
 
 ## Optimiser
 
@@ -74,6 +75,7 @@ conformance cases: same results, fewer operations).
 | switches | `return`/`x =`/`var x =` a `match` with integer or string literal patterns → `switch` (constant-time dispatch: 2-3 operations against 1 per pattern) |
 | tree shaking | functions, classes, globals and methods nothing reachable names removed (the host's `beforeFight`/`afterFight` kept; methods kept when the program lists them), and locals never used whose declaration has no effect |
 | single-instance classes | a class whose only instance is `global G = new C(…)`, used only through `G.x`/`G.m()` and `this.x`/`this.m()`, gets static fields and methods (a field access and an `o.m()` call each cost 1 more than their static forms) |
+| arrays split | a local or global array literal used only as `a[0]`, `a[1]`, … (literal indexes, as in an unrolled loop) becomes one variable per element (an element access costs 1 more than a variable). Not in strict mode; `+=`, `++` on an element only when it is a number or boolean |
 | constants | locals initialised with a literal and never written, and `static final` scalars, replaced by their literal where an operator, condition or index reads them; arithmetic, bit operations and string concatenation on literals computed (`y * 2 + 1` costs 3, a literal 0) |
 
 ## Editors

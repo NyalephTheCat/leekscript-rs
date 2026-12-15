@@ -9,6 +9,7 @@
 //! | `include` bundled into one file | [`mod@compile`] |
 //! | `@define` constants, `@cfg` declarations, dead branches folded | [`define`] |
 //! | `@comptime` functions and globals evaluated at build time, tables as `static final` | [`comptime`] |
+//! | loops over `unroll(…)` unrolled at build time | [`unroll`] |
 //! | `@inline` functions expanded at their calls | [`inline`] |
 //! | functions and static methods specialised for literal arguments when that folds branches | [`specialise`] |
 //! | `@memo` functions and static methods: results cached per turn or fight | [`memo`] |
@@ -42,9 +43,11 @@ pub mod memo;
 pub mod normalize;
 pub mod opt;
 pub mod print;
+pub mod scalars;
 pub mod shake;
 pub mod singleton;
 pub mod specialise;
+pub mod unroll;
 pub mod visit;
 
 pub use compile::{CompileOptions, Compiled, Error, Output, compile};

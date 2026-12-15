@@ -660,7 +660,9 @@ return [q.a, q.b, q.c, q.arr, q.s, q.d, q2.a, q2.b, q2.s, q.a, t.a, t.arr === q.
             "{text}"
         );
         assert!(
-            text.contains("new R(") || text.contains("new ks[0](4)"),
+            text.contains("new R(")
+                || text.contains("new ks[0](4)")
+                || text.contains("new ks_0(4)"),
             "{text}"
         );
         // 21 constructions of Q with 4 assignments: 8 − 3 each.
@@ -1405,5 +1407,138 @@ return [total, BRAIN.calls, count(BRAIN.seen), BRAIN.wide, T1.v + T2.v, E.m().v]
             .ops
         };
         assert!(ops(t) < ops(&p.text), "{t}");
+    }
+}
+
+#[test]
+fn unrolled_loops() {
+    let src = r#"
+@define global N = 4
+var a = [0, 0, 0, 0]
+var s = 0
+for (var i in unroll(N)) {
+	a[i] = i * 3 + 1
+	s += a[i] << i
+}
+for (var k : var v in unroll([5, 7, 9])) s += k * v
+for (var i in unroll(1, 3)) for (var j in unroll(i)) s += i * 10 + j
+var loop = 0
+for (var i = 0; i < 4; i++) { loop += i }
+return [a, s, loop]
+"#;
+    for optimize in [false, true] {
+        let c = runs_to(
+            &[("main.lsx", src)],
+            &CompileOptions {
+                optimize,
+                ..CompileOptions::default()
+            },
+            "[[1, 4, 7, 10], 193, 6]",
+        );
+        for o in &c.outputs {
+            assert!(!o.text.contains("unroll"), "{}", o.text);
+            assert!(
+                o.text.contains("a[3] = 10;") && o.text.contains("s += 21;"),
+                "{}",
+                o.text
+            );
+        }
+    }
+    for (src, error) in [
+        (
+            "for (var i in unroll(3)) { if (i) break }",
+            "unroll: the body may not break",
+        ),
+        (
+            "for (var i in unroll(3)) { i = 2 }",
+            "unroll: the body assigns `i`",
+        ),
+        (
+            "var n = 3\nfor (var i in unroll(n)) {}",
+            "unroll(n): n must be a literal",
+        ),
+        ("for (var i in unroll(5000)) {}", "unroll: 5000 copies"),
+        ("function unroll(n) { return [] }", "`unroll` is reserved"),
+    ] {
+        let c = build(&[("main.lsx", src)], &CompileOptions::default());
+        assert!(
+            c.errors
+                .first()
+                .is_some_and(|e| e.message.starts_with(error)),
+            "{src}: {:?}",
+            c.errors
+        );
+    }
+}
+
+#[test]
+fn literal_indexed_arrays_become_variables() {
+    let src = r#"
+@define global W = 6
+function plain(integer seed) {
+	var f = [0, 0, 0, 0, 0, 0]
+	for (var i = 0; i < W; i++) f[i] = (seed >> i) & 0xFF
+	var t = 0
+	for (var r = 0; r < 20; r++) {
+		for (var i = 0; i < W; i++) {
+			f[i] = (f[i] << 1 | f[(i + 1) % W] >> 7) & 0xFF
+			t += f[i]
+		}
+	}
+	return t
+}
+function rolled(integer seed) {
+	var f = [0, 0, 0, 0, 0, 0]
+	for (var i in unroll(W)) f[i] = (seed >> i) & 0xFF
+	var t = 0
+	for (var r = 0; r < 20; r++) {
+		for (var i in unroll(W)) {
+			f[i] = (f[i] << 1 | f[(i + 1) % W] >> 7) & 0xFF
+			t += f[i]
+		}
+	}
+	return t
+}
+var x = 0
+var y = 0
+for (var s = 1; s < 30; s++) { x += plain(s * 977); y += rolled(s * 977) }
+return [x, y]
+"#;
+    let expected = "[463222, 463222]";
+    let plain = runs_to(
+        &[("main.lsx", src)],
+        &CompileOptions {
+            optimize: false,
+            ..CompileOptions::default()
+        },
+        expected,
+    );
+    let c = runs_to(&[("main.lsx", src)], &CompileOptions::default(), expected);
+    for (o, p) in c.outputs.iter().zip(&plain.outputs) {
+        let t = &o.text;
+        // `rolled`'s array only: `plain` indexes with a variable.
+        assert_eq!(o.stats.scalars, 1, "{t}");
+        assert!(
+            t.contains("f_5 = (f_5 << 1 | f_0 >> 7) & 0xFF;") && t.contains("f[i]"),
+            "{t}"
+        );
+        let ops = |t: &str| {
+            run(
+                t,
+                &RunOptions {
+                    version: o.version,
+                    ..RunOptions::default()
+                },
+            )
+            .ops
+        };
+        assert!(ops(t) * 10 < ops(&p.text) * 9, "{t}");
+    }
+    // In-place updates of non-numbers stay on the array.
+    let src = "var m = [[1], 2]\nvar b = m[0]\nm[0] += 2\nm[1]++\nreturn [b, m[0], m[1]]";
+    let c = build(&[("main.lsx", src)], &CompileOptions::default());
+    assert!(c.errors.is_empty(), "{:?}", c.errors);
+    for o in &c.outputs {
+        assert_eq!(o.stats.scalars, 0, "{}", o.text);
     }
 }
