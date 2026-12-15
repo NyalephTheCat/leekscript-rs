@@ -1915,6 +1915,7 @@ impl Parser<'_> {
         let (path, path_span) = self.module_path();
         self.eat_semi();
         let span = self.span_from(start);
+        let module = path.value.clone();
         self.add_simple(Stmt {
             kind: StmtKind::Import(ImportDecl {
                 kind,
@@ -1923,7 +1924,32 @@ impl Parser<'_> {
             }),
             span,
         });
+        self.splice_module(path_span, &module);
         Ok(())
+    }
+
+    /// lsx: the imported module's top-level statements follow its first import (bundled like
+    /// an include); a module the resolver does not have is `AI_NOT_EXISTING`.
+    pub(crate) fn splice_module(&mut self, path_span: Span, path: &str) {
+        if !self.lsx {
+            return;
+        }
+        let Some(inc) = self.includes.as_ref() else {
+            return;
+        };
+        match inc.targets.get(&path_span.start).copied() {
+            Some(Some(file)) => {
+                let inc = self.includes.as_mut().expect("multi-file");
+                if !inc.parsed[file] {
+                    inc.parsed[file] = true;
+                    self.in_included_file(file, Self::statement_loop);
+                }
+            }
+            Some(None) => self
+                .diags
+                .push(crate::sources::not_existing(path, path_span)),
+            None => {}
+        }
     }
 
     fn parse_export(&mut self, annotations: Vec<Annotation>) -> PResult<()> {
@@ -1943,11 +1969,12 @@ impl Parser<'_> {
             self.add_simple(Stmt {
                 kind: StmtKind::Export(ExportDecl::From {
                     names,
-                    path,
+                    path: path.clone(),
                     path_span,
                 }),
                 span,
             });
+            self.splice_module(path_span, &path.value);
             return Ok(());
         }
         // `export` before a declaration: parse it, then wrap it.

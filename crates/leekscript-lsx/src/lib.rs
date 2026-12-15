@@ -9,6 +9,7 @@
 //! | `include` bundled into one file | [`mod@compile`] |
 //! | `@define` constants, `@cfg` declarations, dead branches folded | [`define`] |
 //! | `@comptime` functions and globals evaluated at build time, tables as `static final` | [`comptime`] |
+//! | `import` / `export` modules bundled | [`modules`] |
 //! | loops over `unroll(…)` unrolled at build time | [`unroll`] |
 //! | `@inline` functions expanded at their calls | [`inline`] |
 //! | functions and static methods specialised for literal arguments when that folds branches | [`specialise`] |
@@ -40,6 +41,7 @@ pub mod hoist;
 pub mod inline;
 pub mod lower;
 pub mod memo;
+pub mod modules;
 pub mod normalize;
 pub mod opt;
 pub mod print;

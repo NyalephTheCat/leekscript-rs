@@ -1819,3 +1819,74 @@ return s
         c.errors
     );
 }
+
+#[test]
+fn modules_are_bundled() {
+    let geo = r#"
+var calls = 0
+function helper(x) { return x * 2 }
+export function dist(a, b) { calls++; return abs(a - b) + helper(0) }
+export function used() { return calls }
+export class Pt {
+	integer x
+	constructor(integer x) { this.x = x }
+	integer far(Pt o) { return dist(x, o.x) }
+}
+"#;
+    let util = r#"
+export { dist } from "geo.lsx"
+function helper(x) { return x + 100 }
+export function bump(v) { var helper = 5; return v + helper }
+export function wrap(v) { return helper(v) }
+"#;
+    let main = r#"
+import { Pt, used } from "geo.lsx"
+import { bump as b2, wrap } from "util.lsx"
+import * as U from "util.lsx"
+function helper(x) { return -x }
+var p = new Pt(3)
+var q = new Pt(10)
+var r = [p.far(q), U.dist(1, 9), b2(1), wrap(1), helper(4), used()]
+return r
+"#;
+    let files = [("main.lsx", main), ("geo.lsx", geo), ("util.lsx", util)];
+    for optimize in [false, true] {
+        let c = runs_to(
+            &files,
+            &CompileOptions {
+                optimize,
+                ..CompileOptions::default()
+            },
+            "[7, 8, 6, 101, -4, 2]",
+        );
+        let v4 = &c.outputs[0].text;
+        assert!(!v4.contains("import") && !v4.contains("export"), "{v4}");
+        if !optimize {
+            for s in [
+                "function geo_helper(",
+                "function util_helper(",
+                "var helper_1 = 5",
+                "global calls = 0",
+            ] {
+                assert!(v4.contains(s), "{s}\n{v4}");
+            }
+        }
+    }
+    let c = build(
+        &[
+            (
+                "main.lsx",
+                "import { helper } from \"geo.lsx\"\nreturn helper(1)",
+            ),
+            ("geo.lsx", geo),
+        ],
+        &CompileOptions::default(),
+    );
+    assert!(
+        c.errors[0]
+            .message
+            .contains("`helper` is not exported by \"geo.lsx\""),
+        "{:?}",
+        c.errors
+    );
+}

@@ -15,7 +15,8 @@ use leekscript_syntax::{IncludeResolver, ParseOptions, SourceMap, Version, parse
 use crate::print::{PrintOptions, print_program};
 use crate::visit::{VisitMut, walk_block, walk_member, walk_program, walk_stmt};
 use crate::{
-    comptime, define, derive, dispatch, enums, inline, lower, memo, opt, specialise, unroll,
+    comptime, define, derive, dispatch, enums, inline, lower, memo, modules, opt, specialise,
+    unroll,
 };
 
 /// Options of [`compile`].
@@ -194,7 +195,10 @@ pub fn front(
     program
         .statements
         .retain(|s| !matches!(s.kind, StmtKind::Include(_)));
-    errors.extend(define::run(&mut program, options));
+    errors.extend(modules::run(&mut program, &sources));
+    if errors.is_empty() {
+        errors.extend(define::run(&mut program, options));
+    }
     if errors.is_empty() {
         errors.extend(unroll::run(&mut program));
     }

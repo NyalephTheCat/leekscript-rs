@@ -83,6 +83,8 @@ pub struct Location {
 pub struct SourceMap {
     text: String,
     files: Vec<SourceFile>,
+    /// The file each resolved `include` / module path loads, by the path token's offset.
+    links: HashMap<u32, usize>,
 }
 
 impl SourceMap {
@@ -91,6 +93,7 @@ impl SourceMap {
         let mut m = SourceMap {
             text: String::new(),
             files: Vec::new(),
+            links: HashMap::new(),
         };
         m.push(name, text);
         m
@@ -120,6 +123,11 @@ impl SourceMap {
     /// The files, root first, then in loading order.
     pub fn files(&self) -> &[SourceFile] {
         &self.files
+    }
+
+    /// The file the `include` or module path whose string token starts at `offset` loads.
+    pub fn link(&self, offset: u32) -> Option<usize> {
+        self.links.get(&offset).copied()
     }
 
     /// The text of file `i`.
@@ -219,7 +227,10 @@ pub fn parse_with_includes(
     if !version.at_least(5) || options.lsx {
         let mut stack = vec![0usize];
         while let Some(i) = stack.pop() {
-            let found = include_paths(&files[i].tokens, version);
+            let mut found = include_paths(&files[i].tokens, version);
+            if options.lsx {
+                found.extend(module_paths(&files[i].tokens, version));
+            }
             let mut new_files = Vec::new();
             for (key, path) in found {
                 let from = sources.files[i].name.clone();
@@ -253,6 +264,10 @@ pub fn parse_with_includes(
             stack.extend(new_files.into_iter().rev());
         }
     }
+    sources.links = targets
+        .iter()
+        .filter_map(|(k, t)| t.map(|t| (*k, t)))
+        .collect();
     let n = files.len();
     let root_tokens = std::mem::take(&mut files[0].tokens);
     let includes = Includes {
@@ -276,8 +291,8 @@ pub fn parse_with_includes(
     let mut diagnostics = std::mem::take(&mut parser.diags);
     drop(parser);
     // v5 modules: an imported file the resolver does not have is `AI_NOT_EXISTING`, reported
-    // at its path.
-    if version.at_least(5) {
+    // at its path (lsx: by the parser, in every file, as for includes).
+    if version.at_least(5) && !options.lsx {
         for s in &program.statements {
             let (path, span) = match &s.kind {
                 StmtKind::Import(i) => (&i.path, i.path_span),
@@ -316,6 +331,18 @@ fn include_paths(tokens: &[Token], version: Version) -> Vec<(u32, String)> {
             && w[2].kind == TokenKind::Str
         {
             out.push((w[2].span.start, decode_string(&w[2].text, version)));
+        }
+    }
+    out
+}
+
+/// lsx: the module paths of `import … from "path"` and `export { … } from "path"` (bundled
+/// like includes), keyed by the path token's offset.
+fn module_paths(tokens: &[Token], version: Version) -> Vec<(u32, String)> {
+    let mut out = Vec::new();
+    for w in tokens.windows(2) {
+        if w[0].is_ident("from") && w[1].kind == TokenKind::Str {
+            out.push((w[1].span.start, decode_string(&w[1].text, version)));
         }
     }
     out

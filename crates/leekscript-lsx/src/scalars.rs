@@ -161,7 +161,7 @@ fn pick(
 }
 
 /// Every word of the printed program: the names a new variable may not take.
-fn words(program: &Program) -> HashSet<String> {
+pub(crate) fn words(program: &Program) -> HashSet<String> {
     let text = print_program(
         program,
         &PrintOptions {

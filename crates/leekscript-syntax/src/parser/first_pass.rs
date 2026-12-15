@@ -50,6 +50,13 @@ impl Parser<'_> {
                 {
                     self.fp_class()?
                 }
+                TokenKind::Ident
+                    if self.lsx
+                        && self.cur().text == "from"
+                        && self.peek(1).kind == TokenKind::Str =>
+                {
+                    self.fp_module()
+                }
                 TokenKind::Keyword(Keyword::Import) if !self.version.at_least(5) => {
                     // Spec §4.1: in v1–4 `import` is reported by the first pass only.
                     let span = self.bump().span;
@@ -61,6 +68,26 @@ impl Parser<'_> {
             }
         }
         Ok(())
+    }
+
+    /// lsx: `from "path"` of an import or re-export: the module is first-passed here, like an
+    /// include (a missing module is reported by the parser).
+    fn fp_module(&mut self) {
+        self.bump();
+        let path = self.bump();
+        let target = self
+            .includes
+            .as_ref()
+            .and_then(|inc| inc.targets.get(&path.span.start).copied().flatten());
+        if let Some(file) = target {
+            let inc = self.includes.as_mut().expect("multi-file");
+            if !inc.first_passed[file] {
+                inc.first_passed[file] = true;
+                let lexical = std::mem::take(&mut inc.files[file].diagnostics);
+                self.diags.extend(lexical);
+                self.in_included_file(file, Self::fp_loop);
+            }
+        }
     }
 
     fn fp_include(&mut self) -> PResult<()> {

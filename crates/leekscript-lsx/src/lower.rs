@@ -25,10 +25,11 @@ use leekscript_syntax::ast::*;
 use leekscript_syntax::span::Span;
 
 use crate::compile::Error;
-use crate::visit::{VisitMut, walk_expr, walk_member, walk_program, walk_stmt};
+use crate::visit::{VisitMut, walk_block, walk_expr, walk_member, walk_program, walk_stmt};
 
 /// Lowers `program` in place; returns what could not be lowered.
 pub fn to_v4(program: &mut Program) -> Vec<Error> {
+    unshadow(program);
     let mut n = Namespaces {
         scopes: vec![top_names(program)],
         errors: Vec::new(),
@@ -40,6 +41,144 @@ pub fn to_v4(program: &mut Program) -> Vec<Error> {
     };
     walk_program(&mut l, program);
     l.errors
+}
+
+/// v5 lets a variable shadow a function or a global; v4 refuses it (`VARIABLE_NAME_UNAVAILABLE`
+/// for `var` declarations and loop variables; parameters may): such variables are renamed in
+/// their scope.
+fn unshadow(program: &mut Program) {
+    let mut top = std::collections::HashSet::new();
+    for s in &program.statements {
+        match &s.kind {
+            StmtKind::Function(f) => {
+                top.insert(f.name.name.clone());
+            }
+            StmtKind::Global(g) => top.extend(g.items.iter().map(|i| i.name.name.clone())),
+            _ => {}
+        }
+    }
+    if top.is_empty() {
+        return;
+    }
+    let mut u = Unshadow {
+        top,
+        taken: crate::scalars::words(program),
+    };
+    u.list(&mut program.statements);
+    walk_program(&mut u, program);
+}
+
+struct Unshadow {
+    /// Functions and globals.
+    top: std::collections::HashSet<String>,
+    /// Every word of the program (new names avoid them).
+    taken: std::collections::HashSet<String>,
+}
+
+impl Unshadow {
+    fn fresh(&mut self, name: &str) -> String {
+        let mut k = 1;
+        loop {
+            let n = format!("{name}_{k}");
+            if self.taken.insert(n.clone()) {
+                return n;
+            }
+            k += 1;
+        }
+    }
+
+    /// Renames the shadowing `var`s of a statement list in the statements after them.
+    fn list(&mut self, stmts: &mut [Stmt]) {
+        for k in 0..stmts.len() {
+            let (head, rest) = stmts.split_at_mut(k + 1);
+            let StmtKind::Var(d) = &mut head[k].kind else {
+                continue;
+            };
+            for j in 0..d.items.len() {
+                if !self.top.contains(&d.items[j].name.name) {
+                    continue;
+                }
+                let from = d.items[j].name.name.clone();
+                let to = self.fresh(&from);
+                d.items[j].name.name = to.clone();
+                let mut r = RenameIdent {
+                    from: &from,
+                    to: &to,
+                };
+                for later in &mut d.items[j + 1..] {
+                    if let Some(e) = &mut later.init {
+                        r.visit_expr(e);
+                    }
+                }
+                for s in rest.iter_mut() {
+                    r.visit_stmt(s);
+                }
+            }
+        }
+    }
+
+    /// A loop variable: renamed in the loop.
+    fn binding(&mut self, b: &mut ForBinding) -> Option<(String, String)> {
+        if matches!(b.decl, ForDecl::None) || !self.top.contains(&b.name.name) {
+            return None;
+        }
+        let from = b.name.name.clone();
+        let to = self.fresh(&from);
+        b.name.name = to.clone();
+        Some((from, to))
+    }
+}
+
+impl VisitMut for Unshadow {
+    fn visit_block(&mut self, b: &mut Block) {
+        self.list(&mut b.statements);
+        walk_block(self, b);
+    }
+
+    fn visit_stmt(&mut self, s: &mut Stmt) {
+        match &mut s.kind {
+            StmtKind::ForIn(f) => {
+                let renames: Vec<_> = [f.key.as_mut(), Some(&mut f.value)]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|b| self.binding(b))
+                    .collect();
+                for (from, to) in &renames {
+                    RenameIdent { from, to }.visit_body(&mut f.body);
+                }
+            }
+            StmtKind::For(f) => {
+                if let Some((from, to)) = self.binding(&mut f.binding) {
+                    let mut r = RenameIdent {
+                        from: &from,
+                        to: &to,
+                    };
+                    r.visit_expr(&mut f.cond);
+                    r.visit_expr(&mut f.incr);
+                    r.visit_body(&mut f.body);
+                }
+            }
+            _ => {}
+        }
+        walk_stmt(self, s);
+    }
+}
+
+/// Renames the variable `from` (`Ident` references) to `to`.
+struct RenameIdent<'a> {
+    from: &'a str,
+    to: &'a str,
+}
+
+impl VisitMut for RenameIdent<'_> {
+    fn visit_expr(&mut self, e: &mut Expr) {
+        if let ExprKind::Ident(n) = &mut e.kind
+            && n == self.from
+        {
+            *n = self.to.to_string();
+        }
+        walk_expr(self, e);
+    }
 }
 
 /// Names declared at the top level (they shadow library names everywhere).

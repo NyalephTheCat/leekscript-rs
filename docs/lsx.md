@@ -47,6 +47,7 @@ rewrote. A source map (`<stem>.vN.map.json`: output line → file and line) goes
 | Feature | What it becomes |
 |---|---|
 | `include("x")` | bundled into one file (`x.lsx`, `x.leek` or `x.ls`) |
+| `import { a, b as c } from "m"`, `import * as M from "m"`, `export …` | modules bundled into one file, each once: names a module does not export stay its own (renamed `m_name` when another file declares the name), `M.a` becomes the bundled name, a module's top-level `var` becomes a `global` (module state, set once) |
 | `@define global NAME = literal` | the literal at every read; `-D` overrides it; `if (NAME)` folds away |
 | `@cfg("feature") function …` | kept only when the build enables `feature` |
 | `@debug function …`, `assert(c[, message])` | kept only in debug builds (`--debug`): `@debug` declarations (and statements calling `@debug` functions), checks as `if (!(c)) debugE("Assertion failed: …")`; release builds drop them, arguments not evaluated |
@@ -57,7 +58,7 @@ rewrote. A source map (`<stem>.vN.map.json`: output line → file and line) goes
 | `@record class C { … }` | constructor from the fields, `copy`, `equals`, `hash`, `compare`, `string` |
 | `@derive("copy", "equals")` | the named methods only; called methods are generated anyway |
 | `enum Dir { N, S }` | v5: as is; v4: integer or string constants with `static final` tables |
-| v5 syntax (`match`, `"${x}"`, `for x in a`, scope blocks, generics) | lowered for the v4 output |
+| v5 syntax (`match`, `"${x}"`, `for x in a`, scope blocks, generics, variables shadowing functions or globals) | lowered for the v4 output |
 | `Array.push(a, x)`, `Math.sqrt(x)` | v4: `push(a, x)`, `sqrt(x)` (same cost) |
 | `for (var i in unroll(n)) body` | one copy of `body` per value, `i` a literal in each (`unroll(a, b)`, `unroll([x, y])`, `unroll(f(…))` with `f` `@comptime`; with a key, the key is the position): no loop costs, and indexes fold. At most 4096 copies; the body may not `break`/`continue` the loop or assign `i` |
 

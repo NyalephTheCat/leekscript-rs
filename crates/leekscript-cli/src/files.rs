@@ -85,11 +85,8 @@ impl Project {
     /// root, as written, else with a `.leek` or `.ls` extension.
     pub fn resolve(&self, from: &str, path: &str) -> Option<(String, String)> {
         let name = resolve_relative(from, path);
-        let candidates = [
-            name.clone(),
-            format!("{name}.{}", EXTENSIONS[0]),
-            format!("{name}.{}", EXTENSIONS[1]),
-        ];
+        // `.lsx` first from an lsx file, last otherwise (as the language server does).
+        let candidates = leekscript_ls::graph::include_candidates(&name, from.ends_with(".lsx"));
         candidates.into_iter().find_map(|n| {
             let file = self.root.join(&n);
             if !file.is_file() {
