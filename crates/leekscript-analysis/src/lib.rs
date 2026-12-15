@@ -29,6 +29,7 @@ mod analyzer;
 pub mod signatures;
 pub mod types;
 
+pub use analyzer::purity::MUTATING;
 pub use types::{Cast, ClassId, ClassRef, FnType, Hierarchy, Type};
 
 /// Identity of a syntax-tree node (its address inside the analysed [`Program`]).

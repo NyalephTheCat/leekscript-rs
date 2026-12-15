@@ -22,7 +22,7 @@ use super::Analyzer;
 use crate::{Binding, FuncId, NodeId, VarKind};
 
 /// Library functions that modify their first argument (the receiver of the v5 method form).
-const MUTATING: &[&str] = &[
+pub const MUTATING: &[&str] = &[
     "push",
     "pushAll",
     "pop",

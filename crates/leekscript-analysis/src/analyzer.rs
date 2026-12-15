@@ -8,7 +8,7 @@ use leekscript_syntax::ast::*;
 use leekscript_syntax::{Diagnostic, ErrorCode, Severity, Span};
 
 mod enums;
-mod purity;
+pub(crate) mod purity;
 
 use crate::signatures;
 use crate::types::{ArithOp, Cast, ClassRef, FnType, Type, arith_result, numeric_castable};

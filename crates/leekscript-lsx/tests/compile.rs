@@ -955,3 +955,148 @@ return [sum(new V(), 100), guarded(null), guarded(b), moving(b), written(new V()
         );
     }
 }
+
+#[test]
+fn static_methods_specialised_for_literal_arguments() {
+    let src = r#"
+class Geo {
+    static integer dist(integer a, integer b, boolean manhattan) {
+        if (manhattan) return abs(a - b) * 2
+        return a > b ? a - b : b - a
+    }
+    static integer twice(integer a, boolean manhattan) { return dist(a, 1, manhattan) + dist(a, 2, true) }
+    static integer shadowed(integer dist) { return dist + 1 }
+}
+class Sub extends Geo {
+    static integer run() { return dist(1, 2, true) }
+}
+var t = 0
+for (var i = 0; i < 50; i++) t += Geo.dist(i, 7, false) + Geo.dist(i, 2, true)
+return [t, Geo.twice(5, false), Sub.run(), Geo.shadowed(4)]
+"#;
+    let expected = "[3193, 10, 2, 5]";
+    for version in [Version::V4, Version::V5] {
+        let build = |optimize: bool| {
+            let c = runs_to(
+                &[("main.lsx", src)],
+                &CompileOptions {
+                    optimize,
+                    targets: vec![version],
+                    ..CompileOptions::default()
+                },
+                expected,
+            );
+            let o = &c.outputs[0];
+            (
+                run(
+                    &o.text,
+                    &RunOptions {
+                        version,
+                        ..RunOptions::default()
+                    },
+                )
+                .ops,
+                o.text.clone(),
+            )
+        };
+        let ((plain, _), (fast, text)) = (build(false), build(true));
+        // Calls from outside (`Geo.dist(i, 7, false)`) and implicit ones inside the class
+        // (`dist(a, 2, true)`); not the inherited implicit call of Sub (resolved by name).
+        assert!(text.contains("Geo.dist__lsxS2(i, 7)"), "{text}");
+        assert!(text.contains("+ dist__lsxS1(a, 2)"), "{text}");
+        assert!(text.contains("return dist(1, 2, true)"), "{text}");
+        assert!(
+            fast < plain,
+            "v{}: {plain} → {fast}\n{text}",
+            version.number()
+        );
+    }
+}
+
+#[test]
+fn values_cached_in_statement_runs_and_counts_out_of_loops() {
+    let src = r#"
+class V { integer x = 1 integer y = 2 }
+function grow(Array<integer> a) { push(a, 1) }
+function zeroes(Array<integer> a) { var z = 0 for (var i = 0; i < count(a); i++) { if (a[i] == 0) z++ a[i] = 0 } return z }
+function drain(Array<integer> a) { var n = 0 while (count(a) > 0) { pop(a) n++ } return n }
+function drainAlias(Array<integer> a) { var b = a var n = 0 while (count(a) > 1) { b += [] remove(b, 0) n++ } return n }
+function growing(Array<integer> a) { var n = 0 for (var i = 0; i < count(a) && i < 5; i++) { grow(a) n++ } return n }
+function score(V v, Array<integer> a, integer i) {
+    var s = v.x + v.y * v.x + a[i]
+    s += a[i] * a[i] + v.x
+    return s
+}
+function guardedRead(Array<integer> a, integer i) {
+    var s = 0
+    if (i < count(a)) s = a[i] + a[i] + a[i]
+    return s
+}
+function lateRead(Array<integer> a, integer i, boolean c) {
+    var s = 0
+    if (c) s = a[i]
+    return s + a[i] + a[i]
+}
+function maybe(Array<integer> a, integer i) {
+    if (i >= count(a)) return -1
+    return a[i] + a[i] * a[i]
+}
+function maps(Map<string, integer> m) { return m["a"] + m["a"] * 2 }
+function swapped(V v, V w) {
+    var s = v.x + v.x
+    v = w
+    w.x = 5
+    return s + v.x + v.x + v.x
+}
+var b = [1, 2, 3]
+return [zeroes([3, 0, 5, 0]), drain([1, 2, 3]), drainAlias([1, 2, 3, 4]), growing([1]), score(new V(), [4, 5], 1),
+    guardedRead(b, 7), guardedRead(b, 2), lateRead(b, 1, false), maybe(b, 9), maybe(b, 1), maps(["a": 3]), swapped(new V(), new V())]
+"#;
+    let expected = "[2, 3, 3, 5, 34, 0, 9, 4, -1, 6, 9, 17]";
+    for version in [Version::V4, Version::V5] {
+        let build = |optimize: bool| {
+            let c = runs_to(
+                &[("main.lsx", src)],
+                &CompileOptions {
+                    optimize,
+                    strict: true,
+                    targets: vec![version],
+                    ..CompileOptions::default()
+                },
+                expected,
+            );
+            let o = &c.outputs[0];
+            let r = run(
+                &o.text,
+                &RunOptions {
+                    version,
+                    ..RunOptions::default()
+                },
+            );
+            (r, o.text.clone())
+        };
+        let ((plain, _), (fast, text)) = (build(false), build(true));
+        // Cached: count(a) of zeroes (array writes do not resize), v.x and a[i] of score,
+        // a[i] in guardedRead's branch and after maybe's early return, m["a"], swapped's v.x
+        // after v is reassigned and w.x written (a new run). Not: the resizing loops,
+        // lateRead's a[i] (first read conditional: out of bounds fails), swapped's first v.x
+        // reads (two).
+        for d in ["var __lsxN", "count(a);", "_v_x = v?.x;", "_m = m[\"a\"];"] {
+            assert!(text.contains(d), "{d}\n{text}");
+        }
+        assert_eq!(
+            text.matches("_a = ").count() - text.matches("_a = a[i];").count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(text.matches("_a = a[i];").count(), 3, "{text}");
+        assert_eq!(text.matches(" = v?.x;").count(), 2, "{text}");
+        assert!(
+            fast.ops < plain.ops,
+            "v{}: {} → {}",
+            version.number(),
+            plain.ops,
+            fast.ops
+        );
+    }
+}

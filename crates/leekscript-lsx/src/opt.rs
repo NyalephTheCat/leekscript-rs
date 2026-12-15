@@ -52,7 +52,7 @@ pub struct Stats {
     pub constructors: usize,
     /// `clone(instance)` calls made copies through field initialisers ([`crate::copy`]).
     pub copies: usize,
-    /// Field reads of `this` hoisted out of loops ([`crate::hoist`]).
+    /// Values cached in locals, out of loops and across statements ([`crate::hoist`]).
     pub hoisted: usize,
     /// Copies of functions specialised for literal arguments ([`crate::specialise`]).
     pub specialised: usize,

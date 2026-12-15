@@ -10,7 +10,7 @@
 //! | `@define` constants, `@cfg` declarations, dead branches folded | [`define`] |
 //! | `@comptime` functions and globals evaluated at build time, tables as `static final` | [`comptime`] |
 //! | `@inline` functions expanded at their calls | [`inline`] |
-//! | functions specialised for literal arguments when that folds branches | [`specialise`] |
+//! | functions and static methods specialised for literal arguments when that folds branches | [`specialise`] |
 //! | `@memo` functions and static methods: results cached per turn or fight | [`memo`] |
 //! | `copy`/`equals`/`hash`/`compare`/`string` and `@record` generated | [`mod@derive`] |
 //! | v5-only syntax lowered for a v4 output | [`lower`] |
@@ -18,7 +18,7 @@
 //! | fewer operations: inlining, null tests, compound assignments, halvings | [`opt`] |
 //! | constructor field assignments as field initialisers | [`ctor`] |
 //! | `clone(instance)` through the class's field initialisers | [`copy`] |
-//! | field reads of `this` hoisted out of loops | [`hoist`] |
+//! | repeated reads (fields, `count`, indexes) cached out of loops and across statements | [`hoist`] |
 //!
 //! Design: leekwars-dev `docs/design/bloom.md` §3.
 
