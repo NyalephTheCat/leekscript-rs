@@ -1542,3 +1542,210 @@ return [x, y]
         assert_eq!(o.stats.scalars, 0, "{}", o.text);
     }
 }
+
+/// A piece of sprout's reach.ls written once (unroll, @comptime calls and bounds, an array of
+/// words): the optimised output costs no more than the generated code.
+#[test]
+fn readable_reach_matches_generated() {
+    let src = r#"
+// reachCellsRuns, written once: the 12 words of a cell set, three rows (lanes) per word.
+@define global WORDS = 12
+@define global LANE = 262143                // one lane's 18 bits
+@define global STARTS = 18014329789743103   // bits whose lower neighbour is in the same lane
+@define global ENDS = 18014364149612543     // bits whose higher neighbour is in the same lane
+
+/** The id rows held by word i: i, i + 12, i + 24 (35 rows: the last words hold two). */
+@comptime function wordRows(i) {
+	var rows = []
+	for (var R = i; R < 35; R += WORDS) push(rows, R)
+	return rows
+}
+
+/** How many rows word i holds. */
+@comptime function lanes(i) { return count(wordRows(i)) }
+
+/** The id of row R's first cell. */
+@comptime function rowStart(R) { return 35 * (R \ 2) + (R % 2 ? 18 : 0) }
+
+/** Lane L of word v (of a word holding n lanes): the top lane needs no mask. */
+@inline function lane(v, L, n) {
+	return L == n - 1 ? (L == 0 ? v : v >> 18 * L) : (L == 0 ? v & LANE : (v >> 18 * L) & LANE)
+}
+
+global rr = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+/** The cells of rr: each run of consecutive ids of a lane added as one range. */
+function reachCellsRuns() {
+	var out = <>
+	var w; var x; var s; var e
+	for (var i in unroll(WORDS)) {
+		if (w = rr[i]) {
+			s = w & ~(w << 1 & STARTS)
+			e = w & ~(w >> 1 & ENDS)
+			for (var L : var R in unroll(wordRows(i))) {
+				if (x = lane(s, L, lanes(i))) {
+					w = lane(e, L, lanes(i))
+					do {
+						setPutAll(out, <rowStart(R) + trailingZeros(x)..rowStart(R) + trailingZeros(w)>)
+						x &= x - 1
+						w &= w - 1
+					} while (x)
+				}
+			}
+		}
+	}
+	return out
+}
+
+global TESTS = [[10424637444875941, 5561350703054914, 2932438711730689, 285905251271188, 197915029111408, 572990924259354, 17926786302985291, 5725255293215978, 202318880471970, 3418454321272641, 49959635674149, 24778150594], [9711300137521664, 3431647739643160, 995129477890516, 4927547276026112, 1847207523291200, 601439839766099, 9640562049319473, 5001148243387030, 2580973628686850, 2113407803457667, 4757930410813440, 39325456], [4398046545920, 0, 0, 281474976710912, 9007199254790144, 2048, 70368744177680, 3221227544, 8388608, 2147483648, 140737488355328, 0], [10516825462625855, 7175099238121397, 15920914443455359, 8725672201404150, 11222084970322906, 1931801049018751, 12207843165732739, 8443093330753015, 17943746128301503, 7236950229366895, 13299609665456734, 10733080413]]
+
+var total = 0
+for (var t in TESTS) {
+	for (var i in unroll(WORDS)) rr[i] = t[i]
+	total += setSize(reachCellsRuns())
+}
+return total
+"#;
+    let generated = r#"
+global rr0, rr1, rr2, rr3, rr4, rr5, rr6, rr7, rr8, rr9, rr10, rr11;
+function reachCellsRuns() {
+	var out = <>; var w; var x; var s; var e;
+	if (w = rr0) {
+		s = w & ~(w << 1 & 18014329789743103); e = w & ~(w >> 1 & 18014364149612543);
+		if (x = s & 262143) { w = e & 262143; do { setPutAll(out, <0 + trailingZeros(x)..0 + trailingZeros(w)>); x &= x - 1; w &= w - 1; } while (x); }
+		if (x = (s >> 18) & 262143) { w = (e >> 18) & 262143; do { setPutAll(out, <210 + trailingZeros(x)..210 + trailingZeros(w)>); x &= x - 1; w &= w - 1; } while (x); }
+		if (x = s >> 36) { w = e >> 36; do { setPutAll(out, <420 + trailingZeros(x)..420 + trailingZeros(w)>); x &= x - 1; w &= w - 1; } while (x); }
+	}
+	if (w = rr1) {
+		s = w & ~(w << 1 & 18014329789743103); e = w & ~(w >> 1 & 18014364149612543);
+		if (x = s & 262143) { w = e & 262143; do { setPutAll(out, <18 + trailingZeros(x)..18 + trailingZeros(w)>); x &= x - 1; w &= w - 1; } while (x); }
+		if (x = (s >> 18) & 262143) { w = (e >> 18) & 262143; do { setPutAll(out, <228 + trailingZeros(x)..228 + trailingZeros(w)>); x &= x - 1; w &= w - 1; } while (x); }
+		if (x = s >> 36) { w = e >> 36; do { setPutAll(out, <438 + trailingZeros(x)..438 + trailingZeros(w)>); x &= x - 1; w &= w - 1; } while (x); }
+	}
+	if (w = rr2) {
+		s = w & ~(w << 1 & 18014329789743103); e = w & ~(w >> 1 & 18014364149612543);
+		if (x = s & 262143) { w = e & 262143; do { setPutAll(out, <35 + trailingZeros(x)..35 + trailingZeros(w)>); x &= x - 1; w &= w - 1; } while (x); }
+		if (x = (s >> 18) & 262143) { w = (e >> 18) & 262143; do { setPutAll(out, <245 + trailingZeros(x)..245 + trailingZeros(w)>); x &= x - 1; w &= w - 1; } while (x); }
+		if (x = s >> 36) { w = e >> 36; do { setPutAll(out, <455 + trailingZeros(x)..455 + trailingZeros(w)>); x &= x - 1; w &= w - 1; } while (x); }
+	}
+	if (w = rr3) {
+		s = w & ~(w << 1 & 18014329789743103); e = w & ~(w >> 1 & 18014364149612543);
+		if (x = s & 262143) { w = e & 262143; do { setPutAll(out, <53 + trailingZeros(x)..53 + trailingZeros(w)>); x &= x - 1; w &= w - 1; } while (x); }
+		if (x = (s >> 18) & 262143) { w = (e >> 18) & 262143; do { setPutAll(out, <263 + trailingZeros(x)..263 + trailingZeros(w)>); x &= x - 1; w &= w - 1; } while (x); }
+		if (x = s >> 36) { w = e >> 36; do { setPutAll(out, <473 + trailingZeros(x)..473 + trailingZeros(w)>); x &= x - 1; w &= w - 1; } while (x); }
+	}
+	if (w = rr4) {
+		s = w & ~(w << 1 & 18014329789743103); e = w & ~(w >> 1 & 18014364149612543);
+		if (x = s & 262143) { w = e & 262143; do { setPutAll(out, <70 + trailingZeros(x)..70 + trailingZeros(w)>); x &= x - 1; w &= w - 1; } while (x); }
+		if (x = (s >> 18) & 262143) { w = (e >> 18) & 262143; do { setPutAll(out, <280 + trailingZeros(x)..280 + trailingZeros(w)>); x &= x - 1; w &= w - 1; } while (x); }
+		if (x = s >> 36) { w = e >> 36; do { setPutAll(out, <490 + trailingZeros(x)..490 + trailingZeros(w)>); x &= x - 1; w &= w - 1; } while (x); }
+	}
+	if (w = rr5) {
+		s = w & ~(w << 1 & 18014329789743103); e = w & ~(w >> 1 & 18014364149612543);
+		if (x = s & 262143) { w = e & 262143; do { setPutAll(out, <88 + trailingZeros(x)..88 + trailingZeros(w)>); x &= x - 1; w &= w - 1; } while (x); }
+		if (x = (s >> 18) & 262143) { w = (e >> 18) & 262143; do { setPutAll(out, <298 + trailingZeros(x)..298 + trailingZeros(w)>); x &= x - 1; w &= w - 1; } while (x); }
+		if (x = s >> 36) { w = e >> 36; do { setPutAll(out, <508 + trailingZeros(x)..508 + trailingZeros(w)>); x &= x - 1; w &= w - 1; } while (x); }
+	}
+	if (w = rr6) {
+		s = w & ~(w << 1 & 18014329789743103); e = w & ~(w >> 1 & 18014364149612543);
+		if (x = s & 262143) { w = e & 262143; do { setPutAll(out, <105 + trailingZeros(x)..105 + trailingZeros(w)>); x &= x - 1; w &= w - 1; } while (x); }
+		if (x = (s >> 18) & 262143) { w = (e >> 18) & 262143; do { setPutAll(out, <315 + trailingZeros(x)..315 + trailingZeros(w)>); x &= x - 1; w &= w - 1; } while (x); }
+		if (x = s >> 36) { w = e >> 36; do { setPutAll(out, <525 + trailingZeros(x)..525 + trailingZeros(w)>); x &= x - 1; w &= w - 1; } while (x); }
+	}
+	if (w = rr7) {
+		s = w & ~(w << 1 & 18014329789743103); e = w & ~(w >> 1 & 18014364149612543);
+		if (x = s & 262143) { w = e & 262143; do { setPutAll(out, <123 + trailingZeros(x)..123 + trailingZeros(w)>); x &= x - 1; w &= w - 1; } while (x); }
+		if (x = (s >> 18) & 262143) { w = (e >> 18) & 262143; do { setPutAll(out, <333 + trailingZeros(x)..333 + trailingZeros(w)>); x &= x - 1; w &= w - 1; } while (x); }
+		if (x = s >> 36) { w = e >> 36; do { setPutAll(out, <543 + trailingZeros(x)..543 + trailingZeros(w)>); x &= x - 1; w &= w - 1; } while (x); }
+	}
+	if (w = rr8) {
+		s = w & ~(w << 1 & 18014329789743103); e = w & ~(w >> 1 & 18014364149612543);
+		if (x = s & 262143) { w = e & 262143; do { setPutAll(out, <140 + trailingZeros(x)..140 + trailingZeros(w)>); x &= x - 1; w &= w - 1; } while (x); }
+		if (x = (s >> 18) & 262143) { w = (e >> 18) & 262143; do { setPutAll(out, <350 + trailingZeros(x)..350 + trailingZeros(w)>); x &= x - 1; w &= w - 1; } while (x); }
+		if (x = s >> 36) { w = e >> 36; do { setPutAll(out, <560 + trailingZeros(x)..560 + trailingZeros(w)>); x &= x - 1; w &= w - 1; } while (x); }
+	}
+	if (w = rr9) {
+		s = w & ~(w << 1 & 18014329789743103); e = w & ~(w >> 1 & 18014364149612543);
+		if (x = s & 262143) { w = e & 262143; do { setPutAll(out, <158 + trailingZeros(x)..158 + trailingZeros(w)>); x &= x - 1; w &= w - 1; } while (x); }
+		if (x = (s >> 18) & 262143) { w = (e >> 18) & 262143; do { setPutAll(out, <368 + trailingZeros(x)..368 + trailingZeros(w)>); x &= x - 1; w &= w - 1; } while (x); }
+		if (x = s >> 36) { w = e >> 36; do { setPutAll(out, <578 + trailingZeros(x)..578 + trailingZeros(w)>); x &= x - 1; w &= w - 1; } while (x); }
+	}
+	if (w = rr10) {
+		s = w & ~(w << 1 & 18014329789743103); e = w & ~(w >> 1 & 18014364149612543);
+		if (x = s & 262143) { w = e & 262143; do { setPutAll(out, <175 + trailingZeros(x)..175 + trailingZeros(w)>); x &= x - 1; w &= w - 1; } while (x); }
+		if (x = (s >> 18) & 262143) { w = (e >> 18) & 262143; do { setPutAll(out, <385 + trailingZeros(x)..385 + trailingZeros(w)>); x &= x - 1; w &= w - 1; } while (x); }
+		if (x = s >> 36) { w = e >> 36; do { setPutAll(out, <595 + trailingZeros(x)..595 + trailingZeros(w)>); x &= x - 1; w &= w - 1; } while (x); }
+	}
+	if (w = rr11) {
+		s = w & ~(w << 1 & 18014329789743103); e = w & ~(w >> 1 & 18014364149612543);
+		if (x = s & 262143) { w = e & 262143; do { setPutAll(out, <193 + trailingZeros(x)..193 + trailingZeros(w)>); x &= x - 1; w &= w - 1; } while (x); }
+		if (x = (s >> 18) & 262143) { w = (e >> 18) & 262143; do { setPutAll(out, <403 + trailingZeros(x)..403 + trailingZeros(w)>); x &= x - 1; w &= w - 1; } while (x); }
+	}
+	return out;
+}
+global TESTS = [[10424637444875941, 5561350703054914, 2932438711730689, 285905251271188, 197915029111408, 572990924259354, 17926786302985291, 5725255293215978, 202318880471970, 3418454321272641, 49959635674149, 24778150594], [9711300137521664, 3431647739643160, 995129477890516, 4927547276026112, 1847207523291200, 601439839766099, 9640562049319473, 5001148243387030, 2580973628686850, 2113407803457667, 4757930410813440, 39325456], [4398046545920, 0, 0, 281474976710912, 9007199254790144, 2048, 70368744177680, 3221227544, 8388608, 2147483648, 140737488355328, 0], [10516825462625855, 7175099238121397, 15920914443455359, 8725672201404150, 11222084970322906, 1931801049018751, 12207843165732739, 8443093330753015, 17943746128301503, 7236950229366895, 13299609665456734, 10733080413]];
+var total = 0;
+for (var t in TESTS) {
+	rr0 = t[0]; rr1 = t[1]; rr2 = t[2]; rr3 = t[3]; rr4 = t[4]; rr5 = t[5]; rr6 = t[6]; rr7 = t[7]; rr8 = t[8]; rr9 = t[9]; rr10 = t[10]; rr11 = t[11];
+	total += setSize(reachCellsRuns());
+}
+return total;
+"#;
+    let reference = run(
+        generated,
+        &RunOptions {
+            version: Version::V4,
+            ..RunOptions::default()
+        },
+    );
+    let expected = reference.result.clone().expect("the generated code runs");
+    let c = runs_to(&[("main.lsx", src)], &CompileOptions::default(), &expected);
+    for o in &c.outputs {
+        let t = &o.text;
+        assert!(
+            t.contains("<(210 + trailingZeros(x)) .. (210 + trailingZeros(w))>"),
+            "{t}"
+        );
+        assert!(!t.contains("rr[") && !t.contains("Lsx."), "{t}");
+        let ops = run(
+            t,
+            &RunOptions {
+                version: o.version,
+                ..RunOptions::default()
+            },
+        )
+        .ops;
+        assert!(ops <= reference.ops, "{ops} > {}\n{t}", reference.ops);
+    }
+}
+
+#[test]
+fn comptime_calls() {
+    let src = "@comptime function sq(x) { return x * x }\n@comptime function evens(n) { var r = []\nfor (var i = 0; i < n; i += 2) push(r, i)\nreturn r }\nvar s = 0\nfor (var k in unroll(evens(7))) s += sq(k) + sq(3)\nreturn [s, sq(4), evens(3)]";
+    let c = runs_to(
+        &[("main.lsx", src)],
+        &CompileOptions::default(),
+        "[92, 16, [0, 2]]",
+    );
+    for o in &c.outputs {
+        assert!(
+            !o.text.contains("sq") && !o.text.contains("evens"),
+            "{}",
+            o.text
+        );
+    }
+    let c = build(
+        &[(
+            "main.lsx",
+            "@comptime function sq(x) { return x * x }\nvar y = 2\nreturn sq(y)",
+        )],
+        &CompileOptions::default(),
+    );
+    assert!(
+        c.errors[0]
+            .message
+            .contains("the arguments of a call must be literals"),
+        "{:?}",
+        c.errors
+    );
+}

@@ -49,7 +49,7 @@ rewrote. A source map (`<stem>.vN.map.json`: output line → file and line) goes
 | `@define global NAME = literal` | the literal at every read; `-D` overrides it; `if (NAME)` folds away |
 | `@cfg("feature") function …` | kept only when the build enables `feature` |
 | `@comptime global T = f()` | evaluated at build time; a table becomes a `static final` field (1 operation to initialise, 0 to read) |
-| `@comptime function f()` | build time only |
+| `@comptime function f()` | build time only; a call with literal arguments (after `@define`, unrolling and folding) is replaced by its result |
 | `@inline function f(a) { return e }` | `e` at each call (a call costs 1) |
 | `@memo function f(…)` | results cached per turn (`@memo("fight")`: per fight) |
 | `@record class C { … }` | constructor from the fields, `copy`, `equals`, `hash`, `compare`, `string` |
@@ -57,7 +57,7 @@ rewrote. A source map (`<stem>.vN.map.json`: output line → file and line) goes
 | `enum Dir { N, S }` | v5: as is; v4: integer or string constants with `static final` tables |
 | v5 syntax (`match`, `"${x}"`, `for x in a`, scope blocks, generics) | lowered for the v4 output |
 | `Array.push(a, x)`, `Math.sqrt(x)` | v4: `push(a, x)`, `sqrt(x)` (same cost) |
-| `for (var i in unroll(n)) body` | one copy of `body` per value, `i` a literal in each (`unroll(a, b)`, `unroll([x, y])`; with a key, the key is the position): no loop costs, and indexes fold. At most 4096 copies; the body may not `break`/`continue` the loop or assign `i` |
+| `for (var i in unroll(n)) body` | one copy of `body` per value, `i` a literal in each (`unroll(a, b)`, `unroll([x, y])`, `unroll(f(…))` with `f` `@comptime`; with a key, the key is the position): no loop costs, and indexes fold. At most 4096 copies; the body may not `break`/`continue` the loop or assign `i` |
 
 ## Optimiser
 

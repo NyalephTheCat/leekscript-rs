@@ -123,6 +123,43 @@ pub(crate) fn type_names(t: &TypeExpr, out: &mut HashSet<String>) {
     }
 }
 
+/// The functions and classes of `stmts` that `roots` reach by name (transitively), in order.
+pub(crate) fn reached(stmts: &[Stmt], mut roots: HashSet<String>) -> Vec<Stmt> {
+    let decls: Vec<(Vec<String>, HashSet<String>)> = stmts
+        .iter()
+        .map(|s| {
+            let named = matches!(s.kind, StmtKind::Function(_) | StmtKind::Class(_));
+            let names = names_in(|n| n.visit_stmt(&mut s.clone()));
+            (if named { declared(s) } else { Vec::new() }, names)
+        })
+        .collect();
+    let mut keep = vec![false; stmts.len()];
+    loop {
+        let mut changed = false;
+        for (i, (d, names)) in decls.iter().enumerate() {
+            if !keep[i] && d.iter().any(|x| roots.contains(x)) {
+                keep[i] = true;
+                roots.extend(names.iter().cloned());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    stmts
+        .iter()
+        .zip(keep)
+        .filter(|(_, k)| *k)
+        .map(|(s, _)| s.clone())
+        .collect()
+}
+
+/// The names `e` mentions.
+pub(crate) fn expr_names(e: &Expr) -> HashSet<String> {
+    names_in(|n| n.visit_expr(&mut e.clone()))
+}
+
 /// The names a top-level statement declares (empty for code).
 fn declared(s: &Stmt) -> Vec<String> {
     match &s.kind {

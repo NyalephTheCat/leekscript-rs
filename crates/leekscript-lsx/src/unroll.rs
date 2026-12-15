@@ -12,6 +12,7 @@
 //! | `unroll(n)` | `0`, …, `n - 1` |
 //! | `unroll(a, b)` | `a`, …, `b - 1` |
 //! | `unroll([x, y, z])` | the literals `x`, `y`, `z` |
+//! | `unroll(f(…))`, `f` `@comptime` | its result, evaluated at build time: a count or an array |
 //!
 //! With a key (`for (var k : var v in unroll(…))`), the key is the position. Bounds are
 //! literals after `@define` substitution and folding. The body may not `break` or `continue`
@@ -33,7 +34,10 @@ pub const MAX_COPIES: usize = 4096;
 
 /// Unrolls the `unroll` loops of `program`.
 pub fn run(program: &mut Program) -> Vec<Error> {
-    let mut u = Unroll { errors: Vec::new() };
+    let mut u = Unroll {
+        errors: Vec::new(),
+        decls: None,
+    };
     for s in &program.statements {
         if let StmtKind::Function(f) = &s.kind
             && f.name.name == NAME
@@ -47,6 +51,25 @@ pub fn run(program: &mut Program) -> Vec<Error> {
     if !u.errors.is_empty() {
         return u.errors;
     }
+    // Bounds calling `@comptime` functions are evaluated with the functions and classes.
+    let comptime = program.statements.iter().any(|s| {
+        matches!(&s.kind, StmtKind::Function(f)
+            if f.annotations.iter().any(|a| a.name.name == "comptime"))
+    });
+    if comptime {
+        u.decls = Some(Program {
+            statements: program
+                .statements
+                .iter()
+                .filter(|s| {
+                    matches!(s.kind, StmtKind::Function(_) | StmtKind::Class(_))
+                        && !mentions_unroll(s)
+                })
+                .cloned()
+                .collect(),
+            ..program.clone()
+        });
+    }
     // Top-down: an outer loop's copies give the inner loops their literal bounds.
     u.list(&mut program.statements);
     walk_program(&mut u, program);
@@ -55,6 +78,8 @@ pub fn run(program: &mut Program) -> Vec<Error> {
 
 struct Unroll {
     errors: Vec<Error>,
+    /// The program's functions and classes, when some are `@comptime`.
+    decls: Option<Program>,
 }
 
 impl VisitMut for Unroll {
@@ -85,6 +110,20 @@ impl VisitMut for Unroll {
     }
 }
 
+/// Whether `s` holds an `unroll` loop (not expanded yet: left out of build-time evaluation).
+fn mentions_unroll(s: &Stmt) -> bool {
+    struct Find(bool);
+    impl VisitMut for Find {
+        fn visit_expr(&mut self, e: &mut Expr) {
+            self.0 |= unroll_call(e).is_some();
+            walk_expr(self, e);
+        }
+    }
+    let mut f = Find(false);
+    f.visit_stmt(&mut s.clone());
+    f.0
+}
+
 fn is_unroll(s: &Stmt) -> bool {
     matches!(&s.kind, StmtKind::ForIn(f) if unroll_call(&f.iterable).is_some())
 }
@@ -100,7 +139,7 @@ fn unroll_call(e: &Expr) -> Option<&[Expr]> {
 }
 
 /// `e` folded to a literal, if it becomes one.
-fn literal(e: &Expr) -> Option<Expr> {
+pub(crate) fn literal(e: &Expr) -> Option<Expr> {
     let mut e = e.clone();
     Fold {
         arith: true,
@@ -171,8 +210,42 @@ impl Unroll {
         *stmts = out;
     }
 
+    /// `e` computed at build time by the `@comptime` functions, if it calls one.
+    fn evaluate(&mut self, e: &Expr) -> Option<Expr> {
+        let decls = self.decls.as_ref()?;
+        match crate::comptime::evaluate_expr(decls, e) {
+            Ok(v) => Some(v),
+            Err(m) => {
+                self.errors.push(Error::new(
+                    format!("unroll: evaluating the bound: {m}"),
+                    e.span,
+                ));
+                None
+            }
+        }
+    }
+
     fn values(&mut self, args: &[Expr], span: Span) -> Option<Vec<Expr>> {
         let range = |a: i64, b: i64| (a..b).map(|i| int_expr(i, span)).collect::<Vec<_>>();
+        // A bound computed by `@comptime` functions: a count or a list of values.
+        let evaluated;
+        let args = match args {
+            [x] if literal(x).is_none()
+                && !matches!(x.kind, ExprKind::Array(_))
+                && self.decls.is_some() =>
+            {
+                let errors = self.errors.len();
+                match self.evaluate(x) {
+                    Some(v) => {
+                        evaluated = [v];
+                        &evaluated[..]
+                    }
+                    None if self.errors.len() > errors => return None,
+                    None => args,
+                }
+            }
+            _ => args,
+        };
         let values = match args {
             [x] if matches!(x.kind, ExprKind::Array(_)) => {
                 let ExprKind::Array(items) = &x.kind else {

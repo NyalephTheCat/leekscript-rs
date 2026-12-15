@@ -11,10 +11,15 @@
 //!     whatever the table's size (measured, leekwars-bloom `docs/bench.md` Q6), and reading
 //!     a static field costs nothing.
 //!
+//! * A call to a `@comptime` function outside build-time code, its arguments literals (after
+//!   `@define` substitution, [`crate::unroll`] and folding), is evaluated at build time the
+//!   same way: `mask(3)` becomes the literal or table of its result. Other arguments are an
+//!   error.
+//!
 //! The table is shared: code that modifies it modifies it for the rest of the fight, as with
 //! a global.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use leekscript_runtime::value::Value;
 use leekscript_syntax::ast::*;
@@ -61,6 +66,34 @@ pub fn run(program: &mut Program) -> Vec<Error> {
             _ => {}
         }
     }
+    // Calls with literal arguments: build-time globals of their own.
+    let functions: HashSet<String> = program
+        .statements
+        .iter()
+        .filter_map(|s| match &s.kind {
+            StmtKind::Function(f) if has(&f.annotations, "comptime") => Some(f.name.name.clone()),
+            _ => None,
+        })
+        .collect();
+    if !functions.is_empty() {
+        let mut calls = Calls {
+            functions: &functions,
+            keys: HashMap::new(),
+            globals: Vec::new(),
+            errors: &mut errors,
+        };
+        for s in &mut program.statements {
+            let build_time = is_comptime_function(s)
+                || matches!(&s.kind, StmtKind::Global(g) if has(&g.annotations, "comptime"));
+            if !build_time {
+                calls.visit_stmt(s);
+            }
+        }
+        globals.extend(calls.globals);
+        if !errors.is_empty() {
+            return errors;
+        }
+    }
     if globals.is_empty() {
         program.statements.retain(|s| !is_comptime_function(s));
         return errors;
@@ -71,11 +104,12 @@ pub fn run(program: &mut Program) -> Vec<Error> {
         statements: Vec::new(),
         ..program.clone()
     };
-    for s in &program.statements {
-        if matches!(s.kind, StmtKind::Function(_) | StmtKind::Class(_)) {
-            eval.statements.push(s.clone());
-        }
+    // The functions and classes the values reach (others may read run-time globals).
+    let mut roots = HashSet::new();
+    for (_, value, _) in &globals {
+        roots.extend(crate::shake::expr_names(value));
     }
+    eval.statements = crate::shake::reached(&program.statements, roots);
     for (name, value, span) in &globals {
         eval.statements.push(Stmt {
             kind: StmtKind::Global(GlobalDecl {
@@ -210,6 +244,31 @@ pub fn run(program: &mut Program) -> Vec<Error> {
         );
     }
     errors
+}
+
+/// `e` evaluated at build time with the functions and classes of `decls` (a program holding
+/// only those) it reaches: its literal form (a scalar or an array, map, … of literals).
+pub(crate) fn evaluate_expr(decls: &Program, e: &Expr) -> Result<Expr, String> {
+    let span = Span::default();
+    let mut eval = Program {
+        statements: crate::shake::reached(&decls.statements, crate::shake::expr_names(e)),
+        ..decls.clone()
+    };
+    eval.statements.push(Stmt {
+        kind: StmtKind::Return(ReturnStmt {
+            optional: false,
+            value: Some(Expr {
+                kind: ExprKind::Array(vec![e.clone()]),
+                span,
+            }),
+        }),
+        span,
+    });
+    if let Some(err) = crate::lower::to_v5(&mut eval).into_iter().next() {
+        return Err(err.message);
+    }
+    let v = evaluate(&eval)?;
+    to_expr(v.first().ok_or("no value")?, e.span)
 }
 
 fn is_comptime_function(s: &Stmt) -> bool {
@@ -380,6 +439,80 @@ fn to_expr(v: &Value, span: Span) -> Result<Expr, String> {
         Value::Class(_) => return Err("a class".into()),
         _ => return Err("a function".into()),
     })
+}
+
+/// Prefix of the build-time globals holding calls' results.
+const CALL: &str = "__lsxCall";
+
+/// Replaces the calls of `@comptime` functions by build-time globals.
+struct Calls<'a> {
+    functions: &'a HashSet<String>,
+    /// Call (function and literal arguments) → its global.
+    keys: HashMap<String, String>,
+    globals: Vec<(Ident, Expr, Span)>,
+    errors: &'a mut Vec<Error>,
+}
+
+impl VisitMut for Calls<'_> {
+    fn visit_expr(&mut self, e: &mut Expr) {
+        let ExprKind::Call { callee, args } = &e.kind else {
+            walk_expr(self, e);
+            return;
+        };
+        let ExprKind::Ident(f) = &callee.kind else {
+            walk_expr(self, e);
+            return;
+        };
+        if !self.functions.contains(f) {
+            walk_expr(self, e);
+            return;
+        }
+        let mut literals = Vec::with_capacity(args.len());
+        for a in args {
+            match crate::unroll::literal(a) {
+                Some(l) => literals.push(l),
+                None => {
+                    self.errors.push(Error::new(
+                        format!("@comptime {f}: the arguments of a call must be literals"),
+                        a.span,
+                    ));
+                    return;
+                }
+            }
+        }
+        let key = format!(
+            "{f}({})",
+            literals
+                .iter()
+                .map(|l| format!("{:?}", l.kind))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let n = self.keys.len();
+        let name = self
+            .keys
+            .entry(key)
+            .or_insert_with(|| {
+                let name = format!("{CALL}{n}");
+                self.globals.push((
+                    Ident {
+                        name: name.clone(),
+                        span: e.span,
+                    },
+                    Expr {
+                        kind: ExprKind::Call {
+                            callee: callee.clone(),
+                            args: literals,
+                        },
+                        span: e.span,
+                    },
+                    e.span,
+                ));
+                name
+            })
+            .clone();
+        e.kind = ExprKind::Ident(name);
+    }
 }
 
 struct Replace<'a> {
