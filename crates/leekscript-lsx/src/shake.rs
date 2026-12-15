@@ -91,7 +91,7 @@ impl VisitMut for Names {
 }
 
 /// The class names a type mentions.
-fn type_names(t: &TypeExpr, out: &mut HashSet<String>) {
+pub(crate) fn type_names(t: &TypeExpr, out: &mut HashSet<String>) {
     match &t.kind {
         TypeKind::Named(n) => {
             out.insert(n.clone());

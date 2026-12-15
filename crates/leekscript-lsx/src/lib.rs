@@ -22,6 +22,7 @@
 //! | constant locals and `static final` scalars propagated, arithmetic folded | [`fold`] |
 //! | `match` statements with literal patterns as constant-time `switch` | [`dispatch`] |
 //! | unreachable functions, classes, globals and methods removed | [`shake`] |
+//! | classes with a single instance (a global) as static members | [`singleton`] |
 //!
 //! Design: leekwars-dev `docs/design/bloom.md` §3.
 
@@ -42,6 +43,7 @@ pub mod normalize;
 pub mod opt;
 pub mod print;
 pub mod shake;
+pub mod singleton;
 pub mod specialise;
 pub mod visit;
 

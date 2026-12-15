@@ -129,7 +129,7 @@ pub fn build(args: &BuildArgs) -> Result<ExitCode, String> {
         failed |= errors > 0;
         let s = &out.stats;
         println!(
-            "{} ({} lines, {errors} errors, {warnings} warnings; optimised: {} calls inlined, {} null tests, {} compound assignments, {} divisions, {} constructors, {} copies, {} cached reads, {} specialised functions, {} constants folded, {} shifts, {} switches, {} unused declarations removed)",
+            "{} ({} lines, {errors} errors, {warnings} warnings; optimised: {} calls inlined, {} null tests, {} compound assignments, {} divisions, {} constructors, {} copies, {} cached reads, {} specialised functions, {} constants folded, {} shifts, {} switches, {} unused declarations removed, {} singletons)",
             path.display(),
             out.text.lines().count(),
             s.inlined,
@@ -143,7 +143,8 @@ pub fn build(args: &BuildArgs) -> Result<ExitCode, String> {
             s.folded,
             s.shifts,
             s.dispatched,
-            s.shaken
+            s.shaken,
+            s.singletons
         );
     }
     Ok(if failed {

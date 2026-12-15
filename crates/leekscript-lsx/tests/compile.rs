@@ -1343,3 +1343,67 @@ return f(2)
     );
     assert_eq!(c.outputs[0].stats.shaken, 0);
 }
+
+#[test]
+fn single_instance_classes_become_static() {
+    let src = r#"
+global BASE = 3
+class Brain {
+	integer depth = 2
+	integer wide = BASE * 2
+	Array<integer> seen = []
+	integer calls
+	constructor(integer d) { this.depth = d; calls = 0 }
+	integer score(integer x) { this.calls++; return this.depth * x + bonus(x) }
+	integer bonus(integer x) { var score = 1; return x > 2 ? wide + score : 0 }
+	void remember(integer c) { push(seen, c) }
+}
+class Twice { integer v = 1 }
+class Escapes { integer v = 2 m() { return this } }
+global BRAIN = new Brain(4)
+global T1 = new Twice()
+global T2 = new Twice()
+global E = new Escapes()
+var total = 0
+for (var i = 0; i < 50; i++) {
+	total += BRAIN.score(i)
+	BRAIN.remember(i % 3)
+}
+return [total, BRAIN.calls, count(BRAIN.seen), BRAIN.wide, T1.v + T2.v, E.m().v]
+"#;
+    let expected = "[5229, 50, 50, 6, 2, 2]";
+    let plain = runs_to(
+        &[("main.lsx", src)],
+        &CompileOptions {
+            optimize: false,
+            ..CompileOptions::default()
+        },
+        expected,
+    );
+    let c = runs_to(&[("main.lsx", src)], &CompileOptions::default(), expected);
+    for (o, p) in c.outputs.iter().zip(&plain.outputs) {
+        let t = &o.text;
+        assert_eq!(o.stats.singletons, 1, "{t}");
+        for s in [
+            "static integer depth;",
+            "global BRAIN = Brain.__lsxInit(4)",
+            "Brain.calls++",
+            "bonus(x)",
+            "new Twice()",
+            "new Escapes()",
+        ] {
+            assert!(t.contains(s), "{s}\n{t}");
+        }
+        let ops = |t: &str| {
+            run(
+                t,
+                &RunOptions {
+                    version: o.version,
+                    ..RunOptions::default()
+                },
+            )
+            .ops
+        };
+        assert!(ops(t) < ops(&p.text), "{t}");
+    }
+}

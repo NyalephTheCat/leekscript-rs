@@ -64,6 +64,8 @@ pub struct Stats {
     pub dispatched: usize,
     /// Declarations removed as unreachable ([`crate::shake`]).
     pub shaken: usize,
+    /// Single-instance classes made static ([`crate::singleton`]).
+    pub singletons: usize,
 }
 
 /// Optimises `program` (the text its spans index is `source`) for `version`, run in
@@ -72,7 +74,10 @@ pub struct Stats {
 /// In strict mode static types are inferred and change what runs (a variable initialised
 /// with an integer is an integer variable): rewrites keep every expression's static type.
 pub fn optimize(program: &mut Program, source: &str, version: Version, strict: bool) -> Stats {
-    let mut stats = Stats::default();
+    let mut stats = Stats {
+        singletons: crate::singleton::run(program),
+        ..Stats::default()
+    };
     // Copies first: inlining may then work on the generated methods.
     let a = analyze_program(program, source, version.number(), strict);
     stats.constructors = crate::ctor::run(program, &a);
