@@ -229,6 +229,29 @@ fn pure_functions(funcs: &HashMap<String, Uses>, evaluated: &HashSet<String>) ->
     }
 }
 
+/// The globals the functions `calls` read, with those they call in turn; `None` when one of
+/// them is impure (it may run code that is not known here: constructors, `this`).
+fn globals_reached(
+    funcs: &HashMap<String, Uses>,
+    calls: &HashSet<String>,
+) -> Option<HashSet<String>> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut todo: Vec<String> = calls.iter().cloned().collect();
+    let mut globals = HashSet::new();
+    while let Some(f) = todo.pop() {
+        if !seen.insert(f.clone()) {
+            continue;
+        }
+        let u = funcs.get(&f)?;
+        if u.impure {
+            return None;
+        }
+        globals.extend(u.globals.iter().cloned());
+        todo.extend(u.calls.iter().cloned());
+    }
+    Some(globals)
+}
+
 fn elements(e: &Expr) -> usize {
     match &e.kind {
         ExprKind::Array(xs) => 1 + xs.iter().map(elements).sum::<usize>(),
@@ -319,6 +342,8 @@ pub fn run(program: &mut Program, source: &str, versions: &[Version]) -> (usize,
 
     // 1. Globals, in order, while only declarations precede them.
     let mut evaluated: HashSet<String> = HashSet::new();
+    // The globals declared so far (evaluated or not).
+    let mut declared: HashSet<String> = HashSet::new();
     for i in 0..program.statements.len() {
         match &program.statements[i].kind {
             StmtKind::Function(_) | StmtKind::Class(_) | StmtKind::Empty => continue,
@@ -333,6 +358,7 @@ pub fn run(program: &mut Program, source: &str, versions: &[Version]) -> (usize,
         let ty = g.ty.clone();
         let mut stop = false;
         for item in &mut g.items {
+            declared.insert(item.name.name.clone());
             let Some(init) = &mut item.init else {
                 continue;
             };
@@ -347,8 +373,12 @@ pub fn run(program: &mut Program, source: &str, versions: &[Version]) -> (usize,
                 && !assigned.contains(&name);
             if !ok {
                 // Computed at run time: code it runs (a call) could read later globals before
-                // their declarations ran, as could later globals reading it.
-                stop |= uses.impure || !uses.calls.is_empty();
+                // their declarations ran (then the evaluation stops here), as could later
+                // globals reading it (they are not evaluated: it is not).
+                stop |= uses.impure
+                    || (!uses.calls.is_empty()
+                        && globals_reached(&funcs, &uses.calls)
+                            .is_none_or(|g| !g.is_subset(&declared)));
                 continue;
             }
             // Earlier evaluated globals are read through their fields.

@@ -4176,3 +4176,47 @@ return [w.cost, w.twice(), w.hand, c.cost, total(w), total(c), s, w.weapon]
         assert!(msgs.iter().any(|m| m.contains(want)), "{src}: {msgs:?}");
     }
 }
+
+#[test]
+fn run_time_globals_stop_build_time_ones_only_when_they_can_read_them() {
+    // A global computed at run time (it is written later) whose initialiser calls functions
+    // reading no later global does not keep later globals from being computed at build time;
+    // one whose call can read a later global does (that global is still null when it runs).
+    let src = r#"
+function blank(integer n) {
+	var a = []
+	fill(a, 0, n)
+	return a
+}
+global A = blank(3)
+function square(x) { return x * x }
+global B = square(7)
+function f() {
+	A[0] = 1
+	return B
+}
+return [f(), A]
+"#;
+    let c = runs_to(
+        &[("main.lsx", src)],
+        &CompileOptions::default(),
+        "[49, [1, 0, 0]]",
+    );
+    let t = &c.outputs[0].text;
+    assert!(!t.contains("square(7)"), "{t}");
+    let src = r#"
+function g() { return C }
+global A = g()
+function square(x) { return x * x }
+global C = square(5)
+return [A, C]
+"#;
+    let c = runs_to(
+        &[("main.lsx", src)],
+        &CompileOptions::default(),
+        "[null, 25]",
+    );
+    let t = &c.outputs[0].text;
+    // C stays a global assigned where it was (A reads it before).
+    assert!(t.contains("global C"), "{t}");
+}
