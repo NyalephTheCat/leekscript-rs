@@ -308,10 +308,11 @@ return [s, p.half()]
         )
     };
     let ((plain, _), (fast, text)) = (ops(false), ops(true));
-    // Per iteration: sum() 1, getX() 1, `!= null` 1, `s = s +` 1 (`p.x` is read under a
-    // condition: not hoisted); half(): call 1, `/ 2` 3.
-    assert_eq!(plain - fast, 400 + 1 + 3, "{text}");
-    assert!(text.contains("s += p.x + i;"), "{text}");
+    // Per iteration: sum() 1, getX() 1, `!= null` 1, `s = s +` 1; half(): call 1, `/ 2` 3;
+    // and P, immutable and never compared, is an automatic value class: no object (`new`, and
+    // the field reads, 4).
+    assert_eq!(plain - fast, 400 + 1 + 3 + 4, "{text}");
+    assert!(text.contains("s += p + i;"), "{text}");
 }
 
 #[test]
@@ -2962,5 +2963,75 @@ return [count(a), a[299], b, c, d]
             .ops
         };
         assert!(ops(&o.text) + 1000 < ops(&p.text), "{} vs {}", ops(&o.text), ops(&p.text));
+    }
+}
+
+#[test]
+fn automatic_value_classes() {
+    let src = r#"
+class Cell {
+	integer id
+	constructor(integer id) { this.id = id }
+	integer x() { return id % 18 }
+	Cell next() { return new Cell(id + 1) }
+}
+class Shared {
+	integer v
+	constructor(integer v) { this.v = v }
+}
+class Mutable {
+	integer v
+	constructor(integer v) { this.v = v }
+	bump() { v++ }
+}
+class Shown {
+	integer v
+	constructor(integer v) { this.v = v }
+}
+function far(Cell c) -> integer { return c.next().x() }
+Cell c = new Cell(20)
+Array<Cell> cs = [c, c.next()]
+push(cs, new Cell(3))
+var total = 0
+for (var d in cs) total += d.x()
+Cell? none = null
+var s = new Shared(1)
+var t = new Shared(1)
+var m = new Mutable(1)
+m.bump()
+var shown = new Shown(5)
+debug(shown)
+return [far(c), total, count(cs), none == null, s == t, m.v, shown.v]
+"#;
+    let expected = "[3, 8, 3, true, false, 2, 5]";
+    let plain = runs_to(
+        &[("main.lsx", src)],
+        &CompileOptions {
+            optimize: false,
+            ..CompileOptions::default()
+        },
+        expected,
+    );
+    let c = runs_to(&[("main.lsx", src)], &CompileOptions::default(), expected);
+    for (o, p) in c.outputs.iter().zip(&plain.outputs) {
+        let t = &o.text;
+        assert!(
+            !t.contains("class Cell")
+                && t.contains("class Shared")
+                && t.contains("class Mutable")
+                && t.contains("class Shown"),
+            "{t}"
+        );
+        let ops = |t: &str| {
+            run(
+                t,
+                &RunOptions {
+                    version: o.version,
+                    ..RunOptions::default()
+                },
+            )
+            .ops
+        };
+        assert!(ops(t) < ops(&p.text), "{} vs {}", ops(t), ops(&p.text));
     }
 }
