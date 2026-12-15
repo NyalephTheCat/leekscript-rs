@@ -2,7 +2,7 @@
 //!
 //! lsx sources are LeekScript with the version 5 grammar, `include` kept, and compile-time
 //! meaning attached to a few annotations. [`compile()`] parses a program, rewrites the tree with
-//! passes ([`visit`]) and prints one bundled file per target version ([`print`]).
+//! passes ([`visit`]) and prints one bundled file per target version ([`mod@print`]).
 //!
 //! | Feature | Pass |
 //! |---|---|
