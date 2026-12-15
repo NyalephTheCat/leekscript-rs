@@ -66,7 +66,7 @@ conformance cases: same results, fewer operations).
 | Pass | Rewrite |
 |---|---|
 | inlining | small functions and getters inlined at their calls |
-| null tests, compound assignments, halvings | `x != null` in conditions, `x = x + y` → `x += y`, `/ 2` |
+| null tests, compound assignments, halvings, shifts | `x != null` in conditions, `x = x + y` → `x += y`, `/ 2` → `* 0.5`, integer `* 2ᵏ` → `<< k` |
 | constructors | constructor assignments of constant-ish values become field initialisers (free) |
 | copies | `clone(instance)` through the field initialisers |
 | caching | repeated reads (`this.f`, `o.f`, `count(a)`, `a[i]`) cached in locals out of loops and across runs of statements, when nothing in between can change them |

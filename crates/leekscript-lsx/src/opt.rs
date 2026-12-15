@@ -58,6 +58,8 @@ pub struct Stats {
     pub specialised: usize,
     /// Constants propagated and expressions folded ([`crate::fold`]).
     pub folded: usize,
+    /// Integer products by powers of two made shifts.
+    pub shifts: usize,
 }
 
 /// Optimises `program` (the text its spans index is `source`) for `version`, run in
@@ -91,6 +93,7 @@ pub fn optimize(program: &mut Program, source: &str, version: Version, strict: b
                 Rewrite::Operand(_) => stats.null_tests += 1,
                 Rewrite::Compound(_) => stats.compound += 1,
                 Rewrite::MulBy(_) => stats.halvings += 1,
+                Rewrite::Shift(..) => stats.shifts += 1,
             }
         }
         let mut ap = Apply { plan: p.plan };
@@ -132,6 +135,9 @@ enum Rewrite {
     Compound(BinaryOp),
     /// Replace the division by a multiplication by this factor.
     MulBy(f64),
+    /// `x * 2ᵏ`, `2ᵏ * x`, `x *= 2ᵏ` on integers → `x << k`, `x <<= k` (bench Q8: `<<` costs
+    /// 1, `*` 2); `true` when the power is the left operand.
+    Shift(u32, bool),
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -910,6 +916,18 @@ impl<'a> Planner<'a> {
                     self.plan.insert(NodeId::of(e), Rewrite::Compound(compound));
                 }
             }
+            Mul | MulAssign
+                if matches!(self.ty(left), Some(Type::Int))
+                    && matches!(self.ty(right), Some(Type::Int)) =>
+            {
+                if let Some(k) = power_of_two(right) {
+                    self.plan.insert(NodeId::of(e), Rewrite::Shift(k, false));
+                } else if *op == Mul
+                    && let Some(k) = power_of_two(left)
+                {
+                    self.plan.insert(NodeId::of(e), Rewrite::Shift(k, true));
+                }
+            }
             Div => {
                 if self.numeric(left)
                     && let Some(f) = inverse_power_of_two(right)
@@ -919,6 +937,18 @@ impl<'a> Planner<'a> {
             }
             _ => {}
         }
+    }
+}
+
+/// `k` when `e` is the integer literal `2ᵏ` (1 ≤ k ≤ 62).
+fn power_of_two(e: &Expr) -> Option<u32> {
+    match &e.kind {
+        ExprKind::Number(NumberLit {
+            value: NumberValue::Integer(i),
+            negative: false,
+            ..
+        }) if *i > 1 && (i & (i - 1)) == 0 => Some(i.trailing_zeros()),
+        _ => None,
     }
 }
 
@@ -1161,6 +1191,28 @@ impl VisitMut for Apply {
                 );
                 *o = op;
                 **right = y;
+            }
+            Rewrite::Shift(k, power_left) => {
+                let ExprKind::Binary {
+                    op, left, right, ..
+                } = &mut e.kind
+                else {
+                    return;
+                };
+                if power_left {
+                    std::mem::swap(left, right);
+                }
+                *op = if *op == BinaryOp::MulAssign {
+                    BinaryOp::ShlAssign
+                } else {
+                    BinaryOp::Shl
+                };
+                **right = crate::comptime::number(
+                    k.to_string(),
+                    false,
+                    NumberValue::Integer(i64::from(k)),
+                    right.span,
+                );
             }
             Rewrite::MulBy(f) => {
                 let ExprKind::Binary { op, right, .. } = &mut e.kind else {

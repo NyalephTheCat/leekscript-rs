@@ -1195,3 +1195,38 @@ return f(1)
         assert!(!t.contains("var inner") && !t.contains("var n2"), "{t}");
     }
 }
+
+#[test]
+fn integer_products_by_powers_of_two_become_shifts() {
+    let src = r#"
+function f(integer a, b, real r) {
+    integer z = a * 8
+    z *= 4
+    var w = 16 * a
+    var u = b * 4
+    var q = r * 2
+    var big = a * 4611686018427387904
+    return [z, w, u, q, big]
+}
+return [f(5, 2, 1.5), f(-3, 2.5, 0.25)]
+"#;
+    let expected =
+        "[[160, 80, 8, 3.0, 4611686018427387904], [-96, -48, 10.0, 0.5, 4611686018427387904]]";
+    for strict in [false, true] {
+        let c = runs_to(
+            &[("main.lsx", src)],
+            &CompileOptions {
+                strict,
+                ..CompileOptions::default()
+            },
+            expected,
+        );
+        for o in &c.outputs {
+            let t = &o.text;
+            assert_eq!(o.stats.shifts, 4, "{t}");
+            for s in ["a << 3", "z <<= 2", "a << 4", "b * 4", "r * 2", "a << 62"] {
+                assert!(t.contains(s), "{s}\n{t}");
+            }
+        }
+    }
+}
