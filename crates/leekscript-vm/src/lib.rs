@@ -200,6 +200,13 @@ impl RunOutcome {
     pub fn first_warning(&self) -> Option<&Diagnostic> {
         self.diagnostics.iter().find(|d| !d.is_error())
     }
+
+    /// Whether the run logged a system error (one a call caught, the run going on).
+    pub fn logged_error(&self) -> bool {
+        self.logs
+            .iter()
+            .any(|l| matches!(l, LogEntry::System { error: true, .. }))
+    }
 }
 
 /// A compiled program: analysis, lowered IR and the source files.

@@ -62,6 +62,7 @@ pub mod singleton;
 pub mod size;
 pub mod specialise;
 pub mod tuples;
+pub mod types;
 pub mod unroll;
 pub mod values;
 pub mod visit;

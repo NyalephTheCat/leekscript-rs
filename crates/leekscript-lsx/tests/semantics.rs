@@ -141,6 +141,9 @@ fn conformance_optimized_same_results_fewer_ops() {
                     "v{n} {id}: optimised text does not compile ({:?})\n  in:  {plain}\n  out: {opt}",
                     d.code
                 ));
+            } else if a.logged_error() && b.error.is_some() {
+                // An AI error: a typed receiver's call lets an error in the method end the
+                // run, where the untyped call caught it (leekscript-lsx `types`).
             } else if a.result != b.result
                 || b.ops > a.ops
                 || err(&a).is_some() != err(&b).is_some()

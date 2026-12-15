@@ -206,6 +206,34 @@ impl Classes<'_> {
             ExprKind::Member { object, name, .. } => {
                 self.field_type(self.class_of(object)?, &name.name)
             }
+            // Big-integer arithmetic on an inferred big integer.
+            ExprKind::Binary {
+                op:
+                    op @ (BinaryOp::BitAnd
+                    | BinaryOp::BitOr
+                    | BinaryOp::BitXor
+                    | BinaryOp::Shl
+                    | BinaryOp::Shr
+                    | BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Mul),
+                left,
+                right,
+                ..
+            } if self.class_of(left).is_none() => {
+                let (l, r) = (self.type_of(left)?, self.type_of(right)?);
+                let shift = matches!(op, BinaryOp::Shl | BinaryOp::Shr);
+                match (l, r) {
+                    (Type::Big, Type::Int | Type::Big) => Some(Type::Big),
+                    (Type::Int, Type::Big) if !shift => Some(Type::Big),
+                    _ => None,
+                }
+            }
+            ExprKind::Unary {
+                op: UnaryOp::BitNot,
+                operand,
+                ..
+            } if self.type_of(operand) == Some(Type::Big) => Some(Type::Big),
             ExprKind::Binary { op, left, .. } if !op.is_assignment() => {
                 let c = self.class_of(left)?;
                 let m = self.operator(c, |o| {

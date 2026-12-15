@@ -92,6 +92,7 @@ conformance cases: same results, fewer operations).
 | copies | `clone(instance)` through the field initialisers |
 | caching | repeated reads (`this.f`, `o.f`, `count(a)`, `a[i]`) cached in locals out of loops and across runs of statements, when nothing in between can change them |
 | specialisation | a function or static method called with a literal argument gets a copy with it folded in, when that removes branches |
+| inferred types | an untyped local only ever holding instances of one class is declared `C` (`C?` if a value may be null), and one only holding big integers `big_integer`: methods called on it inline, and v4 big-integer bit operators see a typed operand (other scalars stay `var`; differs from the source only after an AI error, which a typed call lets end the turn) |
 | switches | `return`/`x =`/`var x =` a `match` with integer or string literal patterns → `switch` (constant-time dispatch: 2-3 operations against 1 per pattern) |
 | tree shaking | functions, classes, globals and methods nothing reachable names removed (the host's `beforeFight`/`afterFight` kept; methods kept when the program lists them), and locals never used whose declaration has no effect |
 | single-instance classes | a class whose only instance is `global G = new C(…)`, used only through `G.x`/`G.m()` and `this.x`/`this.m()`, gets static fields and methods (a field access and an `o.m()` call each cost 1 more than their static forms) |

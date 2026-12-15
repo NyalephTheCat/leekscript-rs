@@ -16,7 +16,7 @@ use crate::print::{PrintOptions, print_program};
 use crate::visit::{VisitMut, walk_block, walk_member, walk_program, walk_stmt};
 use crate::{
     adts, comprehensions, comptime, define, derive, dispatch, enums, extensions, generics, inline,
-    interfaces, lower, memo, modules, operators, opt, properties, specialise, unroll, values,
+    interfaces, lower, memo, modules, operators, opt, properties, specialise, types, unroll, values,
 };
 
 /// Options of [`compile`].
@@ -167,6 +167,8 @@ pub struct Front {
     pub errors: Vec<Error>,
     /// Copies made by [`crate::specialise`].
     pub specialised: usize,
+    /// Locals given their inferred types ([`crate::types`]).
+    pub typed: usize,
     /// `match` statements made switches ([`crate::dispatch`]).
     pub dispatched: usize,
     /// Uses whose call the passes removed → the declaration they named (a variant built
@@ -214,6 +216,7 @@ pub fn front(
             program,
             errors,
             specialised: 0,
+            typed: 0,
             dispatched: 0,
             links: Vec::new(),
             profiled: Default::default(),
@@ -269,6 +272,11 @@ pub fn front(
     if errors.is_empty() {
         errors.extend(inline::run(&mut program, &mut links));
     }
+    let typed = if errors.is_empty() && options.optimize {
+        types::declare(&mut program, sources.text())
+    } else {
+        0
+    };
     let specialised = if errors.is_empty() && options.optimize {
         specialise::run(&mut program)
     } else {
@@ -293,6 +301,7 @@ pub fn front(
         program,
         errors,
         specialised,
+        typed,
         dispatched,
         links,
         profiled,
@@ -410,6 +419,7 @@ pub fn compile(
                 opt::Stats::default()
             };
             stats.specialised = f.specialised;
+            stats.typed = f.typed;
             stats.dispatched = f.dispatched;
             for span in crate::size::long_strings(&mut tree) {
                 errors.push(Error::new(

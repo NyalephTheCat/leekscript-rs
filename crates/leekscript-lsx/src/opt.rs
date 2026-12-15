@@ -56,6 +56,8 @@ pub struct Stats {
     pub hoisted: usize,
     /// Copies of functions specialised for literal arguments ([`crate::specialise`]).
     pub specialised: usize,
+    /// Untyped locals given their inferred types ([`crate::types`]).
+    pub typed: usize,
     /// Constants propagated and expressions folded ([`crate::fold`]).
     pub folded: usize,
     /// Integer products by powers of two made shifts.
@@ -183,8 +185,16 @@ fn templates(program: &Program, a: &Analysis) -> HashMap<FuncId, Rc<Template>> {
                 for m in &c.members {
                     if let MemberKind::Method { params, body, .. } = &m.kind
                         && let Some(&fid) = a.func_nodes.get(&NodeId::of(m))
-                        && let Some(t) = template(a, fid, params, body, Some(cid))
+                        && let Some(mut t) = template(a, fid, params, body, Some(cid))
                     {
+                        // A private or protected method: inlined in its class only (a call
+                        // from outside is an error).
+                        let info = &a.classes[cid];
+                        t.non_public |= info
+                            .methods
+                            .iter()
+                            .chain(&info.static_methods)
+                            .any(|mi| mi.func == fid && mi.access != Access::Public);
                         out.insert(fid, Rc::new(t));
                     }
                 }

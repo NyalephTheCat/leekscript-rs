@@ -2080,12 +2080,14 @@ return [string(c), string(d), string(e), string(a), a == new Vec(11, 22), [1, 2]
             r#"["(14, 28)", "(-14, -28)", "(2, 3)", "(11, 22)", true, [1, 2, 3]]"#,
         );
         let t = &c.outputs[0].text;
-        assert!(
-            t.contains("a.plus(b).plus(a.times(3))")
-                && t.contains("a = a.plus(b);")
-                && t.contains("[1, 2] + [3]"),
-            "{t}"
-        );
+        // Optimised: the locals are declared `Vec` and the single-return methods inlined.
+        let calls = if optimize {
+            t.contains("Vec a = new Vec(1, 2);")
+                && t.contains("a = new Vec(a.x + b.x, a.y + b.y);")
+        } else {
+            t.contains("a.plus(b).plus(a.times(3))") && t.contains("a = a.plus(b);")
+        };
+        assert!(calls && t.contains("[1, 2] + [3]"), "{t}");
     }
 }
 
@@ -2870,4 +2872,49 @@ return [a.n, f(7)]
         v4.contains("__lsxPReport()") && v4.contains("\"f\tmain.lsx:7\""),
         "{v4}"
     );
+}
+
+#[test]
+fn inferred_local_types() {
+    let src = r#"
+class P {
+	integer x
+	constructor(integer x) { this.x = x }
+	integer get() { return x * 2 }
+}
+function maybe(k) { return k > 0 ? new P(k) : null }
+var p = new P(3)
+var q = maybe(1)
+var b = 1L << 70
+var m = b | 5
+m |= 2
+var n = 5
+@unused var u = new P(1)
+var w = new P(0)
+for (w in [new P(4)]) {}
+var s = []
+var i = 's'
+for (i = []; count(i) < 2; push(i, 1)) {}
+return [p.get(), q.get(), m == ((1L << 70) | 7), n, u.x, w.x, i]
+"#;
+    let c = runs_to(
+        &[("main.lsx", src)],
+        &CompileOptions::default(),
+        "[6, 2, true, 5, 1, 4, [1, 1]]",
+    );
+    for o in &c.outputs {
+        let t = &o.text;
+        assert!(
+            t.contains("P p = new P(3);")
+                && t.contains("P? q = ")
+                && t.contains("big_integer b = ")
+                && t.contains("big_integer m = ")
+                && t.contains("var n = 5;")
+                && t.contains("@unused var u")
+                && t.contains("var w = ")
+                && t.contains("var i = ")
+                && t.contains("p.x << 1"),
+            "{t}"
+        );
+    }
 }
