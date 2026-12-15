@@ -12,7 +12,7 @@ use leekscript_syntax::ast::*;
 use leekscript_syntax::span::Span;
 use leekscript_syntax::{IncludeResolver, ParseOptions, SourceMap, Version, parse_with_includes};
 
-use crate::print::{PrintOptions, print_program};
+use crate::print::{Comments, PrintOptions, print_program_with};
 use crate::visit::{VisitMut, walk_block, walk_member, walk_program, walk_stmt};
 use crate::{
     adts, autocomptime, autounroll, autovalue, comprehensions, comptime, define, derive, dispatch,
@@ -43,6 +43,9 @@ pub struct CompileOptions {
     /// Profiling build ([`crate::profile`]): operations per function, and per statement in
     /// `@profile` functions, reported with `debug` at the end of each turn.
     pub profile: bool,
+    /// Source comments standing on their own lines are printed before the statements they
+    /// precede.
+    pub comments: bool,
 }
 
 impl Default for CompileOptions {
@@ -55,6 +58,7 @@ impl Default for CompileOptions {
             optimize: true,
             strict: false,
             profile: false,
+            comments: true,
         }
     }
 }
@@ -449,8 +453,14 @@ pub fn compile(
             if options.profile {
                 crate::profile::instrument(&mut tree, version, &f.sources, &f.profiled);
             }
+            crate::tidy::run(&mut tree);
             let methods = crate::size::estimate(&mut tree);
-            match print_program(&tree, &PrintOptions { version }) {
+            let comments = if options.comments {
+                Comments::leading(f.sources.text(), &f.program.comments)
+            } else {
+                Comments::default()
+            };
+            match print_program_with(&tree, &PrintOptions { version }, &comments) {
                 Ok(p) => {
                     let lines = p
                         .lines

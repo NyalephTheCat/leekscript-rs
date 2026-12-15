@@ -67,6 +67,7 @@ pub mod singleton;
 pub mod size;
 pub mod specialise;
 pub mod structs;
+pub mod tidy;
 pub mod tuples;
 pub mod types;
 pub mod unroll;

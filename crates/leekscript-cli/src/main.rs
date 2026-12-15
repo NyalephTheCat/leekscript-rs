@@ -190,6 +190,9 @@ enum LsxCommand {
         /// functions), reported with `debug` at the end of each turn.
         #[arg(long)]
         profile: bool,
+        /// Leave the source comments out of the outputs.
+        #[arg(long)]
+        no_comments: bool,
         /// Grammar of the sources (default: 5 for `.lsx` files, 4 for others).
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(4..=5))]
         source: Option<u32>,
@@ -278,8 +281,10 @@ fn main() -> ExitCode {
                     no_opt,
                     strict,
                     profile,
+                    no_comments,
                 },
         } => lsx::build(&lsx::BuildArgs {
+            no_comments,
             features: {
                 if debug {
                     features.push("debug".into());

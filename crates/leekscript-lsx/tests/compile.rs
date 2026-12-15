@@ -2799,11 +2799,11 @@ return [a, b, c, Unit.LIMIT, u.cell, u.mp, u.pos, p.x, p.y, p.sum(), p]
     assert!(v4.contains("integer pos = 3378;"), "{v4}");
     // The setters are statements: inlined where called as one.
     assert!(
-        v4.contains("u.pos = (u.pos & -64513) | (4096);") && !v4.contains("u.set_pos"),
+        v4.contains("u.pos = (u.pos & -64513) | 4096;") && !v4.contains("u.set_pos"),
         "{v4}"
     );
     assert!(
-        v4.contains("integer p = (0);") && v4.contains("p = (p & -64) | 5;"),
+        v4.contains("integer p = 0;") && v4.contains("p = (p & -64) | 5;"),
         "{v4}"
     );
 }
@@ -3264,4 +3264,56 @@ return [A, G]
         let text = &c.outputs[0].text;
         assert!(text.contains("static final A = [-1, -1, -1]"), "{text}");
     }
+}
+
+#[test]
+fn tidy_output() {
+    let src = r#"
+// Sums the doubled values.
+function f(Array<integer> xs) {
+	var t = 0
+	for (var i in unroll(0, 3)) {
+		var s = xs[i] * 2
+		t += s
+	}
+	return t
+}
+
+// Section comment.
+
+/* Block. */
+function g(integer x) {
+	if (x > 0) {
+		var s = 1
+		return s
+	}
+	return 0
+}
+var n = [2, -1]
+return [f([1, 2, 3]), g(n[0]), g(n[1])]
+"#;
+    let c = runs_to(
+        &[("main.lsx", src)],
+        &CompileOptions::default(),
+        "[12, 1, 0]",
+    );
+    let t = &c.outputs[0].text;
+    assert!(!t.contains("if (true)"), "{t}");
+    assert!(
+        t.contains("var s = xs[0] * 2;")
+            && t.contains("var s2 = xs[1] * 2;")
+            && t.contains("t += s3;"),
+        "{t}"
+    );
+    assert!(
+        t.contains("// Sums the doubled values.\nfunction f(")
+            && t.contains("// Section comment.\n\n/* Block. */\nfunction g("),
+        "{t}"
+    );
+    let options = CompileOptions {
+        comments: false,
+        ..CompileOptions::default()
+    };
+    let c = runs_to(&[("main.lsx", src)], &options, "[12, 1, 0]");
+    assert!(!c.outputs[0].text.contains("//"));
 }

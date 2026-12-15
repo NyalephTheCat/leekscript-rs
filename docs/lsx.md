@@ -36,6 +36,7 @@ lsc lsx build main.lsx --target 4 -o out -D DEBUG=true -F boss
 | `-F NAME` | enable the `@cfg("NAME")` declarations |
 | `--debug` | debug build: keep `@debug` code and `assert` checks (the feature `debug`) |
 | `--profile` | profiling build: calls, inclusive and exclusive operations per function (`main` for the top level), and per statement of the `@profile` functions, as `debug` lines `prof …` / `prof-line …` at the end of each turn. The instrumentation's cost is calibrated each turn and taken out (exact up to the call itself) |
+| `--no-comments` | leave the source comments out (by default, comments standing on their own lines are printed before the statement, function or member they precede; a blank line between them and the code is kept) |
 | `--strict` | the AI runs in strict mode: the optimiser keeps every static type (and can do more) |
 | `--no-opt` | the program as written, without the optimiser |
 | `--manifest FILE` | host manifest (fight functions) for checking the outputs |
@@ -105,6 +106,7 @@ conformance cases: same results, fewer operations).
 | tuple returns | a function returning `[x, y]` (every `return`) only to destructurings returns `x` and leaves `y` in a global: 11 operations per call against 17 |
 | arrays split | a local or global array literal used only as `a[0]`, `a[1]`, … (literal indexes, as in an unrolled loop) becomes one variable per element (an element access costs 1 more than a variable). Not in strict mode; `+=`, `++` on an element only when it is a number or boolean; the bitwise updates (`|=`, `&=`, `^=`, shifts) anywhere (they compute the same operator on an element and a variable). `Array<integer>` / `Array<real>` / `Array<boolean>` arrays become typed variables when every value written has exactly the element type |
 | temporaries forwarded | a destructuring temporary (`var [a, b] = …`, `[a, b] = …`, struct values) copied right after into its variables gives them the values directly: `var t0 = e0, t1 = e1; x = t0; y = t1` → `x = e0; y = e1` (also from `var t = [e0, e1]; x = t[0]; …`). Values keep their order; a write a later value may read (by name or through a call) waits, from its temporary: `[a, b, c] = [b, c + a, a]` → `var t = b; b = c + a; c = a; a = t` |
+| tidy output | after every other pass: scope blocks (`{ … }`, `if (true) { … }`, made by unrolling, `@define` and inlining) are spliced into their statement list, their variables renamed `s2`, `s3`, … where the name is visible or taken (blocks holding functions, classes, globals or lambdas stay, and one ending in `return`/`break`/`continue` only when last); parentheses around names, literals and `a[k]` go. Neither changes the operations |
 | constants | locals initialised with a literal and never written, and `static final` scalars, replaced by their literal where an operator, condition or index reads them; arithmetic, bit operations and string concatenation on literals computed (`y * 2 + 1` costs 3, a literal 0) |
 
 ## Code size

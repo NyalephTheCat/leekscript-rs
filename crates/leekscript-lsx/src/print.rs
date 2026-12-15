@@ -14,6 +14,7 @@
 use leekscript_syntax::Version;
 use leekscript_syntax::ast::*;
 use leekscript_syntax::span::Span;
+use std::collections::{HashMap, HashSet};
 
 /// Options of [`print_program`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,7 +75,69 @@ impl std::error::Error for PrintError {}
 
 /// Prints a whole program.
 pub fn print_program(program: &Program, options: &PrintOptions) -> Result<Printed, PrintError> {
+    print_program_with(program, options, &Comments::default())
+}
+
+/// Source comments to print before statements: by the source offset a statement (or its
+/// first annotation) starts at, the comment lines just above it.
+#[derive(Debug, Clone, Default)]
+pub struct Comments(HashMap<u32, Vec<String>>);
+
+impl Comments {
+    /// The comments of `text` (`comments`: their spans in it) that stand on their own lines,
+    /// in groups by the code that follows them. A blank line is kept as an empty entry.
+    pub fn leading(text: &str, comments: &[Comment]) -> Self {
+        let mut out: HashMap<u32, Vec<String>> = HashMap::new();
+        let mut group: Vec<String> = Vec::new();
+        let bytes = text.as_bytes();
+        let blank = |a: usize, b: usize| text[a..b].matches('\n').count() >= 2;
+        for (k, c) in comments.iter().enumerate() {
+            let (start, end) = (c.span.start as usize, c.span.end as usize);
+            if end > text.len() || start > end {
+                group.clear();
+                continue;
+            }
+            let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
+            if !text[line_start..start].trim().is_empty() {
+                // After code on its line: not printed, and it ends the group.
+                group.clear();
+                continue;
+            }
+            group.push(text[start..end].to_string());
+            // What follows: the next comment (same group if only white space between) or code.
+            let mut next = end;
+            while next < bytes.len() && (bytes[next] as char).is_whitespace() {
+                next += 1;
+            }
+            let joined = comments
+                .get(k + 1)
+                .is_some_and(|n| n.span.start as usize == next);
+            if joined {
+                if blank(end, next) {
+                    group.push(String::new());
+                }
+                continue;
+            }
+            if next < bytes.len() && bytes[next] != b'}' {
+                if blank(end, next) {
+                    group.push(String::new());
+                }
+                out.entry(next as u32).or_default().append(&mut group);
+            }
+            group.clear();
+        }
+        Self(out)
+    }
+}
+
+/// Prints a whole program with `comments` before the statements they precede.
+pub fn print_program_with(
+    program: &Program,
+    options: &PrintOptions,
+    comments: &Comments,
+) -> Result<Printed, PrintError> {
     let mut p = Printer::new(options);
+    p.comments = Some(comments);
     p.stmts(&program.statements)?;
     Ok(Printed {
         text: p.out,
@@ -121,7 +184,10 @@ const PRE_INC: i32 = -50;
 /// Arrow lambdas: parenthesised wherever an expression read does not start.
 const LAMBDA: i32 = -100;
 
-struct Printer {
+struct Printer<'c> {
+    comments: Option<&'c Comments>,
+    /// Comment groups already printed (an unrolled statement's copies share its offset).
+    printed: HashSet<u32>,
     out: String,
     indent: usize,
     line: u32,
@@ -129,9 +195,11 @@ struct Printer {
     v5: bool,
 }
 
-impl Printer {
+impl Printer<'_> {
     fn new(options: &PrintOptions) -> Self {
         Self {
+            comments: None,
+            printed: HashSet::new(),
             out: String::new(),
             indent: 0,
             line: 0,
@@ -157,8 +225,39 @@ impl Printer {
 
     // -- statements ----------------------------------------------------------------------------
 
+    /// The comment lines before the statement or member at `span` with `annotations`.
+    fn leading(&mut self, span: Span, annotations: &[Annotation], first: bool) {
+        let Some(c) = self.comments else { return };
+        let keys = std::iter::once(span.start).chain(annotations.iter().map(|a| a.span.start));
+        let Some((key, lines)) = keys
+            .filter(|k| !self.printed.contains(k))
+            .find_map(|k| c.0.get(&k).map(|l| (k, l)))
+        else {
+            return;
+        };
+        self.printed.insert(key);
+        if !first {
+            self.newline();
+        }
+        for l in lines {
+            if !l.is_empty() {
+                self.pad();
+                self.w(l);
+            }
+            self.newline();
+        }
+    }
+
     fn stmts(&mut self, list: &[Stmt]) -> R {
-        for s in list {
+        for (k, s) in list.iter().enumerate() {
+            let annotations: &[Annotation] = match &s.kind {
+                StmtKind::Function(f) => &f.annotations,
+                StmtKind::Global(g) => &g.annotations,
+                StmtKind::Var(d) => &d.annotations,
+                StmtKind::Class(c) => &c.annotations,
+                _ => &[],
+            };
+            self.leading(s.span, annotations, k == 0);
             self.pad();
             self.lines.push(LineMapping {
                 line: self.line,
@@ -599,7 +698,8 @@ impl Printer {
     }
 
     fn members(&mut self, members: &[ClassMember]) -> R {
-        for m in members {
+        for (k, m) in members.iter().enumerate() {
+            self.leading(m.span, &m.annotations, k == 0);
             self.pad();
             self.lines.push(LineMapping {
                 line: self.line,
