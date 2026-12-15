@@ -308,3 +308,73 @@ return [s, p.half()]
     assert_eq!(plain - fast, 400 + 1 + 3, "{text}");
     assert!(text.contains("s += p.x + i;"), "{text}");
 }
+
+#[test]
+fn clones_through_field_initialisers() {
+    let src = r#"
+class E { integer v = 5 }
+class U {
+    integer id = 0
+    integer life = 100
+    real x = 1.5
+    a = 1 b = 2 c = 3 d = 4 e = 5 f = 6
+    string name = "u"
+    Array<integer> arr = [1, 2]
+    E ef = new E()
+    integer noInit
+    constructor(integer id) { this.id = id; noInit = 7 }
+    U copy() { return clone(this) }
+}
+U u = new U(3)
+u.arr[0] = 9
+u.life = 42
+var c1 = u.copy()
+U src = u
+var c2 = clone(src)
+var nothing = null
+var c3 = clone(nothing)
+var fresh = new U(4)
+return [c1.id, c1.life, c1.x, c1.name, c1.noInit, c1.arr === u.arr, c1.ef === u.ef, c1 !== u,
+    c2.life, c2.noInit, c3, fresh.life, fresh.arr, fresh.arr !== u.arr, fresh.noInit, string(c1) == string(u)]
+"#;
+    let expected =
+        "[3, 42, 1.5, \"u\", 7, true, true, true, 42, 7, null, 100, [1, 2], true, 7, true]";
+    for version in [Version::V4, Version::V5] {
+        let ops = |optimize: bool| {
+            let c = runs_to(
+                &[("main.lsx", src)],
+                &CompileOptions {
+                    optimize,
+                    targets: vec![version],
+                    ..CompileOptions::default()
+                },
+                expected,
+            );
+            let o = &c.outputs[0];
+            (
+                run(
+                    &o.text,
+                    &RunOptions {
+                        version,
+                        ..RunOptions::default()
+                    },
+                )
+                .ops,
+                o.text.clone(),
+                o.stats.copies,
+            )
+        };
+        let ((plain, _, _), (fast, text, copies)) = (ops(false), ops(true));
+        assert_eq!(copies, 2, "{text}");
+        assert!(
+            text.contains("__lsxCopy(this)") && text.contains("U.__lsxCopyN(src)"),
+            "{text}"
+        );
+        // 13 fields: clone 14 each; copy 5 + 3 (one field without initialiser), +1 call and
+        // +2 null test outside: 6 + 3 saved (one more in v5, where the clone of the typed
+        // `src` costs one more). Normal constructions cost the same. Both counts agree with
+        // the Java generator.
+        let saved = if version == Version::V5 { 10 } else { 9 };
+        assert_eq!(plain - fast, saved, "v{}\n{text}", version.number());
+    }
+}

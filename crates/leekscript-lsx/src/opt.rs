@@ -48,6 +48,8 @@ pub struct Stats {
     pub compound: usize,
     /// Divisions by powers of two made multiplications.
     pub halvings: usize,
+    /// `clone(instance)` calls made copies through field initialisers ([`crate::copy`]).
+    pub copies: usize,
 }
 
 /// Optimises `program` (the text its spans index is `source`) for `version`, run in
@@ -57,6 +59,9 @@ pub struct Stats {
 /// with an integer is an integer variable): rewrites keep every expression's static type.
 pub fn optimize(program: &mut Program, source: &str, version: Version, strict: bool) -> Stats {
     let mut stats = Stats::default();
+    // Copies first: inlining may then work on the generated methods.
+    let a = analyze_program(program, source, version.number(), strict);
+    stats.copies = crate::copy::run(program, &a);
     for _ in 0..MAX_ROUNDS {
         let a = analyze_program(program, source, version.number(), strict);
         let templates = templates(program, &a);

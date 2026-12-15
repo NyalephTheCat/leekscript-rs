@@ -129,13 +129,14 @@ pub fn build(args: &BuildArgs) -> Result<ExitCode, String> {
         failed |= errors > 0;
         let s = &out.stats;
         println!(
-            "{} ({} lines, {errors} errors, {warnings} warnings; optimised: {} calls inlined, {} null tests, {} compound assignments, {} divisions)",
+            "{} ({} lines, {errors} errors, {warnings} warnings; optimised: {} calls inlined, {} null tests, {} compound assignments, {} divisions, {} copies)",
             path.display(),
             out.text.lines().count(),
             s.inlined,
             s.null_tests,
             s.compound,
-            s.halvings
+            s.halvings,
+            s.copies
         );
     }
     Ok(if failed {
