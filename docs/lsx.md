@@ -59,6 +59,8 @@ rewrote. A source map (`<stem>.vN.map.json`: output line → file and line) goes
 | `@record class C { … }` | constructor from the fields, `copy`, `equals`, `hash`, `compare`, `string` |
 | `@derive("copy", "equals")` | the named methods only; called methods are generated anyway |
 | `enum Dir { N, S }` | v5: as is; v4: integer or string constants with `static final` tables |
+| `@flags enum Perm { R, W, X }` | constants without a value get the bits 1, 2, 4, … (`Perm.R \| Perm.X`, `(p & Perm.W) != 0`) |
+| `match` on enum constants | a `match` whose patterns are all constants of one (non-`@flags`) enum must list them all or have `_`: a missing constant is an error |
 | v5 syntax (`match`, `"${x}"`, `for x in a`, scope blocks, generics, variables shadowing functions or globals) | lowered for the v4 output |
 | `Array.push(a, x)`, `Math.sqrt(x)` | v4: `push(a, x)`, `sqrt(x)` (same cost) |
 | `for (var i in unroll(n)) body` | one copy of `body` per value, `i` a literal in each (`unroll(a, b)`, `unroll([x, y])`, `unroll(f(…))` with `f` `@comptime`; with a key, the key is the position): no loop costs, and indexes fold. At most 4096 copies; the body may not `break`/`continue` the loop or assign `i` |

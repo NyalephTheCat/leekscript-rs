@@ -200,6 +200,9 @@ pub fn front(
         errors.extend(define::run(&mut program, options));
     }
     if errors.is_empty() {
+        errors.extend(enums::front(&mut program));
+    }
+    if errors.is_empty() {
         errors.extend(unroll::run(&mut program));
     }
     if errors.is_empty() {
@@ -351,7 +354,7 @@ pub fn compile(
 
 /// lsx annotation names: they mean something to the compiler only.
 const LSX_ANNOTATIONS: &[&str] = &[
-    "inline", "comptime", "define", "cfg", "record", "derive", "memo",
+    "inline", "comptime", "define", "cfg", "record", "derive", "memo", "debug", "flags",
 ];
 
 /// Removes the lsx annotations from the tree (the output is plain LeekScript).

@@ -32,7 +32,7 @@ const ANNOTATIONS: &[&str] = &[
 /// lsx annotations (compile-time meaning, crate `leekscript-lsx`): known, with literal
 /// arguments, in every version when parsing lsx.
 pub(crate) const LSX_ANNOTATIONS: &[&str] = &[
-    "inline", "comptime", "define", "cfg", "record", "derive", "memo", "debug",
+    "inline", "comptime", "define", "cfg", "record", "derive", "memo", "debug", "flags",
 ];
 /// v5 test-framework annotations.
 const TEST_ANNOTATIONS: &[&str] = &["test", "skip", "fails", "before", "after", "bench"];
@@ -1425,6 +1425,7 @@ impl Parser<'_> {
                 || next.is_kw(Keyword::Function)
                 || next.is_kw(Keyword::Global)
                 || next.is_kw(Keyword::Class)
+                || (self.lsx && next.is_kw(Keyword::Enum))
             {
                 return true;
             }

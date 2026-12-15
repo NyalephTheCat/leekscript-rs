@@ -1966,3 +1966,44 @@ return [x, y, u, w, m, n, z, calls]
         );
     }
 }
+
+#[test]
+fn flag_enums_and_exhaustive_matches() {
+    let src = r#"
+@flags enum Perm { R, W, X, RW = 3 }
+enum Dir { N, E, S, W }
+function turn(Dir d) {
+	return match (d) { Dir.N => Dir.E, Dir.E => Dir.S, Dir.S => Dir.W, Dir.W => Dir.N }
+}
+var p = Perm.R | Perm.X
+var can = (p & Perm.W) != 0
+return [Perm.R, Perm.W, Perm.X, Perm.RW, p, can, turn(Dir.W), (p & Perm.RW) == Perm.R]
+"#;
+    for optimize in [false, true] {
+        let c = runs_to(
+            &[("main.lsx", src)],
+            &CompileOptions {
+                optimize,
+                ..CompileOptions::default()
+            },
+            "[1, 2, 4, 3, 5, false, 0, true]",
+        );
+        assert!(
+            c.outputs[1].text.contains("R = 1, W = 2, X = 4, RW = 3"),
+            "{}",
+            c.outputs[1].text
+        );
+    }
+    let c = build(
+        &[(
+            "main.lsx",
+            "enum Dir { N, E, S, W }\nfunction f(Dir d) { return match (d) { Dir.N => 1, Dir.S => 2 } }\nreturn f(Dir.N)",
+        )],
+        &CompileOptions::default(),
+    );
+    assert!(
+        c.errors[0].message.starts_with("match on Dir misses E, W"),
+        "{:?}",
+        c.errors
+    );
+}

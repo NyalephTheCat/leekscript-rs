@@ -33,6 +33,112 @@ const BY_NAME: &str = "__lsxB";
 const ORDINAL: &str = "__lsxOrd";
 const IS: &str = "__lsxIs";
 
+/// Most constants of a `@flags` enum (bits of a 64-bit integer, sign excluded).
+pub const MAX_FLAGS: usize = 63;
+
+/// lsx enum features, before the analysis:
+/// - `@flags enum Perm { R, W, X }`: each constant without a value gets the next bit (`1`,
+///   `2`, `4`, …), to combine with `|` and test with `&`; constants with a value (`RW = 3`)
+///   keep it.
+/// - A `match` whose patterns are all constants of one enum (`Dir.N`), without `_`, must
+///   cover every constant (except for `@flags` enums): otherwise it is an error naming the
+///   missing ones.
+pub fn front(program: &mut Program) -> Vec<Error> {
+    let mut errors = Vec::new();
+    let mut constants: HashMap<String, Vec<String>> = HashMap::new();
+    for s in &mut program.statements {
+        let StmtKind::Class(c) = &mut s.kind else {
+            continue;
+        };
+        let flags = c.annotations.iter().any(|a| a.name.name == "flags");
+        let Some(list) = &mut c.enum_constants else {
+            if flags {
+                errors.push(Error::new("@flags applies to an enum", c.name.span));
+            }
+            continue;
+        };
+        if flags {
+            for (bit, k) in list
+                .iter_mut()
+                .filter(|k| k.value.is_none())
+                .enumerate()
+            {
+                if bit >= MAX_FLAGS {
+                    errors.push(Error::new(
+                        format!("@flags enum {}: more than {MAX_FLAGS} bits", c.name.name),
+                        k.span,
+                    ));
+                    break;
+                }
+                k.value = Some(int(1i64 << bit));
+            }
+        } else {
+            constants.insert(
+                c.name.name.clone(),
+                list.iter().map(|k| k.name.name.clone()).collect(),
+            );
+        }
+    }
+    if !constants.is_empty() {
+        let mut check = Exhaustive {
+            constants: &constants,
+            errors: &mut errors,
+        };
+        walk_program(&mut check, program);
+    }
+    errors
+}
+
+struct Exhaustive<'a> {
+    constants: &'a HashMap<String, Vec<String>>,
+    errors: &'a mut Vec<Error>,
+}
+
+impl VisitMut for Exhaustive<'_> {
+    fn visit_expr(&mut self, e: &mut Expr) {
+        if let ExprKind::Match(m) = &e.kind
+            && m.arms.iter().all(|a| a.patterns.is_some())
+        {
+            let mut owner: Option<&str> = None;
+            let mut covered: Vec<&str> = Vec::new();
+            let mut all = true;
+            for p in m.arms.iter().flat_map(|a| a.patterns.iter().flatten()) {
+                match &p.kind {
+                    ExprKind::Member { object, name, .. }
+                        if matches!(&object.kind, ExprKind::Ident(c)
+                            if self.constants.contains_key(c)
+                                && owner.is_none_or(|o| o == c)) =>
+                    {
+                        let ExprKind::Ident(c) = &object.kind else {
+                            unreachable!()
+                        };
+                        owner = Some(c);
+                        covered.push(&name.name);
+                    }
+                    _ => all = false,
+                }
+            }
+            if all && let Some(c) = owner {
+                let missing: Vec<&str> = self.constants[c]
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|k| !covered.contains(k))
+                    .collect();
+                if !missing.is_empty() {
+                    self.errors.push(Error::new(
+                        format!(
+                            "match on {c} misses {} (add them, or `_`)",
+                            missing.join(", ")
+                        ),
+                        e.span,
+                    ));
+                }
+            }
+        }
+        walk_expr(self, e);
+    }
+}
+
 /// Lowers the enums of `program` (analysed as LeekScript 5 in `a`).
 pub fn to_v4(program: &mut Program, a: &Analysis) -> Vec<Error> {
     let enums: HashMap<ClassId, &EnumInfo> = a
