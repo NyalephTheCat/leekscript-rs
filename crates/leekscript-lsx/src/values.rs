@@ -932,6 +932,23 @@ impl Erase<'_> {
             _ => None,
         }
     }
+
+    /// Whether the base of the call/member/index chain `e` constructs a value class.
+    fn chain_base_constructs(&self, e: &Expr) -> bool {
+        if self.construction(e).is_some() {
+            return true;
+        }
+        match &e.kind {
+            // A method call already rewritten: the receiver is the first argument.
+            ExprKind::Call { callee, args } if matches!(&callee.kind, ExprKind::Ident(f) if self.values.iter().any(|v| v.methods.values().any(|(g, _)| g == f))) => {
+                args.first().is_some_and(|a| self.chain_base_constructs(a))
+            }
+            ExprKind::Call { callee, .. } => self.chain_base_constructs(callee),
+            ExprKind::Member { object, .. } => self.chain_base_constructs(object),
+            ExprKind::Index { target, .. } => self.chain_base_constructs(target),
+            _ => false,
+        }
+    }
 }
 
 impl VisitMut for Erase<'_> {
@@ -976,6 +993,19 @@ impl VisitMut for Erase<'_> {
                 span,
             ));
             return;
+        }
+        // `new C(x).m()` is parsed `new (C(x).m())`: the `new` goes with the construction at
+        // the base of the chain.
+        if let ExprKind::Unary {
+            op: UnaryOp::New,
+            operand,
+            ..
+        } = &mut e.kind
+            && self.construction(operand).is_none()
+            && self.chain_base_constructs(operand)
+        {
+            let inner = std::mem::replace(&mut **operand, ident("", span));
+            *e = inner;
         }
         // `new C(x)` / `C(x)` → `(x)`, before the argument is visited.
         let bare = self.construction(e).is_some();

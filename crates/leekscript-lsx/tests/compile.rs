@@ -2719,3 +2719,27 @@ return [bitCount(M[0] | M[2]), bitCount(B | M[1]), testBit(M[2] >> 590, 10)]
     );
     assert!(v4.contains("static final big_integer B = "), "{v4}");
 }
+
+#[test]
+fn value_class_chains() {
+    let src = r#"
+@comptime global big_integer ALL = (1L << 10) - 1
+@comptime global Array<big_integer> UNUSED = [1L << 100, 1L << 200]
+@value class Bits {
+    big_integer b
+    size() { return bitCount(b) }
+    Bits minus(Bits o) { return new Bits(b & ~o.b) }
+}
+class Holder {
+    Bits bits
+    constructor(Bits bits) { this.bits = bits }
+}
+function make() -> Holder { return new Holder(new Bits(5L)) }
+var h = make()
+var rest = new Bits(ALL).minus(h.bits)
+return [h.bits.size(), rest.size()]
+"#;
+    let c = runs_to(&[("main.lsx", src)], &CompileOptions::default(), "[2, 8]");
+    let v4 = &c.outputs[0].text;
+    assert!(!v4.contains("new (") && !v4.contains("UNUSED"), "{v4}");
+}

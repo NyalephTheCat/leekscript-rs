@@ -10,7 +10,8 @@
 //! - methods of kept classes whose name nothing reachable mentions, except those the language
 //!   calls implicitly (`string`, `equals`, `hash`, `compare`, constructors).
 //!
-//! Fields stay (string conversion, JSON and `clone` show them); methods stay when the program
+//! Fields stay (string conversion, JSON and `clone` show them), except the unread tables of
+//! the `@comptime` class; methods stay when the program
 //! lists them (`C.methods`, `C.staticMethods`); nothing is removed from a program that calls
 //! `getUsedRAM` (the removed values would not be counted). Names are compared without
 //! scopes, so a local named like a function keeps the function: removal is conservative.
@@ -244,10 +245,13 @@ fn methods(program: &mut Program) -> usize {
             continue;
         };
         let before = c.members.len();
+        // The @comptime tables are never instances: their unread fields go too.
+        let tables = c.name.name == crate::comptime::CLASS;
         c.members.retain(|m| match &m.kind {
             MemberKind::Method { name, .. } => {
                 IMPLICIT.contains(&name.name.as_str()) || names.contains(&name.name)
             }
+            MemberKind::Field { name, .. } if tables => names.contains(&name.name),
             _ => true,
         });
         removed += before - c.members.len();

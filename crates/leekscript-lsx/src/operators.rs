@@ -200,6 +200,9 @@ impl Classes<'_> {
                 };
                 self.method_ret(self.class_of(object)?, &name.name)
             }
+            ExprKind::Member { object, name, .. } => {
+                self.field_type(self.class_of(object)?, &name.name)
+            }
             ExprKind::Binary { op, left, .. } if !op.is_assignment() => {
                 let c = self.class_of(left)?;
                 let m = self.operator(c, |o| {
@@ -228,6 +231,17 @@ impl Classes<'_> {
         match self.type_of(e)? {
             Type::Instance(c) => Some(c),
             _ => None,
+        }
+    }
+
+    /// The declared type of field `name` of class `c` (or a parent).
+    fn field_type(&self, mut c: ClassId, name: &str) -> Option<Type> {
+        loop {
+            let info = self.a.classes.get(c)?;
+            if let Some(f) = info.fields.iter().find(|f| f.name == name) {
+                return f.declared.clone().filter(informative);
+            }
+            c = info.parent?;
         }
     }
 
