@@ -31,6 +31,7 @@
 //! Design: leekwars-dev `docs/design/bloom.md` §3.
 
 pub mod adts;
+pub mod autounroll;
 pub mod autovalue;
 pub(crate) mod chain;
 pub mod compile;

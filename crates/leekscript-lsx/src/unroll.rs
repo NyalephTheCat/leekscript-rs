@@ -88,6 +88,16 @@ impl VisitMut for Unroll {
         walk_block(self, b);
     }
 
+    fn visit_stmt(&mut self, s: &mut Stmt) {
+        // The clauses of a switch are statement lists too.
+        if let StmtKind::Switch(sw) = &mut s.kind {
+            for c in &mut sw.clauses {
+                self.list(&mut c.body);
+            }
+        }
+        walk_stmt(self, s);
+    }
+
     fn visit_body(&mut self, b: &mut Body) {
         if let Body::Single(s) = b
             && is_unroll(s)

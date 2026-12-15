@@ -1517,10 +1517,10 @@ return [x, y]
     let c = runs_to(&[("main.lsx", src)], &CompileOptions::default(), expected);
     for (o, p) in c.outputs.iter().zip(&plain.outputs) {
         let t = &o.text;
-        // `rolled`'s array only: `plain` indexes with a variable.
-        assert_eq!(o.stats.scalars, 1, "{t}");
+        // Both arrays: `plain`'s small loops are unrolled automatically (autounroll).
+        assert_eq!(o.stats.scalars, 2, "{t}");
         assert!(
-            t.contains("f_5 = (f_5 << 1 | f_0 >> 7) & 0xFF;") && t.contains("f[i]"),
+            t.contains("f_5 = (f_5 << 1 | f_0 >> 7) & 0xFF;") && !t.contains("f[i]"),
             "{t}"
         );
         let ops = |t: &str| {
@@ -2927,15 +2927,15 @@ fn push_loops_become_fill() {
 var a = []
 for (var i = 0; i < 300; i++) push(a, -1)
 var b = []
-for (var i = 0; i < 4; ++i) { b += "x" }
+for (var i = 0; i < 10; ++i) { b += "x" }
 var c = []
-for (var i = 0; i < 3; i++) push(c, [])
+for (var i = 0; i < 9; i++) push(c, [])
 var d = [7]
-for (var i = 0; i < 3; i++) push(d, 0)
+for (var i = 0; i < 9; i++) push(d, 0)
 push(c[0], 1)
-return [count(a), a[299], b, c, d]
+return [count(a), a[299], count(b), b[9], c[0], c[8], count(c), d]
 "#;
-    let expected = r#"[300, -1, ["x", "x", "x", "x"], [[1], [], []], [7, 0, 0, 0]]"#;
+    let expected = r#"[300, -1, 10, "x", [1], [], 9, [7, 0, 0, 0, 0, 0, 0, 0, 0, 0]]"#;
     let plain = runs_to(
         &[("main.lsx", src)],
         &CompileOptions {
