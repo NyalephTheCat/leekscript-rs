@@ -20,8 +20,8 @@
 
 use std::collections::HashMap;
 
-use leekscript_syntax::Program;
 use leekscript_syntax::ast::*;
+use leekscript_syntax::{Program, Span};
 
 use crate::compile::Error;
 use crate::visit::{VisitMut, walk_expr, walk_program};
@@ -30,12 +30,15 @@ use crate::visit::{VisitMut, walk_expr, walk_program};
 pub const MAX_DEPTH: usize = 8;
 
 struct InlineFn {
+    /// The declaration's name.
+    name: Span,
     params: Vec<String>,
     body: Expr,
 }
 
 /// Runs the pass on `program`.
-pub fn run(program: &mut Program) -> Vec<Error> {
+/// `links` gets each expanded call's name → the function's name.
+pub fn run(program: &mut Program, links: &mut Vec<(Span, Span)>) -> Vec<Error> {
     let mut errors = Vec::new();
     let mut fns: HashMap<String, InlineFn> = HashMap::new();
     for s in &program.statements {
@@ -71,6 +74,7 @@ pub fn run(program: &mut Program) -> Vec<Error> {
                 fns.insert(
                     name.clone(),
                     InlineFn {
+                        name: f.name.span,
                         params: f.params.iter().map(|p| p.name.name.clone()).collect(),
                         body: e.clone(),
                     },
@@ -88,6 +92,7 @@ pub fn run(program: &mut Program) -> Vec<Error> {
     let mut pass = Inline {
         fns: &fns,
         depth: 0,
+        links,
     };
     walk_program(&mut pass, program);
     // Remove the declarations nothing refers to any more.
@@ -105,6 +110,7 @@ pub fn run(program: &mut Program) -> Vec<Error> {
 struct Inline<'a> {
     fns: &'a HashMap<String, InlineFn>,
     depth: usize,
+    links: &'a mut Vec<(Span, Span)>,
 }
 
 impl VisitMut for Inline<'_> {
@@ -128,6 +134,9 @@ impl VisitMut for Inline<'_> {
         let Some(mut body) = substitute(f, args) else {
             return;
         };
+        if self.depth == 0 && callee.span.start < callee.span.end {
+            self.links.push((callee.span, f.name));
+        }
         // Expand inline calls inside the substituted body.
         self.depth += 1;
         self.visit_expr(&mut body);

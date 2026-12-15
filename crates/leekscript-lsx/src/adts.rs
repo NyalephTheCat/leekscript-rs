@@ -60,6 +60,8 @@ pub fn uses_prelude(text: &str) -> bool {
 
 struct Variant {
     name: String,
+    /// The declaration's name.
+    span: Span,
     fields: usize,
 }
 
@@ -107,7 +109,8 @@ fn any(span: Span) -> TypeExpr {
 }
 
 /// Lowers the payload enums of `program` (spans in `source`).
-pub fn run(program: &mut Program, source: &str) -> Vec<Error> {
+/// `links` gets each variant use → the variant's declaration (go to definition).
+pub fn run(program: &mut Program, source: &str, links: &mut Vec<(Span, Span)>) -> Vec<Error> {
     let mut errors = Vec::new();
     let mut taken = crate::scalars::words(program);
     let mut fresh = |base: &str| {
@@ -146,6 +149,7 @@ pub fn run(program: &mut Program, source: &str) -> Vec<Error> {
                 .iter()
                 .map(|k| Variant {
                     name: k.name.name.clone(),
+                    span: k.name.span,
                     fields: k.fields.as_ref().map_or(0, Vec::len),
                 })
                 .collect(),
@@ -449,6 +453,7 @@ pub fn run(program: &mut Program, source: &str) -> Vec<Error> {
         adts: &adts,
         by_name: &by_name,
         errors: &mut errors,
+        links,
     };
     walk_program(&mut values, program);
     program
@@ -1027,7 +1032,11 @@ impl VisitMut for ApplyCalls {
             return;
         };
         if let ExprKind::Call { callee, args } = &mut e.kind {
-            let span = callee.span;
+            // The function at the method name (hover, go to definition).
+            let span = match &callee.kind {
+                ExprKind::Member { name, .. } => name.span,
+                _ => callee.span,
+            };
             let old = std::mem::replace(&mut **callee, ident(&f, span));
             if let ExprKind::Member { object, .. } = old.kind {
                 args.insert(0, *object);
@@ -1041,6 +1050,7 @@ struct Values<'a> {
     adts: &'a [Adt],
     by_name: &'a HashMap<String, usize>,
     errors: &'a mut Vec<Error>,
+    links: &'a mut Vec<(Span, Span)>,
 }
 
 impl Values<'_> {
@@ -1053,6 +1063,15 @@ impl Values<'_> {
         };
         let k = *self.by_name.get(o)?;
         Some((k, self.adts[k].variant(&name.name)?))
+    }
+
+    /// Links the variant's name in `e` (a member) to its declaration.
+    fn link(&mut self, e: &Expr, k: usize, v: usize) {
+        if let ExprKind::Member { name, .. } = &e.kind
+            && name.span.start < name.span.end
+        {
+            self.links.push((name.span, self.adts[k].variants[v].span));
+        }
     }
 }
 
@@ -1116,6 +1135,8 @@ impl VisitMut for Values<'_> {
             for x in args.iter_mut() {
                 self.visit_expr(x);
             }
+            let callee = (**callee).clone();
+            self.link(&callee, k, v);
             let a = &self.adts[k];
             let want = a.variants[v].fields;
             if args.len() != want {
@@ -1143,6 +1164,8 @@ impl VisitMut for Values<'_> {
         }
         walk_expr(self, e);
         if let Some((k, v)) = self.variant(e) {
+            let member = e.clone();
+            self.link(&member, k, v);
             let a = &self.adts[k];
             if a.variants[v].fields > 0 {
                 self.errors.push(Error::new(

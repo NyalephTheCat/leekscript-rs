@@ -342,6 +342,17 @@ fn id_hover(e: &Entry, fi: usize, pos: Position, gd: &GameData) -> Option<Hover>
 pub fn definition(ws: &mut Workspace, path: &Path, pos: Position) -> Vec<Location> {
     for (e, fi) in ws.programs_of(path) {
         let g = global_offset(e, fi, pos);
+        // lsx: a variant built into an array, an `@inline` function expanded.
+        let linked: Vec<Location> = e
+            .prog
+            .links
+            .iter()
+            .filter(|(u, _)| u.start as usize <= g && g <= u.end as usize)
+            .map(|(_, d)| location(&e.prog, *d))
+            .collect();
+        if !linked.is_empty() {
+            return linked;
+        }
         if let Some(o) = e.prog.index.occ_at(g) {
             let locs: Vec<Location> = e
                 .prog

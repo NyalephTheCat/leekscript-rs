@@ -162,6 +162,9 @@ pub struct Front {
     pub specialised: usize,
     /// `match` statements made switches ([`crate::dispatch`]).
     pub dispatched: usize,
+    /// Uses whose call the passes removed → the declaration they named (a variant built
+    /// into an array, an `@inline` function expanded): go to definition in the editor.
+    pub links: Vec<(Span, Span)>,
 }
 
 /// Parses the lsx program rooted at `root` (named `root_name`; includes loaded through
@@ -194,6 +197,7 @@ pub fn front(
     let diagnostics = parsed.parsed.diagnostics;
     let mut program = parsed.parsed.program;
     let mut errors = Vec::new();
+    let mut links = Vec::new();
     if diagnostics.iter().any(|d| d.is_error()) {
         return Front {
             sources,
@@ -202,6 +206,7 @@ pub fn front(
             errors,
             specialised: 0,
             dispatched: 0,
+            links: Vec::new(),
         };
     }
     walk_program(&mut StripIncludes, &mut program);
@@ -213,7 +218,7 @@ pub fn front(
         errors.extend(define::run(&mut program, options));
     }
     if errors.is_empty() {
-        errors.extend(adts::run(&mut program, sources.text()));
+        errors.extend(adts::run(&mut program, sources.text(), &mut links));
     }
     if errors.is_empty() {
         errors.extend(enums::front(&mut program));
@@ -246,7 +251,7 @@ pub fn front(
         errors.extend(comptime::run(&mut program));
     }
     if errors.is_empty() {
-        errors.extend(inline::run(&mut program));
+        errors.extend(inline::run(&mut program, &mut links));
     }
     let specialised = if errors.is_empty() && options.optimize {
         specialise::run(&mut program)
@@ -272,6 +277,7 @@ pub fn front(
         errors,
         specialised,
         dispatched,
+        links,
     }
 }
 

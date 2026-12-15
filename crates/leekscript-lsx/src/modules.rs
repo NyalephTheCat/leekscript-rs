@@ -109,6 +109,19 @@ pub fn run(program: &mut Program, sources: &SourceMap) -> Vec<Error> {
         }
         None
     };
+    // The variants of each file's exported payload enums (imported by their bare name).
+    let mut variants: Vec<HashSet<String>> = vec![HashSet::new(); nfiles];
+    for s in &program.statements {
+        if let StmtKind::Class(c) = &s.kind
+            && let Some(consts) = &c.enum_constants
+            && consts.iter().any(|k| k.fields.is_some())
+        {
+            let f = file_of(s);
+            if exports[f].contains(&c.name.name) {
+                variants[f].extend(consts.iter().map(|k| k.name.name.clone()));
+            }
+        }
+    }
     // Each file's view: its names, its imports, its namespaces.
     let mut views: Vec<View> = (0..nfiles)
         .map(|f| View {
@@ -132,6 +145,10 @@ pub fn run(program: &mut Program, sources: &SourceMap) -> Vec<Error> {
                         Some(target) => {
                             let local = alias.as_ref().unwrap_or(n).name.clone();
                             views[f].names.insert(local, target);
+                        }
+                        None if variants[m].contains(&n.name) => {
+                            let local = alias.as_ref().unwrap_or(n).name.clone();
+                            views[f].names.insert(local, n.name.clone());
                         }
                         None => errors.push(Error::new(
                             format!("`{}` is not exported by \"{}\"", n.name, i.path.value),

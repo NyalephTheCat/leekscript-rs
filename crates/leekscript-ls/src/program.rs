@@ -80,6 +80,8 @@ pub struct Analysed {
     /// An lsx program (root `.lsx`): the tree and the analysis are those of its LeekScript 4
     /// lowering, spans in the lsx sources.
     pub lsx: bool,
+    /// lsx: uses whose call the lowering removed → their declaration (go to definition).
+    pub links: Vec<(Span, Span)>,
 }
 
 /// Whether `path` is an lsx source.
@@ -108,6 +110,7 @@ impl Analysed {
                 .find_map(|n| read(&project.join(&n)).map(|text| (n, text)))
         };
         let mut lsx_errors = Vec::new();
+        let mut links = Vec::new();
         let parsed = if lsx {
             // The lsx front and the LeekScript 4 lowering (what the deployed build runs).
             let (front, lowered) = leekscript_lsx::compile::check(
@@ -120,6 +123,7 @@ impl Analysed {
                 },
             );
             lsx_errors = front.errors;
+            links = front.links;
             let failed = lowered.is_none();
             leekscript_syntax::ParsedProgram {
                 parsed: leekscript_syntax::Parsed {
@@ -153,6 +157,8 @@ impl Analysed {
                 File {
                     path: if i == 0 {
                         root.to_path_buf()
+                    } else if f.name == leekscript_lsx::adts::PRELUDE_NAME {
+                        crate::lsxview::prelude_path().unwrap_or_else(|| project.join(&f.name))
                     } else {
                         project.join(&f.name)
                     },
@@ -183,6 +189,7 @@ impl Analysed {
             strict: p.strict,
             parse_error,
             lsx,
+            links,
             files,
             analysis: Analysis::default(),
             index,

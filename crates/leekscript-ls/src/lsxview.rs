@@ -28,6 +28,21 @@ fn out_dir(project: &Path, root: &Path) -> Option<PathBuf> {
     Some(dir)
 }
 
+/// The lsx prelude (`Option`, `Result`) as a file in the cache folder, written when missing
+/// or stale: where go to definition leads into the prelude.
+pub fn prelude_path() -> Option<PathBuf> {
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+    let path = cache.join("leekscript").join("lsx").join("prelude.lsx");
+    let text = leekscript_lsx::adts::PRELUDE;
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(text) {
+        std::fs::create_dir_all(path.parent()?).ok()?;
+        std::fs::write(&path, text).ok()?;
+    }
+    Some(path)
+}
+
 /// Compiles the program containing the lsx file `path` into `out` (else the cache folder):
 /// `{ outputs: [{ version, path, lines, stats }], errors: ["file:line:col: message"] }`.
 pub fn generate(ws: &mut Workspace, path: &Path, out: Option<&Path>) -> Result<Value, String> {

@@ -1010,8 +1010,8 @@ impl Parser<'_> {
         let es = element.span;
         let mut body = stmt(StmtKind::Expr(Expr {
             kind: ExprKind::Call {
-                callee: Box::new(ident("push", es)),
-                args: vec![ident(&result, es), element],
+                callee: Box::new(ident("push", Span::empty(es.start as usize))),
+                args: vec![ident(&result, Span::empty(es.start as usize)), element],
             },
             span: es,
         }));
@@ -1045,15 +1045,16 @@ impl Parser<'_> {
             annotations: Vec::new(),
             kind: DeclKind::Var(open),
             items: vec![VarItem {
+                // Empty: hovering the `[` finds the comprehension, not this variable.
                 name: Ident {
                     name: result.clone(),
-                    span: open,
+                    span: Span::empty(open.start as usize),
                 },
                 init: Some(Expr {
                     kind: ExprKind::Array(Vec::new()),
                     span: open,
                 }),
-                span: open,
+                span: Span::empty(open.start as usize),
             }],
         }));
         let ret = stmt(StmtKind::Return(ReturnStmt {

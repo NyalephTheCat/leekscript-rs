@@ -226,6 +226,9 @@ return [a, b, evens, piped, xs.total(), o, Circle(2), quarter(8)]
     };
     let once = fmt_with(src, &config);
     assert_eq!(fmt_with(&once, &config), once);
-    assert!(once.contains("var evens = [x * x for x in xs if x % 2 == 0]"), "{once}");
+    assert!(
+        once.contains("var evens = [x * x for x in xs if x % 2 == 0]"),
+        "{once}"
+    );
     assert!(once.contains("var [a, b] = [4, 5]"), "{once}");
 }

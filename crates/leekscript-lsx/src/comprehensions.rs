@@ -26,8 +26,12 @@ const RESULT: &str = "__lsxC";
 
 /// Lifts the comprehensions of `program`; returns how many.
 pub fn run(program: &mut Program) -> usize {
+    let mut declared = Declared(HashSet::new());
+    walk_program(&mut declared, program);
     let mut lift = Lift {
         taken: crate::scalars::words(program),
+        declared: declared.0,
+        loops: HashSet::new(),
         lifted: 0,
     };
     lift.list(&mut program.statements);
@@ -180,7 +184,69 @@ impl VisitMut for Rename<'_> {
 
 struct Lift {
     taken: HashSet<String>,
+    /// The names declared outside the comprehensions (a loop variable named so is renamed).
+    declared: HashSet<String>,
+    /// The loop variables of the comprehensions lifted so far.
+    loops: HashSet<String>,
     lifted: usize,
+}
+
+/// The names declared outside the comprehensions.
+struct Declared(HashSet<String>);
+
+impl VisitMut for Declared {
+    fn visit_stmt(&mut self, s: &mut Stmt) {
+        match &s.kind {
+            StmtKind::Function(f) => {
+                self.0.insert(f.name.name.clone());
+            }
+            StmtKind::Global(g) => self.0.extend(g.items.iter().map(|i| i.name.name.clone())),
+            StmtKind::Var(v) => self.0.extend(v.items.iter().map(|i| i.name.name.clone())),
+            StmtKind::ForIn(f) => {
+                self.0.extend(f.key.iter().map(|b| b.name.name.clone()));
+                self.0.insert(f.value.name.name.clone());
+            }
+            StmtKind::For(f) => {
+                self.0.insert(f.binding.name.name.clone());
+            }
+            _ => {}
+        }
+        walk_stmt(self, s);
+    }
+
+    fn visit_param(&mut self, p: &mut Param) {
+        self.0.insert(p.name.name.clone());
+        walk_param(self, p);
+    }
+
+    fn visit_expr(&mut self, e: &mut Expr) {
+        if comprehension(e).is_some() {
+            // Its own declarations are not counted; nested code is still visited.
+            if let ExprKind::Call { callee, .. } = &mut e.kind
+                && let ExprKind::Paren(f) = &mut callee.kind
+                && let ExprKind::Function(f) = &mut f.kind
+            {
+                let mut inner = Declared(HashSet::new());
+                inner.visit_block(&mut f.body);
+                let mut loops = Vec::new();
+                f.body
+                    .statements
+                    .get(1)
+                    .into_iter()
+                    .for_each(|s| collect_loops(s, &mut loops));
+                for (n, _) in inner.0.into_iter().map(|n| (n, ())) {
+                    if !loops.contains(&n) && !n.starts_with(RESULT) {
+                        self.0.insert(n);
+                    }
+                }
+            }
+            return;
+        }
+        if let ExprKind::Lambda(l) = &e.kind {
+            self.0.extend(l.params.iter().map(|p| p.name.name.clone()));
+        }
+        walk_expr(self, e);
+    }
 }
 
 impl Lift {
@@ -206,8 +272,12 @@ impl Lift {
         let mut loops = Vec::new();
         collect_loops(&stmts[1], &mut loops);
         for l in loops {
-            let n = self.fresh(&l);
-            renames.insert(l, n);
+            // Renamed when the name is declared elsewhere or by an earlier comprehension
+            // (or twice here: nested loops); else kept (hover shows the written name).
+            if self.declared.contains(&l) || !self.loops.insert(l.clone()) {
+                let n = self.fresh(&l);
+                renames.insert(l, n);
+            }
         }
         let mut r = Rename(&renames);
         for s in &mut stmts {
@@ -230,8 +300,15 @@ impl Lift {
                 && !mentions(&body.statements, &d.items[0].name.name)
             {
                 let name = d.items[0].name.name.clone();
+                // The item covers the name only: the comprehension's code is not in it.
+                let (name_span, item_span) = (d.items[0].name.span, d.items[0].name.span);
                 let body = body.clone();
-                let lifted = self.statements(body, &name);
+                let mut lifted = self.statements(body, &name);
+                // The declaration keeps its place in the source (hover, go to definition).
+                if let StmtKind::Var(v) = &mut lifted[0].kind {
+                    v.items[0].name.span = name_span;
+                    v.items[0].span = item_span;
+                }
                 let n = lifted.len();
                 stmts.splice(k..=k, lifted);
                 k += n;
