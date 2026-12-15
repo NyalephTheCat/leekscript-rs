@@ -144,35 +144,47 @@ fn json_string(s: &str) -> String {
     out
 }
 
-/// Compiles the lsx program rooted at `root` (named `root_name`; includes loaded through
-/// `resolver`).
-pub fn compile(
+/// An lsx program after its lsx passes, before the lowering to a target version.
+#[derive(Debug, Clone)]
+pub struct Front {
+    /// The program's files (spans index their combined text).
+    pub sources: SourceMap,
+    /// Parse diagnostics (errors and warnings).
+    pub diagnostics: Vec<leekscript_syntax::Diagnostic>,
+    /// The tree after the lsx passes (includes bundled, annotations stripped).
+    pub program: Program,
+    /// The passes' errors (parse errors are in `diagnostics`).
+    pub errors: Vec<Error>,
+    /// Copies made by [`crate::specialise`].
+    pub specialised: usize,
+}
+
+/// Parses the lsx program rooted at `root` (named `root_name`; includes loaded through
+/// `resolver`) and runs the lsx passes. On a parse error, the passes are not run.
+pub fn front(
     root_name: &str,
     root: &str,
     resolver: &mut dyn IncludeResolver,
     options: &CompileOptions,
-) -> Compiled {
+) -> Front {
     let parse_options = ParseOptions {
         lsx: true,
         ..ParseOptions::new(options.source)
     };
     let parsed = parse_with_includes(root_name, root, &parse_options, resolver);
     let sources = parsed.sources;
-    let mut errors: Vec<Error> = parsed
-        .parsed
-        .diagnostics
-        .iter()
-        .filter(|d| d.is_error())
-        .map(|d| Error::new(format!("{:?}", d.code), d.span))
-        .collect();
-    if !errors.is_empty() {
-        return Compiled {
+    let diagnostics = parsed.parsed.diagnostics;
+    let mut program = parsed.parsed.program;
+    let mut errors = Vec::new();
+    if diagnostics.iter().any(|d| d.is_error()) {
+        return Front {
             sources,
-            outputs: Vec::new(),
+            diagnostics,
+            program,
             errors,
+            specialised: 0,
         };
     }
-    let mut program = parsed.parsed.program;
     walk_program(&mut StripIncludes, &mut program);
     program
         .statements
@@ -196,44 +208,104 @@ pub fn compile(
         errors.extend(memo::run(&mut program));
     }
     walk_program(&mut StripLsxAnnotations, &mut program);
+    Front {
+        sources,
+        diagnostics,
+        program,
+        errors,
+        specialised,
+    }
+}
+
+/// The front's program lowered to plain LeekScript `version` (not optimised); with what could
+/// not be lowered.
+pub fn lower_to(
+    front: &Front,
+    version: Version,
+    options: &CompileOptions,
+) -> (Program, Vec<Error>) {
+    let mut tree = front.program.clone();
+    let mut errors = Vec::new();
+    if version.at_least(5) {
+        errors.extend(lower::to_v5(&mut tree));
+    } else {
+        if tree
+            .statements
+            .iter()
+            .any(|s| matches!(&s.kind, StmtKind::Class(c) if c.is_enum()))
+        {
+            let a = leekscript_analysis::analyze_program(
+                &tree,
+                front.sources.text(),
+                5,
+                options.strict,
+            );
+            errors.extend(enums::to_v4(&mut tree, &a));
+        }
+        errors.extend(lower::to_v4(&mut tree));
+    }
+    (tree, errors)
+}
+
+/// What an editor needs: the front and its program lowered to LeekScript 4 (not optimised;
+/// `None` after a parse or pass error), spans in the lsx sources.
+pub fn check(
+    root_name: &str,
+    root: &str,
+    resolver: &mut dyn IncludeResolver,
+    options: &CompileOptions,
+) -> (Front, Option<Program>) {
+    let options = CompileOptions {
+        optimize: false,
+        ..options.clone()
+    };
+    let mut f = front(root_name, root, resolver, &options);
+    if f.diagnostics.iter().any(|d| d.is_error()) || !f.errors.is_empty() {
+        return (f, None);
+    }
+    let (tree, errors) = lower_to(&f, Version::V4, &options);
+    let ok = errors.is_empty();
+    f.errors.extend(errors);
+    (f, ok.then_some(tree))
+}
+
+/// Compiles the lsx program rooted at `root` (named `root_name`; includes loaded through
+/// `resolver`).
+pub fn compile(
+    root_name: &str,
+    root: &str,
+    resolver: &mut dyn IncludeResolver,
+    options: &CompileOptions,
+) -> Compiled {
+    let f = front(root_name, root, resolver, options);
+    let mut errors: Vec<Error> = f
+        .diagnostics
+        .iter()
+        .filter(|d| d.is_error())
+        .map(|d| Error::new(format!("{:?}", d.code), d.span))
+        .collect();
+    errors.extend(f.errors.iter().cloned());
     let mut outputs = Vec::new();
     if errors.is_empty() {
         for &version in &options.targets {
-            let mut tree = program.clone();
-            if version.at_least(5) {
-                errors.extend(lower::to_v5(&mut tree));
-            } else {
-                if tree
-                    .statements
-                    .iter()
-                    .any(|s| matches!(&s.kind, StmtKind::Class(c) if c.is_enum()))
-                {
-                    let a = leekscript_analysis::analyze_program(
-                        &tree,
-                        sources.text(),
-                        5,
-                        options.strict,
-                    );
-                    errors.extend(enums::to_v4(&mut tree, &a));
-                }
-                errors.extend(lower::to_v4(&mut tree));
-            }
+            let (mut tree, lowering) = lower_to(&f, version, options);
+            errors.extend(lowering);
             if !errors.is_empty() {
                 break;
             }
             let mut stats = if options.optimize {
-                opt::optimize(&mut tree, sources.text(), version, options.strict)
+                opt::optimize(&mut tree, f.sources.text(), version, options.strict)
             } else {
                 opt::Stats::default()
             };
-            stats.specialised = specialised;
+            stats.specialised = f.specialised;
             match print_program(&tree, &PrintOptions { version }) {
                 Ok(p) => {
                     let lines = p
                         .lines
                         .iter()
                         .map(|m| {
-                            let loc = sources.locate(m.span.start as usize);
+                            let loc = f.sources.locate(m.span.start as usize);
                             (m.line, loc.file as u32, loc.pos.line - 1)
                         })
                         .collect();
@@ -252,7 +324,7 @@ pub fn compile(
         outputs.clear();
     }
     Compiled {
-        sources,
+        sources: f.sources,
         outputs,
         errors,
     }

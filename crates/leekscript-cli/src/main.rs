@@ -531,6 +531,7 @@ fn fmt_config(path: &Path, version: Option<u32>) -> leekscript_fmt::Config {
         .or_else(|| config.as_ref().and_then(|c| c.version))
         .and_then(Version::from_number)
         .unwrap_or(Version::V4);
+    fmt.lsx = path.extension().is_some_and(|e| e == "lsx");
     fmt
 }
 

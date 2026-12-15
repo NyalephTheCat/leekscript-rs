@@ -37,7 +37,8 @@
         ],
         "extensions": [
           ".leek",
-          ".ls"
+          ".ls",
+          ".lsx"
         ],
         "configuration": "./language-configuration.json"
       }
@@ -66,6 +67,12 @@
       }
     ],
     "commands": [
+      {
+        "command": "leekscript.lsx.showGenerated",
+        "title": "Show Generated LeekScript (lsx)",
+        "category": "LeekScript",
+        "icon": "$(output)"
+      },
       {
         "command": "leekscript.restartServer",
         "title": "Restart Language Server",
@@ -142,6 +149,17 @@
         {
           "command": "leekscript.showReferences",
           "when": "false"
+        },
+        {
+          "command": "leekscript.lsx.showGenerated",
+          "when": "resourceExtname == .lsx"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "leekscript.lsx.showGenerated",
+          "when": "resourceExtname == .lsx",
+          "group": "navigation"
         }
       ]
     },

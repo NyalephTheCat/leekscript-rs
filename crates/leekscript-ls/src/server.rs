@@ -67,6 +67,7 @@ pub fn capabilities() -> lsp::ServerCapabilities {
                 CLEAR_PROFILES.into(),
                 DESCRIBE_ERROR.into(),
                 SET_PROGRAM_ROOT.into(),
+                LSX_GENERATE.into(),
             ],
             work_done_progress_options: Default::default(),
         }),
@@ -206,6 +207,10 @@ pub const CLEAR_PROFILES: &str = "leekscript.server.clearProfiles";
 /// Server command: the program root to analyse a file with when several roots include it;
 /// arguments: the file's URI and the root's URI (`null`: back to the largest program).
 pub const SET_PROGRAM_ROOT: &str = "leekscript.server.setProgramRoot";
+/// Server command: compiles the lsx program of a file and writes its LeekScript outputs
+/// ([`crate::lsxview::generate`]); arguments: the file's URI, and optionally the output
+/// folder (else the user cache folder).
+pub const LSX_GENERATE: &str = "leekscript.server.lsxGenerate";
 /// Server request: the program of a file (`{ uri }`): its project, its roots (the largest
 /// first, with their number of files), the files including it directly, the root in use and
 /// the one the user chose.
@@ -722,6 +727,22 @@ impl Server<'_> {
                         ws.profiles.insert(0, profile);
                     }
                     CLEAR_PROFILES => ws.profiles.clear(),
+                    LSX_GENERATE => {
+                        let file = p
+                            .arguments
+                            .first()
+                            .and_then(Value::as_str)
+                            .and_then(|u| u.parse::<lsp::Uri>().ok())
+                            .as_ref()
+                            .and_then(uri_to_path)
+                            .ok_or("missing file")?;
+                        let out = p
+                            .arguments
+                            .get(1)
+                            .and_then(Value::as_str)
+                            .map(PathBuf::from);
+                        return crate::lsxview::generate(ws, &file, out.as_deref());
+                    }
                     SET_PROGRAM_ROOT => {
                         let uri = |i: usize| {
                             p.arguments

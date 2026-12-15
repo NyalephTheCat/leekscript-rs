@@ -47,6 +47,7 @@ pub mod inlay;
 pub mod lens;
 pub mod lines;
 pub mod lints;
+pub mod lsxview;
 pub mod nav;
 pub mod program;
 pub mod project;

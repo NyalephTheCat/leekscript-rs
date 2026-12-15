@@ -37,11 +37,11 @@ const MAX_DEPTH: usize = 16;
 /// deleted outside the editor; the editor's file events refresh it at once).
 pub const LISTING_TTL: Duration = Duration::from_secs(5);
 
-/// Whether a path is a LeekScript source (`.ls`, `.leek`, `.lks`).
+/// Whether a path is a LeekScript source (`.ls`, `.leek`, `.lks`) or an lsx one (`.lsx`).
 pub fn is_source(p: &Path) -> bool {
     matches!(
         p.extension().and_then(|e| e.to_str()),
-        Some("ls" | "leek" | "lks")
+        Some("ls" | "leek" | "lks" | "lsx")
     )
 }
 
@@ -146,8 +146,16 @@ impl Outline {
             || self.globals.iter().any(|g| g == name)
     }
 
-    fn of(text: &str, version: Version) -> Outline {
-        let parsed = leekscript_syntax::parse(text, &ParseOptions::new(version));
+    fn of(text: &str, version: Version, lsx: bool) -> Outline {
+        let options = if lsx {
+            ParseOptions {
+                lsx: true,
+                ..ParseOptions::new(Version::V5)
+            }
+        } else {
+            ParseOptions::new(version)
+        };
+        let parsed = leekscript_syntax::parse(text, &options);
         let lines = crate::lines::LineMap::new(text);
         let h = &parsed.program.hoisted;
         let mut out = Outline {
@@ -397,7 +405,7 @@ impl IncludeGraph {
         }
         let o = Rc::new(
             read(file, open)
-                .map(|t| Outline::of(&t, version))
+                .map(|t| Outline::of(&t, version, crate::program::is_lsx(file)))
                 .unwrap_or_default(),
         );
         if let Some(f) = self.facts(file, open) {
@@ -518,20 +526,31 @@ fn include_targets(
     out
 }
 
+/// The names an include of `name` may designate, in order: as written, then with an extension
+/// (`.lsx` first from an lsx file, last otherwise).
+pub fn include_candidates(name: &str, from_lsx: bool) -> Vec<String> {
+    let mut out = vec![name.to_string()];
+    if from_lsx {
+        out.push(format!("{name}.lsx"));
+    }
+    out.extend([format!("{name}.leek"), format!("{name}.ls")]);
+    if !from_lsx {
+        out.push(format!("{name}.lsx"));
+    }
+    out
+}
+
 /// Resolves an include path written in the file named `from`: as written, else with a
 /// `.leek` or `.ls` extension (an open document counts as existing); the path as written
 /// when none exists.
 fn resolve(root: &Path, from: &str, raw: &str, open: &HashMap<PathBuf, String>) -> PathBuf {
     let name = resolve_relative(from, raw);
     let exact = root.join(&name);
-    [
-        exact.clone(),
-        root.join(format!("{name}.leek")),
-        root.join(format!("{name}.ls")),
-    ]
-    .into_iter()
-    .find(|p| open.contains_key(p) || p.is_file())
-    .unwrap_or(exact)
+    include_candidates(&name, from.ends_with(".lsx"))
+        .into_iter()
+        .map(|n| root.join(n))
+        .find(|p| open.contains_key(p) || p.is_file())
+        .unwrap_or(exact)
 }
 
 /// Lists the source files under `root` (breadth first, bounded): sorted, with their stamps;

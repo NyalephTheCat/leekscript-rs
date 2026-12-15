@@ -127,10 +127,14 @@ pub fn is_formatted(source: &str, config: &Config) -> Result<bool, FormatError> 
 
 fn parse_options(config: &Config) -> ParseOptions {
     ParseOptions {
-        version: config.version,
+        version: if config.lsx {
+            Version::V5
+        } else {
+            config.version
+        },
         strict: false,
         allow_unreleased: true,
-        lsx: false,
+        lsx: config.lsx,
     }
 }
 

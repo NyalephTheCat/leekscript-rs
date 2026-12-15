@@ -42,6 +42,10 @@ pub struct Config {
     /// Language version used to read the file when it has no `// @version` pragma.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub version: Version,
+    /// An lsx source (crate `leekscript-lsx`): read with the version 5 grammar and the lsx
+    /// annotations.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub lsx: bool,
 }
 
 impl Default for Config {
@@ -53,6 +57,7 @@ impl Default for Config {
             brace_style: BraceStyle::SameLine,
             doc_comments: true,
             version: Version::V4,
+            lsx: false,
         }
     }
 }

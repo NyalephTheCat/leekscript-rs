@@ -5,6 +5,7 @@ import {
   LanguageClientOptions,
   ServerOptions,
 } from "vscode-languageclient/node";
+import * as lsx from "./lsx";
 import * as profile from "./profile";
 import * as program from "./program";
 import * as site from "./site";
@@ -21,7 +22,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   watchers = [
     vscode.workspace.createFileSystemWatcher("**/leekscript.toml"),
     vscode.workspace.createFileSystemWatcher("**/.leekscript/manifest.json"),
-    vscode.workspace.createFileSystemWatcher("**/*.{ls,leek,lks}"),
+    vscode.workspace.createFileSystemWatcher("**/*.{ls,leek,lks,lsx}"),
   ];
   context.subscriptions.push(
     ...watchers,
@@ -54,6 +55,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         }
       },
     ),
+    ...lsx.register(() => client),
     vscode.commands.registerCommand("leekscript.profile", () => profile.profileActive(client)),
     vscode.commands.registerCommand("leekscript.loadProfile", () => profile.loadFile(client)),
     vscode.commands.registerCommand("leekscript.clearProfile", () => profile.clear(client)),

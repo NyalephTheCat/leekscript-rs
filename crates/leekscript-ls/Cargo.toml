@@ -16,6 +16,7 @@ leekscript-analysis = { version = "0.27.0", path = "../leekscript-analysis" }
 leekscript-runtime = { version = "0.27.0", path = "../leekscript-runtime" }
 leekscript-host = { version = "0.27.0", path = "../leekscript-host" }
 leekscript-fmt = { version = "0.27.0", path = "../leekscript-fmt", features = ["serde"] }
+leekscript-lsx = { version = "0.27.0", path = "../leekscript-lsx" }
 serde.workspace = true
 serde_json.workspace = true
 lsp-server = "0.7"

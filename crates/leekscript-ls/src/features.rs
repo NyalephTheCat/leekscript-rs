@@ -146,12 +146,17 @@ pub fn diagnostics(ws: &Workspace, roots: &[PathBuf]) -> Vec<(PathBuf, Vec<lsp::
                         .map_or(d.start, |c| d.start + c.len_utf8());
                 }
                 let range = f.lines.range(&f.text, d.start, end);
+                let code = if d.message.is_some() {
+                    "LSX"
+                } else {
+                    d.diagnostic.code.name()
+                };
                 let key = (
                     range.start.line,
                     range.start.character,
                     range.end.line,
                     range.end.character,
-                    d.diagnostic.code.name(),
+                    code,
                 );
                 if !seen.insert(key) {
                     continue;
@@ -162,11 +167,16 @@ pub fn diagnostics(ws: &Workspace, roots: &[PathBuf]) -> Vec<(PathBuf, Vec<lsp::
                         Severity::Error => lsp::DiagnosticSeverity::ERROR,
                         Severity::Warning => lsp::DiagnosticSeverity::WARNING,
                     }),
-                    code: Some(lsp::NumberOrString::String(
-                        d.diagnostic.code.name().to_string(),
-                    )),
-                    source: Some("leekscript".into()),
-                    message: message(&d.diagnostic),
+                    code: Some(lsp::NumberOrString::String(code.to_string())),
+                    source: Some(
+                        if d.message.is_some() {
+                            "lsx"
+                        } else {
+                            "leekscript"
+                        }
+                        .into(),
+                    ),
+                    message: d.message.clone().unwrap_or_else(|| message(&d.diagnostic)),
                     ..Default::default()
                 });
             }
@@ -435,6 +445,7 @@ pub fn format(ws: &mut Workspace, path: &Path) -> Result<Vec<TextEdit>, String> 
         .config
         .language_version()
         .unwrap_or(ws.settings.version);
+    config.lsx = crate::program::is_lsx(path);
     // Classes declared by the other files of the project are types in this one.
     let classes: Vec<String> = ws
         .project_files(&project.root)

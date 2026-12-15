@@ -654,6 +654,7 @@ dependencies = [
  "leekscript-analysis",
  "leekscript-fmt",
  "leekscript-host",
+ "leekscript-lsx",
  "leekscript-runtime",
  "leekscript-syntax",
  "lsp-server",

@@ -228,7 +228,7 @@ pub struct Workspace {
 /// Resolves an include path written in `from` (a file of the project rooted at `root`).
 pub fn resolve_include(root: &Path, from: &Path, raw: &str) -> Option<PathBuf> {
     let name = leekscript_syntax::resolve_relative(&crate::program::name_of(root, from), raw);
-    [name.clone(), format!("{name}.leek"), format!("{name}.ls")]
+    crate::graph::include_candidates(&name, crate::program::is_lsx(from))
         .into_iter()
         .map(|n| root.join(n))
         .find(|p| p.is_file())

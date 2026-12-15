@@ -38,6 +38,8 @@ pub struct FileDiagnostic {
     pub end: usize,
     /// The diagnostic.
     pub diagnostic: Diagnostic,
+    /// Its text, when it is not the code's (an lsx compiler error).
+    pub message: Option<String>,
 }
 
 /// What a program is analysed with.
@@ -75,6 +77,14 @@ pub struct Analysed {
     pub strict: bool,
     /// Whether parsing produced an error.
     pub parse_error: bool,
+    /// An lsx program (root `.lsx`): the tree and the analysis are those of its LeekScript 4
+    /// lowering, spans in the lsx sources.
+    pub lsx: bool,
+}
+
+/// Whether `path` is an lsx source.
+pub fn is_lsx(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "lsx")
 }
 
 impl Analysed {
@@ -89,24 +99,50 @@ impl Analysed {
     ) -> Option<Analysed> {
         let root_text = read(root)?;
         let root_name = name_of(project, root);
+        let lsx = is_lsx(root);
         let mut resolver = |from: &str, path: &str| -> Option<(String, String)> {
-            // As written, else with a `.leek` / `.ls` extension.
+            // As written, else with a `.leek` / `.ls` (`.lsx` first for lsx) extension.
             let name = resolve_relative(from, path);
-            [name.clone(), format!("{name}.leek"), format!("{name}.ls")]
+            crate::graph::include_candidates(&name, from.ends_with(".lsx"))
                 .into_iter()
                 .find_map(|n| read(&project.join(&n)).map(|text| (n, text)))
         };
-        let parsed = parse_with_includes(
-            &root_name,
-            &root_text,
-            &ParseOptions {
-                version: options.version,
-                strict: options.strict,
-                allow_unreleased: true,
-                lsx: false,
-            },
-            &mut resolver,
-        );
+        let mut lsx_errors = Vec::new();
+        let parsed = if lsx {
+            // The lsx front and the LeekScript 4 lowering (what the deployed build runs).
+            let (front, lowered) = leekscript_lsx::compile::check(
+                &root_name,
+                &root_text,
+                &mut resolver,
+                &leekscript_lsx::CompileOptions {
+                    strict: options.strict,
+                    ..leekscript_lsx::CompileOptions::default()
+                },
+            );
+            lsx_errors = front.errors;
+            let failed = lowered.is_none();
+            leekscript_syntax::ParsedProgram {
+                parsed: leekscript_syntax::Parsed {
+                    program: lowered.unwrap_or(front.program),
+                    diagnostics: front.diagnostics,
+                    version: if failed { Version::V5 } else { Version::V4 },
+                    strict: options.strict,
+                },
+                sources: front.sources,
+            }
+        } else {
+            parse_with_includes(
+                &root_name,
+                &root_text,
+                &ParseOptions {
+                    version: options.version,
+                    strict: options.strict,
+                    allow_unreleased: true,
+                    lsx: false,
+                },
+                &mut resolver,
+            )
+        };
         let sources = &parsed.sources;
         let files: Vec<File> = sources
             .files()
@@ -136,7 +172,8 @@ impl Analysed {
         let index = Index::build(&p.program, &analysis);
         let parse_error = p.diagnostics.iter().any(|d| d.severity == Severity::Error);
         let mut all: Vec<&Diagnostic> = p.diagnostics.iter().collect();
-        if !parse_error {
+        // An lsx program that did not lower is not analysed (its tree is not LeekScript).
+        if !parse_error && lsx_errors.is_empty() {
             all.extend(analysis.diagnostics.iter());
         }
         let mut out = Analysed {
@@ -145,6 +182,7 @@ impl Analysed {
             version: p.version,
             strict: p.strict,
             parse_error,
+            lsx,
             files,
             analysis: Analysis::default(),
             index,
@@ -168,9 +206,23 @@ impl Analysed {
                     start,
                     end,
                     diagnostic: d.clone(),
+                    message: None,
                 }
             })
             .collect();
+        for e in lsx_errors {
+            let (file, start) = out.locate(e.span.start as usize);
+            let end = (e.span.end as usize)
+                .saturating_sub(out.files[file].start)
+                .clamp(start, out.files[file].text.len());
+            out.diagnostics.push(FileDiagnostic {
+                file,
+                start,
+                end,
+                diagnostic: Diagnostic::error(leekscript_syntax::ErrorCode::UnknownError, e.span),
+                message: Some(e.message),
+            });
+        }
         let parsed = parsed.parsed;
         out.ast = parsed.program;
         out.analysis = analysis;
