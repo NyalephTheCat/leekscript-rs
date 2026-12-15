@@ -632,7 +632,13 @@ impl<'a> Lowerer<'a> {
                     let def = FieldDef {
                         name: name.name.clone(),
                         init_conv,
-                        conv: declared.as_ref().map_or(Conv::None, |t| self.conv(t)),
+                        // The reference checks a typed container's content where it compiles a
+                        // store with the value's static type (`checked`), never at run time:
+                        // the field's own conversion keeps none.
+                        conv: declared
+                            .as_ref()
+                            .map_or(Conv::None, |t| strip_content(self.conv(t))),
+                        content_conv: declared.as_ref().map_or(Conv::None, |t| self.conv(t)),
                         init: init_ir,
                         default,
                         visibility: vis,
@@ -668,6 +674,7 @@ impl<'a> Lowerer<'a> {
                     name: name.clone(),
                     init_conv: Conv::None,
                     conv: Conv::None,
+                    content_conv: Conv::None,
                     init: Some(Expr::Const(v.clone())),
                     default: v.clone(),
                     visibility: Visibility::Public,

@@ -344,6 +344,7 @@ impl Writer {
     fn field(&mut self, f: &FieldDef) -> R<()> {
         self.str(&f.name);
         self.conv(&f.conv)?;
+        self.conv(&f.content_conv)?;
         self.conv(&f.init_conv)?;
         self.opt_expr(f.init.as_ref())?;
         self.value(&f.default)?;
@@ -1249,6 +1250,7 @@ impl<'a> Reader<'a> {
         Ok(FieldDef {
             name: self.str()?,
             conv: self.conv()?,
+            content_conv: self.conv()?,
             init_conv: self.conv()?,
             init: self.opt_expr()?,
             default: self.value()?,

@@ -125,8 +125,11 @@ pub struct Class {
 pub struct FieldDef {
     /// Name.
     pub name: String,
-    /// Typed conversion of stored values.
+    /// Typed conversion of stored values (no v5 content check: the reference checks the
+    /// content where it compiles a store, from the value's static type).
     pub conv: Conv,
+    /// The declared type's full conversion (v5 element checks of `f += x`).
+    pub content_conv: Conv,
     /// Conversion of the initialiser's value (content checks only when needed).
     pub init_conv: Conv,
     /// Initialiser (evaluated per instance, without static charge).

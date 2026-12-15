@@ -51,12 +51,16 @@ analyses not modelled, e.g. the warning-silencing of present map entries); a han
 counts on big-integer fields and `toFixed`, the depth (hence the count) of a stack overflow, and the `OUT_OF_MEMORY` point of RAM stress tests
 (garbage-collector timing in the reference, semantics §9 item 4).
 
-v5 content checks of typed container fields (open, measured on the Java generator 2026-12-15):
-the reference checks an instance field *initialiser* when the value's static type is exactly
-`any`, but a plain *assignment* to an instance field does not check an `any` value (no cost,
-`[1, "b"]` accepted into `Array<integer>`), while it raises `IMPOSSIBLE_CAST` for a value typed
-`Array<integer|string>`; `a += x` with `x` null raises it too; a static field assigned an `any`
-variable is checked (charged by size). We check a plain field assignment from a statically
-fitting or `any` value, sometimes twice (`o.arr = xs` with `xs` typed `Array<integer>`: 2 more
-than the reference for 2 elements). Probes: leekwars-tmp `lsx-ctor/p2.leek`–`p5.leek`.
+v5 content checks of typed container fields (measured on the Java generator 2026-12-15, probes
+leekwars-tmp `lsx-ctor/p2.leek`–`p5.leek`, test `content_checks.rs`): the reference checks a
+container's content where it compiles a store with the value's static type — an initialiser, or
+an assignment through `this`, the implicit name or a receiver statically of the class, or
+`C.s` — and only for a value typed exactly `any`; a value already of the field's type is stored
+as it is; a receiver of unknown static type stores reflectively, with no check and no charge
+(`[1, "b"]` accepted into `Array<integer>`). The VM does the same (the field's run-time
+conversion keeps no content check). Open: v5 also infers the return types of unannotated
+functions across the program and specialises unannotated parameters by argument profile
+(reference `RETURN_TYPE_INFERENCE`, `PARAMETER_TYPE_INFERENCE`, upstream #43); our analysis types
+such calls `any`, so a value like `f()` of an unannotated `f` is checked by us and not by the
+reference (`this.arr = anyArr()`: 3 more for 3 elements).
 

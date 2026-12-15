@@ -2162,7 +2162,7 @@ impl<'p, 'h> Vm<'p, 'h> {
                     && let Place::ThisField(n) = p
                     && let Value::Instance(i) = &f.this
                 {
-                    match (self.field_conv(i, n), &v) {
+                    match (self.field_content_conv(i, n), &v) {
                         (Conv::Array(_, e), x) | (Conv::Set(_, e), x)
                             if !matches!(x, Value::Array(_) | Value::Set(_)) =>
                         {
@@ -3250,6 +3250,19 @@ impl<'p, 'h> Vm<'p, 'h> {
         for c in self.chain_iter(ci) {
             if let Some(f) = self.prog.classes[c].fields.iter().find(|f| f.name == name) {
                 return f.conv.clone();
+            }
+        }
+        Conv::None
+    }
+
+    /// [`FieldDef::content_conv`] of a field of `inst`.
+    fn field_content_conv(&self, inst: &Instance, name: &str) -> Conv {
+        let Some(ci) = Self::class_idx(&inst.class) else {
+            return Conv::None;
+        };
+        for c in self.chain_iter(ci) {
+            if let Some(f) = self.prog.classes[c].fields.iter().find(|f| f.name == name) {
+                return f.content_conv.clone();
             }
         }
         Conv::None
