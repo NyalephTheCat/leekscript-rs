@@ -20,6 +20,7 @@
 //! | `clone(instance)` through the class's field initialisers | [`copy`] |
 //! | repeated reads (fields, `count`, indexes) cached out of loops and across statements | [`hoist`] |
 //! | constant locals and `static final` scalars propagated, arithmetic folded | [`fold`] |
+//! | `match` statements with literal patterns as constant-time `switch` | [`dispatch`] |
 //!
 //! Design: leekwars-dev `docs/design/bloom.md` §3.
 
@@ -29,6 +30,7 @@ pub mod copy;
 pub mod ctor;
 pub mod define;
 pub mod derive;
+pub mod dispatch;
 pub mod enums;
 pub mod fold;
 pub mod hoist;

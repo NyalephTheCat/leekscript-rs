@@ -60,6 +60,8 @@ pub struct Stats {
     pub folded: usize,
     /// Integer products by powers of two made shifts.
     pub shifts: usize,
+    /// `match` statements made switches ([`crate::dispatch`]).
+    pub dispatched: usize,
 }
 
 /// Optimises `program` (the text its spans index is `source`) for `version`, run in

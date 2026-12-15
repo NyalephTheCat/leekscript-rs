@@ -571,15 +571,11 @@ impl VisitMut for Lower {
                     kind: ExprKind::Null,
                     span,
                 };
-                // Arms after a `_` are never reached.
+                // `_` is taken when no other arm matches, wherever it is written: last.
                 let arms: Vec<&MatchArm> = {
-                    let mut v = Vec::new();
-                    for a in &m.arms {
-                        v.push(a);
-                        if a.patterns.is_none() {
-                            break;
-                        }
-                    }
+                    let mut v: Vec<&MatchArm> =
+                        m.arms.iter().filter(|a| a.patterns.is_some()).collect();
+                    v.extend(m.arms.iter().find(|a| a.patterns.is_none()));
                     v
                 };
                 for arm in arms.into_iter().rev() {

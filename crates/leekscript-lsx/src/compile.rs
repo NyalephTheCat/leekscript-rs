@@ -14,7 +14,7 @@ use leekscript_syntax::{IncludeResolver, ParseOptions, SourceMap, Version, parse
 
 use crate::print::{PrintOptions, print_program};
 use crate::visit::{VisitMut, walk_block, walk_member, walk_program, walk_stmt};
-use crate::{comptime, define, derive, enums, inline, lower, memo, opt, specialise};
+use crate::{comptime, define, derive, dispatch, enums, inline, lower, memo, opt, specialise};
 
 /// Options of [`compile`].
 #[derive(Debug, Clone)]
@@ -157,6 +157,8 @@ pub struct Front {
     pub errors: Vec<Error>,
     /// Copies made by [`crate::specialise`].
     pub specialised: usize,
+    /// `match` statements made switches ([`crate::dispatch`]).
+    pub dispatched: usize,
 }
 
 /// Parses the lsx program rooted at `root` (named `root_name`; includes loaded through
@@ -183,6 +185,7 @@ pub fn front(
             program,
             errors,
             specialised: 0,
+            dispatched: 0,
         };
     }
     walk_program(&mut StripIncludes, &mut program);
@@ -201,6 +204,11 @@ pub fn front(
     } else {
         0
     };
+    let dispatched = if errors.is_empty() && options.optimize {
+        dispatch::run(&mut program)
+    } else {
+        0
+    };
     if errors.is_empty() {
         errors.extend(derive::run(&mut program, sources.text()));
     }
@@ -214,6 +222,7 @@ pub fn front(
         program,
         errors,
         specialised,
+        dispatched,
     }
 }
 
@@ -299,6 +308,7 @@ pub fn compile(
                 opt::Stats::default()
             };
             stats.specialised = f.specialised;
+            stats.dispatched = f.dispatched;
             match print_program(&tree, &PrintOptions { version }) {
                 Ok(p) => {
                     let lines = p

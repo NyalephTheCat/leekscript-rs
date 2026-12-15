@@ -1230,3 +1230,55 @@ return [f(5, 2, 1.5), f(-3, 2.5, 0.25)]
         }
     }
 }
+
+#[test]
+fn match_statements_become_switches() {
+    let src = r#"
+function name(k) {
+	return match (k) { 0 => "a", 1 => "b", 2 => "c", 3 => "d", _ => "z" }
+}
+function g(k) {
+	var x = match (k) { 0 => 10, 1 => 11, 2 => 12, 3 => 13, 4 => 14, 5 => 15 }
+	var y = 0
+	y = match (k) { 0, 1 => 1, 2, 3 => 2, _ => 3, 7 => 9 }
+	var s = "?"
+	var ks = "${k}"
+	s += match (ks) { "0" => "zero", "1" => "one", "2" => "two", "5" => "five" }
+	return [x, y, s]
+}
+var out = []
+for (var k in [0, 1, 2, 3, 4, 5, 7, 9, 1.0, 2.5, null]) {
+	push(out, [name(k), g(k)])
+}
+return out
+"#;
+    let expected = "[[\"a\", [10, 1, \"?zero\"]], [\"b\", [11, 1, \"?one\"]], [\"c\", [12, 2, \"?two\"]], [\"d\", [13, 2, \"?null\"]], [\"z\", [14, 3, \"?null\"]], [\"z\", [15, 3, \"?five\"]], [\"z\", [null, 9, \"?null\"]], [\"z\", [null, 3, \"?null\"]], [\"b\", [11, 1, \"?null\"]], [\"z\", [null, 3, \"?null\"]], [\"z\", [null, 3, \"?null\"]]]";
+    let plain = runs_to(
+        &[("main.lsx", src)],
+        &CompileOptions {
+            optimize: false,
+            ..CompileOptions::default()
+        },
+        expected,
+    );
+    let c = runs_to(&[("main.lsx", src)], &CompileOptions::default(), expected);
+    for (o, p) in c.outputs.iter().zip(&plain.outputs) {
+        assert_eq!(o.stats.dispatched, 4, "{}", o.text);
+        assert!(
+            !o.text.contains("match") && o.text.contains("case 1:"),
+            "{}",
+            o.text
+        );
+        let ops = |t: &str| {
+            run(
+                t,
+                &RunOptions {
+                    version: o.version,
+                    ..RunOptions::default()
+                },
+            )
+            .ops
+        };
+        assert!(ops(&o.text) < ops(&p.text), "{}", o.text);
+    }
+}
