@@ -809,3 +809,67 @@ return [r, CALLS - before, NULLS]
         "{errors:?}"
     );
 }
+
+#[test]
+fn functions_specialised_for_literal_arguments() {
+    let src = r#"
+function score(mode, x) {
+    if (mode == 0) return x * 2
+    else if (mode == 1) return x + 100
+    return mode > 1 ? -x : x
+}
+function walk(integer n, boolean deep) {
+    if (n <= 0) return 0
+    return (deep ? 2 : 1) + walk(n - 1, deep)
+}
+function plain(a, b) { return a + b }
+function typed(integer k, x) { return k == 1 ? x : 0 }
+function bumped(k, x) { k++ return k == 1 ? x : -x }
+var s = 0
+for (var i = 0; i < 100; i++) {
+    s += score(0, i) + score(1, i) + score(2, i)
+}
+return [s, walk(30, true), walk(30, false), plain(1, 2), typed("1", 5), bumped(0, 5), score(3, 4)]
+"#;
+    let expected = "[19900, 60, 30, 3, 5, 5, -4]";
+    for version in [Version::V4, Version::V5] {
+        let build_ops = |optimize: bool| {
+            let c = runs_to(
+                &[("main.lsx", src)],
+                &CompileOptions {
+                    optimize,
+                    targets: vec![version],
+                    ..CompileOptions::default()
+                },
+                expected,
+            );
+            let o = &c.outputs[0];
+            (
+                run(
+                    &o.text,
+                    &RunOptions {
+                        version,
+                        ..RunOptions::default()
+                    },
+                )
+                .ops,
+                o.text.clone(),
+            )
+        };
+        let ((plain, _), (fast, text)) = (build_ops(false), build_ops(true));
+        // typed("1", …) (no conversion skipped) and bumped (k assigned) stay calls.
+        assert!(
+            text.contains("typed(\"1\", 5)") && text.contains("bumped(0, 5)"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("score__lsxS"),
+            "inlined copies removed\n{text}"
+        );
+        assert!(
+            fast * 2 < plain,
+            "v{}: {plain} → {fast}\n{text}",
+            version.number()
+        );
+    }
+}

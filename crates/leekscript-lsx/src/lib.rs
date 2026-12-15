@@ -10,6 +10,7 @@
 //! | `@define` constants, `@cfg` declarations, dead branches folded | [`define`] |
 //! | `@comptime` functions and globals evaluated at build time, tables as `static final` | [`comptime`] |
 //! | `@inline` functions expanded at their calls | [`inline`] |
+//! | functions specialised for literal arguments when that folds branches | [`specialise`] |
 //! | `@memo` functions and static methods: results cached per turn or fight | [`memo`] |
 //! | `copy`/`equals`/`hash`/`compare`/`string` and `@record` generated | [`derive`] |
 //! | v5-only syntax lowered for a v4 output | [`lower`] |
@@ -35,6 +36,7 @@ pub mod memo;
 pub mod normalize;
 pub mod opt;
 pub mod print;
+pub mod specialise;
 pub mod visit;
 
 pub use compile::{CompileOptions, Compiled, Error, Output, compile};

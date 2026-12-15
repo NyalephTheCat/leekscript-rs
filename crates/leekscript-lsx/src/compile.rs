@@ -14,7 +14,7 @@ use leekscript_syntax::{IncludeResolver, ParseOptions, SourceMap, Version, parse
 
 use crate::print::{PrintOptions, print_program};
 use crate::visit::{VisitMut, walk_block, walk_member, walk_program, walk_stmt};
-use crate::{comptime, define, derive, enums, inline, lower, memo, opt};
+use crate::{comptime, define, derive, enums, inline, lower, memo, opt, specialise};
 
 /// Options of [`compile`].
 #[derive(Debug, Clone)]
@@ -184,6 +184,11 @@ pub fn compile(
     if errors.is_empty() {
         errors.extend(inline::run(&mut program));
     }
+    let specialised = if errors.is_empty() && options.optimize {
+        specialise::run(&mut program)
+    } else {
+        0
+    };
     if errors.is_empty() {
         errors.extend(derive::run(&mut program, sources.text()));
     }
@@ -216,11 +221,12 @@ pub fn compile(
             if !errors.is_empty() {
                 break;
             }
-            let stats = if options.optimize {
+            let mut stats = if options.optimize {
                 opt::optimize(&mut tree, sources.text(), version, options.strict)
             } else {
                 opt::Stats::default()
             };
+            stats.specialised = specialised;
             match print_program(&tree, &PrintOptions { version }) {
                 Ok(p) => {
                     let lines = p

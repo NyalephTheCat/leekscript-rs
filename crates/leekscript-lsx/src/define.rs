@@ -6,7 +6,8 @@
 //!   ([`crate::CompileOptions::defines`]). Assigning it is an error.
 //! * `@cfg("feature")` before a declaration (function, class, global, variable) keeps it only
 //!   when the build enables `feature` ([`crate::CompileOptions::features`]).
-//! * Folding: `!`, `&&`, `||`, `==`, `!=` on boolean, integer and string literals, ternaries
+//! * Folding: `!`, `&&`, `||`, `==`, `!=` on boolean, integer and string literals, `<`, `<=`,
+//!   `>`, `>=` on integers, ternaries
 //!   and `if`/`else` on a literal condition are reduced, so `if (DEBUG) log(…)` disappears
 //!   from a build where `DEBUG` is `false`.
 //!
@@ -214,14 +215,14 @@ impl VisitMut for Substitute<'_> {
 
 /// A literal's value, for folding.
 #[derive(Debug, Clone, PartialEq)]
-enum Lit {
+pub(crate) enum Lit {
     Bool(bool),
     Int(i64),
     Str(String),
     Null,
 }
 
-fn lit(e: &Expr) -> Option<Lit> {
+pub(crate) fn lit(e: &Expr) -> Option<Lit> {
     match &e.kind {
         ExprKind::Bool(b) => Some(Lit::Bool(*b)),
         ExprKind::Null => Some(Lit::Null),
@@ -253,6 +254,11 @@ fn bool_expr(b: bool, span: Span) -> Expr {
 }
 
 struct Fold;
+
+/// Folds literal conditions in `b` (see the module documentation).
+pub(crate) fn fold_block(b: &mut Block) {
+    Fold.visit_block(b);
+}
 
 impl VisitMut for Fold {
     fn visit_expr(&mut self, e: &mut Expr) {
@@ -306,6 +312,23 @@ impl VisitMut for Fold {
                 }
                 _ => None,
             },
+            ExprKind::Binary {
+                op: op @ (BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge),
+                left,
+                right,
+                ..
+            } => match (lit(left), lit(right)) {
+                (Some(Lit::Int(a)), Some(Lit::Int(b))) => Some(bool_expr(
+                    match op {
+                        BinaryOp::Lt => a < b,
+                        BinaryOp::Le => a <= b,
+                        BinaryOp::Gt => a > b,
+                        _ => a >= b,
+                    },
+                    span,
+                )),
+                _ => None,
+            },
             ExprKind::Ternary {
                 cond,
                 then,
@@ -341,8 +364,22 @@ impl VisitMut for Fold {
 /// when braced; scoping is kept by the target's block rules: v4 and v5 both scope a braced
 /// body, so a taken branch declaring variables stays an `if (true)` block).
 fn fold_statements(stmts: &mut Vec<Stmt>) {
-    let mut out = Vec::with_capacity(stmts.len());
+    let mut out: Vec<Stmt> = Vec::with_capacity(stmts.len());
     for s in stmts.drain(..) {
+        // A spliced branch ending the block: what follows is unreachable (and refused after
+        // `return`, `break` or `continue`).
+        if out.last().is_some_and(|l| {
+            matches!(
+                l.kind,
+                StmtKind::Return(ReturnStmt {
+                    optional: false,
+                    ..
+                }) | StmtKind::Break
+                    | StmtKind::Continue
+            )
+        }) {
+            break;
+        }
         match s.kind {
             StmtKind::If(i) => match lit(&i.cond) {
                 Some(c) => {
