@@ -570,3 +570,100 @@ return r
         assert!(ops < original.ops, "{ops} ≥ {}", original.ops);
     }
 }
+
+#[test]
+fn constructor_assignments_become_initialisers() {
+    let src = r#"
+global LOG = []
+global integer K = 3
+function note(x) { push(LOG, x) return x }
+class Q {
+    integer a
+    integer b
+    real c = 1.5
+    Array<integer> arr = []
+    string s = "q"
+    integer d = 9
+    constructor(integer x, Array<integer> xs) {
+        a = x
+        this.b = x * K + 1
+        arr = xs
+        s = "q" + x
+    }
+    Q copy() { return clone(this) }
+    Q twin() { return new Q(a + 1, arr) }
+}
+class P {
+    integer a
+    integer b
+    integer c
+    constructor(integer x, integer y) {
+        a = x
+        b = y
+        c = x + y
+        note(a + b)
+    }
+}
+class R {
+    a = 0 b = 0 c = 0
+    constructor(x) { a = x b = x c = x }
+}
+class S {
+    a = note(100)
+    b = 0 c = 0 d = 0
+    constructor(x) { b = x c = x d = x }
+}
+var ks = [R]
+var qs = []
+for (var i = 0; i < 20; i++) push(qs, new Q(i, [i, i + 1]))
+var q = qs[5]
+var q2 = q.copy()
+q2.a = 77
+var t = q.twin()
+var p = new P(2, 3)
+var r = new ks[0](4)
+var s = new S(6)
+return [q.a, q.b, q.c, q.arr, q.s, q.d, q2.a, q2.b, q2.s, q.a, t.a, t.arr === q.arr, p.a, p.b, p.c, r.c, s.a, s.d, LOG, qs[19].b]
+"#;
+    let expected = r#"[5, 16, 1.5, [5, 6], "q5", 9, 77, 16, "q5", 5, 6, true, 2, 3, 5, 4, 100, 6, [5, 100], 58]"#;
+    for version in [Version::V4, Version::V5] {
+        let build_ops = |optimize: bool| {
+            let c = runs_to(
+                &[("main.lsx", src)],
+                &CompileOptions {
+                    optimize,
+                    targets: vec![version],
+                    ..CompileOptions::default()
+                },
+                expected,
+            );
+            let o = &c.outputs[0];
+            let ops = run(
+                &o.text,
+                &RunOptions {
+                    version,
+                    ..RunOptions::default()
+                },
+            )
+            .ops;
+            (ops, o.text.clone(), o.stats.constructors)
+        };
+        let ((plain, _, _), (fast, text, n)) = (build_ops(false), build_ops(true));
+        // Q only: P saves too little, R is used as a value, S's initialiser calls user code.
+        assert_eq!(n, 1, "{text}");
+        assert!(
+            text.contains("Q.__lsxMake(i, [i, i + 1])") && text.contains("__lsxMake(a + 1, arr)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("new R(") || text.contains("new ks[0](4)"),
+            "{text}"
+        );
+        // 21 constructions of Q with 4 assignments: 8 − 3 each.
+        assert!(
+            plain - fast >= 21 * 5,
+            "v{}: {plain} → {fast}\n{text}",
+            version.number()
+        );
+    }
+}

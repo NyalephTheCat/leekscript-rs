@@ -48,6 +48,8 @@ pub struct Stats {
     pub compound: usize,
     /// Divisions by powers of two made multiplications.
     pub halvings: usize,
+    /// Classes whose constructor assignments became field initialisers ([`crate::ctor`]).
+    pub constructors: usize,
     /// `clone(instance)` calls made copies through field initialisers ([`crate::copy`]).
     pub copies: usize,
     /// Field reads of `this` hoisted out of loops ([`crate::hoist`]).
@@ -63,6 +65,12 @@ pub fn optimize(program: &mut Program, source: &str, version: Version, strict: b
     let mut stats = Stats::default();
     // Copies first: inlining may then work on the generated methods.
     let a = analyze_program(program, source, version.number(), strict);
+    stats.constructors = crate::ctor::run(program, &a);
+    let a = if stats.constructors > 0 {
+        analyze_program(program, source, version.number(), strict)
+    } else {
+        a
+    };
     stats.copies = crate::copy::run(program, &a);
     for _ in 0..MAX_ROUNDS {
         let a = analyze_program(program, source, version.number(), strict);

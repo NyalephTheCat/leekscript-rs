@@ -13,6 +13,7 @@
 //! | v5-only syntax lowered for a v4 output | [`lower`] |
 //! | v5 enums as `static final` tables and literals in a v4 output | [`enums`] |
 //! | fewer operations: inlining, null tests, compound assignments, halvings | [`opt`] |
+//! | constructor field assignments as field initialisers | [`ctor`] |
 //! | `clone(instance)` through the class's field initialisers | [`copy`] |
 //! | field reads of `this` hoisted out of loops | [`hoist`] |
 //!
@@ -21,6 +22,7 @@
 pub mod compile;
 pub mod comptime;
 pub mod copy;
+pub mod ctor;
 pub mod define;
 pub mod enums;
 pub mod hoist;

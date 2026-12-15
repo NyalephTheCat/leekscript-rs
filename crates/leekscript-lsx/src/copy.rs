@@ -47,6 +47,8 @@ const SRC: &str = "__lsxS";
 const FLAG: &str = "__lsxC";
 const COPY: &str = "__lsxCopy";
 const COPY_N: &str = "__lsxCopyN";
+/// Names this pass adds (a class already having one was rewritten).
+const OWN: &[&str] = &[SRC, FLAG, COPY, COPY_N];
 
 /// Rewrites the eligible classes and their `clone` calls; the number of calls rewritten.
 pub fn run(program: &mut Program, a: &Analysis) -> usize {
@@ -133,7 +135,7 @@ fn plan(a: &Analysis, c: &ClassDecl, uses: &[(NodeId, bool)]) -> Option<Plan> {
     for m in &c.members {
         match &m.kind {
             MemberKind::Field { name, init, .. } if m.static_span.is_none() => {
-                if name.name.starts_with("__lsx") {
+                if OWN.contains(&name.name.as_str()) {
                     return None;
                 }
                 n += 1;
@@ -154,7 +156,7 @@ fn plan(a: &Analysis, c: &ClassDecl, uses: &[(NodeId, bool)]) -> Option<Plan> {
                 }
             }
             MemberKind::Field { name, .. } | MemberKind::Method { name, .. } => {
-                if name.name.starts_with("__lsx") {
+                if OWN.contains(&name.name.as_str()) {
                     return None;
                 }
             }
