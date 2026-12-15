@@ -1091,15 +1091,17 @@ return [zeroes([3, 0, 5, 0]), drain([1, 2, 3]), drainAlias([1, 2, 3, 4]), growin
         // after v is reassigned and w.x written (a new run). Not: the resizing loops,
         // lateRead's a[i] (first read conditional: out of bounds fails), swapped's first v.x
         // reads (two).
-        for d in ["var __lsxN", "count(a);", "_v_x = v?.x;", "_m = m[\"a\"];"] {
+        // (the cached values' locals named after them)
+        for d in [
+            "var count_a = ",
+            "count(a);",
+            "var v_x = v?.x;",
+            "var m_a = m[\"a\"];",
+        ] {
             assert!(text.contains(d), "{d}\n{text}");
         }
-        assert_eq!(
-            text.matches("_a = ").count() - text.matches("_a = a[i];").count(),
-            1,
-            "{text}"
-        );
-        assert_eq!(text.matches("_a = a[i];").count(), 3, "{text}");
+        assert_eq!(text.matches("count_a = ").count(), 1, "{text}");
+        assert_eq!(text.matches("var a_i = a[i];").count(), 3, "{text}");
         assert_eq!(text.matches(" = v?.x;").count(), 2, "{text}");
         assert!(
             fast.ops < plain.ops,
@@ -1711,7 +1713,11 @@ return total;
             t.contains("<(210 + trailingZeros(x)) .. (210 + trailingZeros(w))>"),
             "{t}"
         );
-        assert!(!t.contains("rr[") && !t.contains("Lsx."), "{t}");
+        // (the test table `TESTS` is a build-time field; the reach code reads none)
+        assert!(
+            !t.contains("rr[") && !t.replace("Lsx.TESTS", "").contains("Lsx."),
+            "{t}"
+        );
         let ops = run(
             t,
             &RunOptions {
@@ -3503,9 +3509,15 @@ return f([7], count([1, 2]))
     // Sunk; forwarded where nothing in between changes the value; not into a loop; global
     // read across a call kept; identities on integers gone.
     assert!(t.contains("var a = n << 1;") && !t.contains("var b"), "{t}");
-    assert!(t.contains("var u = n + 3;") && t.contains("var w = G;"), "{t}");
+    assert!(
+        t.contains("var u = n + 3;") && t.contains("var w = G;"),
+        "{t}"
+    );
     // `xs[0]` reads an element: not moved across the call.
-    assert!(t.contains("var v = xs[0];") && t.contains("[a, a + 1, v, w, keep, 12 * n]"), "{t}");
+    assert!(
+        t.contains("var v = xs[0];") && t.contains("[a, a + 1, v, w, keep, 12 * n]"),
+        "{t}"
+    );
     // A local whose Java variable masks a field (v4 `u_x`) stays.
     let src = r#"
 class A {
@@ -3520,5 +3532,102 @@ class A {
 return new A().m()
 "#;
     let c = build(&[("main.lsx", src)], &CompileOptions::default());
-    assert!(c.outputs[0].text.contains("var x = 2;"), "{}", c.outputs[0].text);
+    assert!(
+        c.outputs[0].text.contains("var x = 2;"),
+        "{}",
+        c.outputs[0].text
+    );
+}
+
+#[test]
+fn zero_cost_objects() {
+    // A hop object (a value class over its radius) whose methods read build-time tables, a
+    // struct it builds, block methods with a result: no object, no table built at run time.
+    let src = r#"
+function band(r) {
+	return [u + r for u in [0..9]]
+}
+
+@value class Span {
+	integer lo
+	integer hi
+	@inline widen() {
+		lo--
+		hi++
+	}
+}
+
+@value class Hop {
+	integer r
+	@inline Span span(integer u) {
+		return new Span(u - r, u + r)
+	}
+	// Whether one of `xs` is the band's value at u.
+	@inline meets(xs, u) {
+		var hit = false
+		for (var i in unroll(0, 3)) hit = hit || xs[i] == band(r)[u]
+		return hit
+	}
+}
+
+global Hop NEAR = new Hop(1)
+global Hop FAR = new Hop(5)
+global XS = [3, 9, 12]
+
+@inline function both(Hop a, Hop b, u) {
+	var x = a.meets(XS, u)
+	var y = b.meets(XS, u)
+	return x && y
+}
+
+function far(integer u) -> boolean {
+	return FAR.meets(XS, u)
+}
+
+var u = count([1, 2])
+Span s = NEAR.span(u)
+s.widen()
+var t = both(NEAR, FAR, 2)
+var f
+f = far(4)
+var m = NEAR.meets(XS, u)
+return [s.lo, s.hi, m ? 1 : 0, t, f]
+"#;
+    let c = runs_to(
+        &[("main.lsx", src)],
+        &CompileOptions::default(),
+        "[0, 4, 1, false, true]",
+    );
+    let t = &c.outputs[0].text;
+    assert!(
+        !t.contains("new ") && !t.contains("Hop") && !t.contains("Span_"),
+        "{t}"
+    );
+    // The bands of radius 1 and 5: build-time tables, each once, named after their call.
+    assert!(
+        t.contains("static final band_1 = [") && t.contains("static final band_5 = ["),
+        "{t}"
+    );
+    assert_eq!(t.matches("static final band_1").count(), 1, "{t}");
+    assert!(!t.contains("function band"), "{t}");
+    // The struct's variables, from the construction the method makes.
+    assert!(t.contains("integer s__lo = u - 1;"), "{t}");
+
+    // A block function used for a value must return one.
+    let bad = r#"
+@inline function fill(a) {
+	a[0] = 1
+}
+var a = [0]
+var x = fill(a)
+return x
+"#;
+    let c = build(&[("main.lsx", bad)], &CompileOptions::default());
+    let errors: Vec<String> = c.errors.iter().map(|e| e.message.clone()).collect();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("the body returns nothing")),
+        "{errors:?}"
+    );
 }

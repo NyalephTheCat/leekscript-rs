@@ -56,6 +56,80 @@ struct Struct {
 struct Sig {
     params: Vec<Option<String>>,
     ret: Option<String>,
+    /// An `@inline` function whose body is `return new C(…)`: its parameters and the
+    /// construction's values (its calls construct in place).
+    construct: Option<(Vec<String>, Vec<Expr>)>,
+}
+
+/// The values of `return new C(…)` (or `return C(…)`), the whole body of `f`, for a struct `C`.
+fn construction(f: &FunctionDecl, structs: &HashMap<String, Struct>) -> Option<Vec<Expr>> {
+    if !f.annotations.iter().any(|a| a.name.name == "inline") {
+        return None;
+    }
+    let [
+        Stmt {
+            kind:
+                StmtKind::Return(ReturnStmt {
+                    optional: false,
+                    value: Some(e),
+                }),
+            ..
+        },
+    ] = f.body.statements.as_slice()
+    else {
+        return None;
+    };
+    let mut e = e;
+    loop {
+        match &e.kind {
+            ExprKind::Paren(x)
+            | ExprKind::Unary {
+                op: UnaryOp::New,
+                operand: x,
+                ..
+            } => e = x,
+            ExprKind::Call { callee, args } if matches!(&callee.kind, ExprKind::Ident(n) if structs.contains_key(n)) =>
+            {
+                return Some(args.clone());
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// An argument that may stand for its parameter wherever the body uses it.
+fn simple(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Ident(_)
+        | ExprKind::This
+        | ExprKind::Number(_)
+        | ExprKind::String(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Null => true,
+        ExprKind::Index {
+            target,
+            index,
+            optional: false,
+        } => matches!(target.kind, ExprKind::Ident(_)) && matches!(index.kind, ExprKind::Number(_)),
+        ExprKind::Paren(x) => simple(x),
+        _ => false,
+    }
+}
+
+/// Parameters → arguments.
+struct Params<'a>(&'a HashMap<String, Expr>, HashMap<String, usize>);
+
+impl VisitMut for Params<'_> {
+    fn visit_expr(&mut self, e: &mut Expr) {
+        if let ExprKind::Ident(n) = &e.kind
+            && let Some(a) = self.0.get(n)
+        {
+            *self.1.entry(n.clone()).or_default() += 1;
+            *e = a.clone();
+            return;
+        }
+        walk_expr(self, e);
+    }
 }
 
 fn is_value(c: &ClassDecl) -> bool {
@@ -326,7 +400,20 @@ pub fn run(program: &mut Program) -> Vec<Error> {
                 Some(ReturnSpec::Type(t)) => is_struct(&Some(t.clone())),
                 _ => None,
             };
-            sigs.insert(f.name.name.clone(), Sig { params, ret });
+            let construct = construction(f, &structs).map(|values| {
+                (
+                    f.params.iter().map(|p| p.name.name.clone()).collect(),
+                    values,
+                )
+            });
+            sigs.insert(
+                f.name.name.clone(),
+                Sig {
+                    params,
+                    ret,
+                    construct,
+                },
+            );
         }
     }
 
@@ -527,10 +614,41 @@ impl Lower<'_> {
                 };
                 Value::New(args)
             }
+            ExprKind::Call {
+                ref callee,
+                ref args,
+            } if let ExprKind::Ident(f) = &callee.kind
+                && let Some(c) = self.construction_at(f, args) =>
+            {
+                c
+            }
             ExprKind::Ident(n) => Value::Var(n),
             ExprKind::This => Value::Var("this".into()),
             _ => Value::Call(e),
         }
+    }
+
+    /// `f(args)`, `f` an `@inline` function constructing a struct, as that construction with
+    /// the arguments (each simple or used once, at most one not simple; else `None`: the call
+    /// stays).
+    fn construction_at(&self, f: &str, args: &[Expr]) -> Option<Value> {
+        let (params, values) = self.sigs.get(f)?.construct.as_ref()?;
+        if params.len() != args.len() || self.locals.contains(f) {
+            return None;
+        }
+        let map: HashMap<String, Expr> = params.iter().cloned().zip(args.iter().cloned()).collect();
+        let mut sub = Params(&map, HashMap::new());
+        let mut out = values.clone();
+        for v in &mut out {
+            sub.visit_expr(v);
+        }
+        // (one argument evaluated where it lands at most: the order stays)
+        let ok = params
+            .iter()
+            .zip(args)
+            .all(|(p, a)| simple(a) || sub.1.get(p).copied().unwrap_or(0) == 1)
+            && args.iter().filter(|a| !simple(a)).count() <= 1;
+        ok.then_some(Value::New(out))
     }
 
     /// The field expressions of a construction or variable (`None` for a call).

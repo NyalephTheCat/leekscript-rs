@@ -265,14 +265,16 @@ pub fn front(
     if errors.is_empty() {
         errors.extend(generics::finish(&mut program, copies));
     }
-    if errors.is_empty() {
-        errors.extend(structs::run(&mut program));
-    }
+    // Newtypes first: their methods may make structs (`hop.square(u, v)` returning a `Square`),
+    // which then come from a function declared to return one.
     if errors.is_empty() && options.optimize {
         autovalue::run(&mut program, sources.text());
     }
     if errors.is_empty() {
         errors.extend(values::run(&mut program, sources.text()));
+    }
+    if errors.is_empty() {
+        errors.extend(structs::run(&mut program));
     }
     if errors.is_empty() {
         errors.extend(blocks::run(&mut program));

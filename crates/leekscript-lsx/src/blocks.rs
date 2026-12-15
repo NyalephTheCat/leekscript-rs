@@ -16,8 +16,15 @@
 //!   argument (elements of the caller's arrays are written in place);
 //! - any other argument is evaluated once, in order, into a local before the body.
 //!
-//! Parameters are untyped, without defaults; the body returns nothing and has no `break` or
-//! `continue` outside its own loops. The body's variables are renamed where the caller uses
+//! The body may end with `return e` (its only `return`): the call then also stands as
+//! `return f(…)`, `x = f(…)` (a scope block ending with `return e` / `x = e`) or `var x = f(…)`
+//! (in a statement list: the body joins the list, then `var x = e`); called as a statement,
+//! `e` is evaluated only when it may have effects.
+//!
+//! Parameters have no defaults; their types (and the result's) serve the passes before this
+//! one (a `Hop hop` parameter's `hop.near(…)` resolves to `Hop`'s method) and go with the
+//! expansion. The body has no other `return`, and no `break` or `continue` outside its own
+//! loops. The body's variables are renamed where the caller uses
 //! their names; a name the body reads that the caller declares as a local is an error (it would
 //! be captured). Block functions may call each other ([`MAX_DEPTH`] levels).
 //!
@@ -40,6 +47,8 @@ struct BlockFn {
     /// Per parameter: whether the body assigns it.
     assigned: Vec<bool>,
     body: Vec<Stmt>,
+    /// Whether the body ends with `return e` (kept as its last statement).
+    result: bool,
     /// Variables the body declares (renamed where taken).
     locals: Vec<String>,
     /// Names the body reads that are neither parameters nor its own variables.
@@ -73,20 +82,35 @@ pub fn run(program: &mut Program) -> Vec<Error> {
             continue;
         }
         let name = &f.name.name;
-        if f.ret.is_some()
-            || f.params
-                .iter()
-                .any(|p| p.ty.is_some() || p.default.is_some())
+        if f.params
+            .iter()
+            .any(|p| p.default.is_some() || p.reference.is_some())
         {
             errors.push(Error::new(
-                format!("@inline {name}: parameters and result must be untyped, without defaults"),
+                format!("@inline {name}: parameters without defaults or `@`"),
                 f.name.span,
             ));
             continue;
         }
         let mut check = Check::default();
         let mut body = f.body.clone();
+        // A final `return e`: the result (checked apart from the other statements).
+        let result = body.statements.pop_if(|s| {
+            matches!(
+                s.kind,
+                StmtKind::Return(ReturnStmt {
+                    optional: false,
+                    value: Some(_),
+                })
+            )
+        });
         walk_block(&mut check, &mut body);
+        if let Some(r) = &result {
+            let mut r = r.clone();
+            walk_stmt(&mut check, &mut r);
+            check.bad = check.bad.filter(|(_, sp)| *sp != r.span);
+            body.statements.push(r);
+        }
         if let Some((what, span)) = check.bad {
             errors.push(Error::new(format!("@inline {name}: {what}"), span));
             continue;
@@ -111,6 +135,7 @@ pub fn run(program: &mut Program) -> Vec<Error> {
             BlockFn {
                 assigned: params.iter().map(|p| check.assigned.contains(p)).collect(),
                 params,
+                result: result.is_some(),
                 body: body.statements,
                 locals: check.locals.into_iter().collect(),
                 free,
@@ -156,11 +181,17 @@ pub fn run(program: &mut Program) -> Vec<Error> {
         depth: 0,
         errors: Vec::new(),
     };
-    let mut list = std::mem::take(&mut program.statements);
-    for s in &mut list {
-        x.top_stmt(s);
+    let list = std::mem::take(&mut program.statements);
+    let mut out = Vec::with_capacity(list.len());
+    for mut s in list {
+        if matches!(s.kind, StmtKind::Function(_) | StmtKind::Class(_)) {
+            x.top_stmt(&mut s);
+            out.push(s);
+        } else {
+            out.extend(x.in_list(s));
+        }
     }
-    program.statements = list;
+    program.statements = out;
     errors.extend(x.errors);
     // Any other use of a block function is an error; the declarations go.
     let mut refs = Refs {
@@ -340,19 +371,84 @@ struct Expand<'a> {
     errors: Vec<Error>,
 }
 
-/// The block function a statement calls, with its arguments.
-fn block_call<'a>(s: &'a Stmt, fns: &HashMap<String, BlockFn>) -> Option<(&'a str, &'a [Expr])> {
-    let StmtKind::Expr(Expr {
-        kind: ExprKind::Call { callee, args },
-        ..
-    }) = &s.kind
-    else {
-        return None;
+/// Where a call stands, and so what becomes of the body's result.
+#[derive(Clone)]
+enum Use {
+    /// `f(…);`
+    Statement,
+    /// `return f(…);`
+    Return,
+    /// `var x = f(…);` (the declaration without its value)
+    Declare(VarDecl),
+    /// `x = f(…);` (the target)
+    Assign(Expr),
+}
+
+/// The block function a statement calls, with its arguments and the call's use.
+fn block_call<'a>(
+    s: &'a Stmt,
+    fns: &HashMap<String, BlockFn>,
+) -> Option<(&'a str, &'a [Expr], Use)> {
+    let call = |e: &'a Expr| match &e.kind {
+        ExprKind::Call { callee, args } => match &callee.kind {
+            ExprKind::Ident(n) if fns.contains_key(n) => Some((n.as_str(), args.as_slice())),
+            _ => None,
+        },
+        _ => None,
     };
-    let ExprKind::Ident(n) = &callee.kind else {
-        return None;
-    };
-    fns.contains_key(n).then_some((n.as_str(), args.as_slice()))
+    match &s.kind {
+        StmtKind::Expr(e) => {
+            if let Some((n, a)) = call(e) {
+                return Some((n, a, Use::Statement));
+            }
+            match &e.kind {
+                ExprKind::Binary {
+                    op: BinaryOp::Assign,
+                    left,
+                    right,
+                    ..
+                } if matches!(left.kind, ExprKind::Ident(_)) => {
+                    call(right).map(|(n, a)| (n, a, Use::Assign((**left).clone())))
+                }
+                _ => None,
+            }
+        }
+        StmtKind::Return(ReturnStmt {
+            optional: false,
+            value: Some(v),
+        }) => call(v).map(|(n, a)| (n, a, Use::Return)),
+        StmtKind::Var(d) => match d.items.as_slice() {
+            [item] => call(item.init.as_ref()?).map(|(n, a)| {
+                let mut d = d.clone();
+                d.items[0].init = None;
+                (n, a, Use::Declare(d))
+            }),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether evaluating `e` may have effects (a call, an assignment, `++`/`--`, `new`).
+fn effects(e: &Expr) -> bool {
+    struct Any(bool);
+    impl VisitMut for Any {
+        fn visit_expr(&mut self, e: &mut Expr) {
+            match &e.kind {
+                ExprKind::Call { .. } => self.0 = true,
+                ExprKind::Binary { op, .. } if op.is_assignment() => self.0 = true,
+                ExprKind::Unary {
+                    op: UnaryOp::PreInc | UnaryOp::PreDec | UnaryOp::New,
+                    ..
+                }
+                | ExprKind::Postfix { .. } => self.0 = true,
+                _ => walk_expr(self, e),
+            }
+        }
+    }
+    let mut a = Any(false);
+    a.visit_expr(&mut e.clone());
+    a.0
 }
 
 /// An argument that may stand for its parameter wherever the body uses it.
@@ -426,17 +522,104 @@ impl Expand<'_> {
         self.stmt_in_list(s);
     }
 
+    /// A statement of a list: what it becomes (a declaration by a call, two statements).
+    fn in_list(&mut self, mut s: Stmt) -> Vec<Stmt> {
+        if let Some((_, _, Use::Declare(d))) = block_call(&s, self.fns) {
+            // The body in the list (its variables are renamed apart from the caller's), then
+            // the declaration with the result.
+            let Some(b) = self.call(&mut s, Some(d.clone())) else {
+                return vec![s];
+            };
+            let StmtKind::Block(mut b) = b.kind else {
+                unreachable!("an expansion is a block")
+            };
+            let last = b.statements.pop().expect("the result's assignment");
+            let StmtKind::Expr(Expr {
+                kind: ExprKind::Binary { right, .. },
+                ..
+            }) = last.kind
+            else {
+                unreachable!("the result is assigned")
+            };
+            let mut d = d;
+            d.items[0].init = Some(*right);
+            b.statements.push(Stmt {
+                kind: StmtKind::Var(d),
+                span: last.span,
+            });
+            return b.statements;
+        }
+        self.stmt_in_list(&mut s);
+        vec![s]
+    }
+
     fn stmt_in_list(&mut self, s: &mut Stmt) {
-        if let Some((name, args)) = block_call(s, self.fns) {
-            let args = args.to_vec();
-            let name = name.to_string();
-            let f = &self.fns[&name];
-            if let Some(b) = self.expand(&name, f, &args, s.span) {
-                *s = b;
-                return;
-            }
+        if let Some(b) = self.call(s, None) {
+            *s = b;
+            return;
         }
         walk_stmt(self, s);
+    }
+
+    /// The scope block a statement calling a block function becomes (`None`: not such a
+    /// call, or an error). `declared`: a `var x = f(…)` whose declaration the list keeps.
+    fn call(&mut self, s: &mut Stmt, declared: Option<VarDecl>) -> Option<Stmt> {
+        let (name, args, mut use_) = block_call(s, self.fns)?;
+        let (name, args) = (name.to_string(), args.to_vec());
+        let f = &self.fns[&name];
+        if let Use::Declare(d) = &use_ {
+            if declared.is_none() {
+                self.errors.push(Error::new(
+                    format!("@inline {name}: a variable declared by its call must be in a statement list"),
+                    s.span,
+                ));
+                return None;
+            }
+            use_ = Use::Assign(Expr {
+                kind: ExprKind::Ident(d.items[0].name.name.clone()),
+                span: d.items[0].name.span,
+            });
+        }
+        if !f.result && !matches!(use_, Use::Statement) {
+            self.errors.push(Error::new(
+                format!("@inline {name}: the body returns nothing (no final `return`)"),
+                s.span,
+            ));
+            return None;
+        }
+        let mut b = self.expand(&name, f, &args, s.span)?;
+        let StmtKind::Block(block) = &mut b.kind else {
+            unreachable!("an expansion is a block")
+        };
+        if f.result {
+            let last = block.statements.pop().expect("the result");
+            let StmtKind::Return(ReturnStmt { value: Some(e), .. }) = last.kind else {
+                unreachable!("the result is the last statement")
+            };
+            let span = last.span;
+            let kind = match use_ {
+                Use::Statement if effects(&e) => Some(StmtKind::Expr(e)),
+                Use::Statement => None,
+                Use::Return => Some(StmtKind::Return(ReturnStmt {
+                    optional: false,
+                    value: Some(e),
+                })),
+                Use::Assign(target) => Some(StmtKind::Expr(Expr {
+                    kind: ExprKind::Binary {
+                        op: BinaryOp::Assign,
+                        op_span: span,
+                        left: Box::new(target),
+                        right: Box::new(e),
+                    },
+                    span,
+                })),
+                Use::Declare(_) => unreachable!("made an assignment above"),
+            };
+            if let Some(kind) = kind {
+                block.statements.push(Stmt { kind, span });
+            }
+        }
+        Some(b)
     }
 
     /// The scope block a call becomes.
@@ -546,11 +729,10 @@ impl Expand<'_> {
         }
         // Calls of block functions in the body.
         self.depth += 1;
-        for s in &mut body {
-            self.stmt_in_list(s);
+        for s in body {
+            stmts.extend(self.in_list(s));
         }
         self.depth -= 1;
-        stmts.extend(body);
         Some(Stmt {
             kind: StmtKind::Block(Block {
                 statements: stmts,
@@ -562,6 +744,13 @@ impl Expand<'_> {
 }
 
 impl VisitMut for Expand<'_> {
+    fn visit_block(&mut self, b: &mut Block) {
+        let list = std::mem::take(&mut b.statements);
+        for s in list {
+            b.statements.extend(self.in_list(s));
+        }
+    }
+
     fn visit_stmt(&mut self, s: &mut Stmt) {
         self.stmt_in_list(s);
     }

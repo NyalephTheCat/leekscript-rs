@@ -8,8 +8,11 @@
 //! - Parentheses around atoms (names, literals, `a[k]` on a name) go: the printer adds those
 //!   precedence needs.
 //!
-//! Neither changes what runs: a constant `if` and a block cost nothing, and parentheses are
-//! not operations.
+//! - Locals the optimiser made take the name of what they hold (`__lsxT1_band_3` → `band_3`)
+//!   where nothing else uses it.
+//!
+//! None changes what runs: a constant `if` and a block cost nothing, and parentheses and names
+//! are not operations.
 
 use std::collections::{HashMap, HashSet};
 
@@ -46,6 +49,110 @@ pub fn run(program: &mut Program) {
     f.list(&mut list);
     program.statements = list;
     walk_program(&mut Unparen { keep: None }, program);
+    readable_temporaries(program);
+}
+
+/// Locals the optimiser made (`__lsxT1_band_3`, `__lsxI2_a`: a letter, a number, the name of
+/// what they hold) take that name (`band_3`) where neither their function nor the top level
+/// uses it and it is no library function; else they stay.
+fn readable_temporaries(program: &mut Program) {
+    fn readable(n: &str) -> Option<&str> {
+        let rest = n.strip_prefix("__lsx")?;
+        let rest = rest.trim_start_matches(|c: char| c.is_ascii_uppercase());
+        let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        let name = rest[digits..].strip_prefix('_')?;
+        (digits > 0 && name.starts_with(|c: char| c.is_ascii_alphabetic())).then_some(name)
+    }
+    let library = |n: &str| {
+        leekscript_runtime::stdlib::FUNCTIONS
+            .iter()
+            .any(|f| f.name == n || f.alias == Some(n))
+    };
+    // Names of the top level (globals, functions, classes, and the main code's).
+    let mut top = Names::default();
+    for s in &mut program.statements {
+        match &mut s.kind {
+            StmtKind::Function(f) => top.add(&f.name.name),
+            StmtKind::Class(c) => top.add(&c.name.name),
+            _ => top.visit_stmt(s),
+        }
+    }
+    let masking = crate::locals::masking(program);
+    // Per function or method: its temporaries' new names.
+    struct Rename<'a>(&'a HashMap<String, String>);
+    impl VisitMut for Rename<'_> {
+        fn visit_stmt(&mut self, s: &mut Stmt) {
+            if let StmtKind::Var(d) = &mut s.kind {
+                for i in &mut d.items {
+                    if let Some(n) = self.0.get(&i.name.name) {
+                        i.name.name = n.clone();
+                    }
+                }
+            }
+            walk_stmt(self, s);
+        }
+        fn visit_expr(&mut self, e: &mut Expr) {
+            if let ExprKind::Ident(n) = &mut e.kind
+                && let Some(r) = self.0.get(n.as_str())
+            {
+                *n = r.clone();
+            }
+            walk_expr(self, e);
+        }
+    }
+    struct Bodies<'a> {
+        top: &'a HashMap<String, usize>,
+        avoid: &'a dyn Fn(&str) -> bool,
+    }
+    impl Bodies<'_> {
+        fn body(&mut self, b: &mut Block) {
+            let mut used = Names::default();
+            walk_block(&mut used, b);
+            let mut map = HashMap::new();
+            let mut temps: Vec<String> = used
+                .0
+                .keys()
+                .filter(|n| readable(n).is_some())
+                .cloned()
+                .collect();
+            temps.sort();
+            let mut taken: HashSet<String> = used.0.into_keys().collect();
+            for t in temps {
+                // (only the name itself: `a2` for a cached `a` would mislead)
+                let n = readable(&t).expect("a temporary").to_string();
+                if !taken.contains(&n) && !self.top.contains_key(&n) && !(self.avoid)(&n) {
+                    taken.insert(n.clone());
+                    map.insert(t, n);
+                }
+            }
+            if !map.is_empty() {
+                Rename(&map).visit_block(b);
+            }
+        }
+    }
+    impl VisitMut for Bodies<'_> {
+        fn visit_stmt(&mut self, s: &mut Stmt) {
+            if let StmtKind::Function(f) = &mut s.kind {
+                self.body(&mut f.body);
+                return;
+            }
+            walk_stmt(self, s);
+        }
+        fn visit_member(&mut self, m: &mut ClassMember) {
+            match &mut m.kind {
+                MemberKind::Method { body, .. } | MemberKind::Constructor { body, .. } => {
+                    self.body(body)
+                }
+                MemberKind::Field { .. } => {}
+            }
+        }
+    }
+    let avoid = |n: &str| library(n) || masking.contains(n) || n.starts_with("u_");
+    let mut b = Bodies {
+        top: &top.0,
+        avoid: &avoid,
+    };
+    walk_program(&mut b, program);
 }
 
 /// Occurrences of every name: variables read or declared, parameters, functions, classes,

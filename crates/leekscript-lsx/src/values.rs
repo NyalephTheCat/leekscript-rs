@@ -102,7 +102,13 @@ pub fn run(program: &mut Program, source: &str) -> Vec<Error> {
         let StmtKind::Class(c) = &s.kind else {
             continue;
         };
-        if !is_value(c) {
+        // Two instance fields or more: a struct ([`crate::structs`], after this pass).
+        let instance_fields = c
+            .members
+            .iter()
+            .filter(|m| m.static_span.is_none() && matches!(m.kind, MemberKind::Field { .. }))
+            .count();
+        if !is_value(c) || instance_fields >= 2 {
             continue;
         }
         let span = c.name.span;
@@ -301,12 +307,33 @@ pub fn run(program: &mut Program, source: &str) -> Vec<Error> {
             }
         }
         let mut functions = Vec::new();
-        for (annotations, name, ret, params, body, mspan) in methods {
+        for (annotations, name, ret, mut params, body, mspan) in methods {
             let f = fresh(format!("{}_{}", v.name, name.name));
-            let mutates = changes[&name.name];
+            let single = matches!(
+                body.statements.as_slice(),
+                [Stmt {
+                    kind: StmtKind::Return(ReturnStmt {
+                        optional: false,
+                        value: Some(_)
+                    }),
+                    ..
+                }]
+            );
+            // An `@inline` method with a statement body is a block function
+            // ([`crate::blocks`]): untyped, its receiver the caller's variable (assigning the
+            // field updates it in place).
+            let block = !single && annotations.iter().any(|a| a.name.name == "inline");
+            let mutates = changes[&name.name] && !block;
             v.methods.insert(name.name.clone(), (f.clone(), mutates));
             let mut body = body;
             let mut ret = ret;
+            if block {
+                ret = None;
+                for p in &mut params {
+                    p.ty = None;
+                }
+                Bare(&field).visit_block(&mut body);
+            }
             if mutates {
                 if has_value_return(&body) {
                     errors.push(Error::new(
@@ -325,6 +352,7 @@ pub fn run(program: &mut Program, source: &str) -> Vec<Error> {
                 .into_iter()
                 .filter(|a| a.name.name != "operator")
                 .collect();
+            // (after `changing_body`: `f = e` became `return e`)
             let single = matches!(
                 body.statements.as_slice(),
                 [Stmt {
@@ -338,7 +366,7 @@ pub fn run(program: &mut Program, source: &str) -> Vec<Error> {
                 .iter()
                 .all(|p| p.default.is_none() && p.reference.is_none());
             let user_inline = annotations.iter().any(|a| a.name.name == "inline");
-            if single || user_inline {
+            if !block && (single || user_inline) {
                 // `@inline("value")`: expanded where it can be, the types kept where not.
                 annotations.retain(|a| a.name.name != "inline");
                 annotations.push(Annotation {
@@ -360,7 +388,7 @@ pub fn run(program: &mut Program, source: &str) -> Vec<Error> {
                 });
             }
             let mut all = vec![Param {
-                ty: Some(named(&v.name, name.span)),
+                ty: (!block).then(|| named(&v.name, name.span)),
                 reference: None,
                 name: Ident {
                     name: THIS.into(),
@@ -546,6 +574,22 @@ impl VisitMut for Subst<'_> {
                 }
                 _ => {}
             }
+        }
+        walk_expr(self, e);
+    }
+}
+
+/// `__lsxV.field` → `__lsxV` (a block method's receiver is the field's value itself).
+struct Bare<'a>(&'a str);
+
+impl VisitMut for Bare<'_> {
+    fn visit_expr(&mut self, e: &mut Expr) {
+        if let ExprKind::Member { object, name, .. } = &e.kind
+            && name.name == self.0
+            && matches!(&object.kind, ExprKind::Ident(n) if n == THIS)
+        {
+            e.kind = ExprKind::Ident(THIS.into());
+            return;
         }
         walk_expr(self, e);
     }

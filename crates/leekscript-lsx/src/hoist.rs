@@ -8,8 +8,10 @@
 //!   type (static types are kept);
 //! - `o.f` of a local `o` typed `C` or `C | null`, `f` a declared field that is not a
 //!   container: `var __lsxF<n>_o_f = o?.f` (null-safe: same cost, no early error);
-//! - `count(a)` (v5 `Array.count(a)`) of a local array: `var __lsxN<n>_a = count(a)`;
-//! - `a[i]` of a local array or map, `i` a local or a literal: `var __lsxI<n>_a = a[i]`.
+//! - `count(a)` (v5 `Array.count(a)`) of a local array: `var __lsxN<n>_count_a = count(a)`;
+//! - `a[i]` of a local array or map, `i` a local or a literal: `var __lsxI<n>_a_i = a[i]`;
+//! - `Lsx.T[i]` of a build-time table (never written: it changes only with `i`):
+//!   `var __lsxT<n>_T = Lsx.T[i]`.
 //!
 //! A value does not change while its locals are not assigned nor redeclared (nor reassigned
 //! through a closure capturing them, when user code runs), and:
@@ -21,6 +23,9 @@
 //!   of what may be a container: `b += x` appends to `b` in place) and no user code runs;
 //! - `a[i]`: no container content may change (any index write, mutators) and no user code
 //!   runs.
+//!
+//! (The output tidying names them after the part following the number where that name is free:
+//! `count_a`, `a_i`, `band_3`.)
 //!
 //! **Loops** — a value the loop does not change, read at least once per iteration for sure
 //! (not under a branch, `&&` `||` `??`, an inner loop, or after a `continue`/`break`/`return`)
@@ -224,6 +229,9 @@ enum Key {
     Count(String),
     /// `o[i]` of a local array (`false`) or map (`true`) `o`, `i` a local or a literal.
     Index(String, IndexKey, bool),
+    /// `Lsx.T[i]`: a build-time table ([`crate::autocomptime`]: never written), `i` a local
+    /// or a literal; a map when `true`.
+    Table(String, IndexKey, bool),
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -241,20 +249,22 @@ impl Key {
             Key::Field(o, _) | Key::Count(o) => vec![o],
             Key::Index(o, IndexKey::Local(i), _) => vec![o, i],
             Key::Index(o, ..) => vec![o],
+            Key::Table(_, IndexKey::Local(i), _) => vec![i],
+            Key::Table(..) => Vec::new(),
         }
     }
 
     /// Operations of one read.
     fn cost(&self) -> usize {
         match self {
-            Key::Index(_, _, true) => 2,
+            Key::Index(_, _, true) | Key::Table(_, _, true) => 2,
             _ => 1,
         }
     }
 
     /// A read may raise an error (out of bounds): it cannot run earlier than it would.
     fn may_fail(&self) -> bool {
-        matches!(self, Key::Index(_, _, false))
+        matches!(self, Key::Index(_, _, false) | Key::Table(_, _, false))
     }
 
     /// The name of the local holding the value.
@@ -262,8 +272,17 @@ impl Key {
         match self {
             Key::Own(f) => format!("__lsxF{n}_{f}"),
             Key::Field(o, f) => format!("__lsxF{n}_{o}_{f}"),
-            Key::Count(o) => format!("__lsxN{n}_{o}"),
-            Key::Index(o, ..) => format!("__lsxI{n}_{o}"),
+            Key::Count(o) => format!("__lsxN{n}_count_{o}"),
+            Key::Index(o, IndexKey::Local(i), _) => format!("__lsxI{n}_{o}_{i}"),
+            Key::Index(o, IndexKey::Int(i), _) => format!("__lsxI{n}_{o}_{}", i.unsigned_abs()),
+            Key::Index(o, IndexKey::Str(k), _) => {
+                let k: String = k
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                format!("__lsxI{n}_{o}_{k}")
+            }
+            Key::Table(t, ..) => format!("__lsxT{n}_{t}"),
         }
     }
 }
@@ -319,6 +338,7 @@ impl Facts {
             }
             Key::Count(_) => self.resized || self.calls_user,
             Key::Index(..) => self.contents || self.calls_user,
+            Key::Table(..) => false,
         }
     }
 }
@@ -422,6 +442,27 @@ impl<'a> Scan<'a> {
                     Type::Array(_) => Some(Key::Count(self.local(&args[0])?)),
                     _ => None,
                 }
+            }
+            ExprKind::Index {
+                target,
+                index,
+                optional: false,
+            } if let ExprKind::Member { object, name, .. } = &target.kind
+                && matches!(&object.kind, ExprKind::Ident(c) if c == crate::comptime::CLASS) =>
+            {
+                let map = matches!(
+                    self.a.types.get(&NodeId::of(&**target)),
+                    Some(Type::Map(..))
+                );
+                let i = match &index.kind {
+                    ExprKind::Number(NumberLit {
+                        value: NumberValue::Integer(i),
+                        ..
+                    }) => IndexKey::Int(*i),
+                    ExprKind::String(s) => IndexKey::Str(s.value.clone()),
+                    _ => IndexKey::Local(self.local(index)?),
+                };
+                Some(Key::Table(name.name.clone(), i, map))
             }
             ExprKind::Index {
                 target,

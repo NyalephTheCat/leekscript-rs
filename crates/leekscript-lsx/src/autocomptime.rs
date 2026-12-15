@@ -16,9 +16,14 @@
 //!   value: one operation instead of the computation (leekwars-bloom `docs/bench.md` Q6), and
 //!   the reads keep their static type (the optimiser folds the scalar ones where that is
 //!   safe). Values of at most [`MAX_ELEMENTS`] elements; a table is shared like the global.
-//! * `f(…)` with `f` pure and literal arguments: the call becomes a static final field holding
-//!   its result, of `f`'s declared return type, when that is a number, boolean, string or
-//!   `null` (a table would be shared by the calls, each of which made a new one).
+//!   A global left to run time stops the evaluation of later ones only when its value calls
+//!   something (that code could read them before their declarations ran).
+//! * `f(…)` with `f` pure and literal arguments (or build-time scalar globals): the call
+//!   becomes a static final field holding its result, of `f`'s declared return type, when
+//!   that is a number, boolean, string or `null`. An array result (each call made a new one; a
+//!   field is shared) only where nothing can change it: read through indexes down to a scalar
+//!   (`band(3)[u][i]`) or copied (`clone(band(3)[u])`). Equal tables share one field, named
+//!   after the call (`Lsx.band_3`).
 //!
 //! Not in strict mode (there a global or call's static type is inferred from its value).
 //!
@@ -336,8 +341,9 @@ pub fn run(program: &mut Program, source: &str, versions: &[Version]) -> (usize,
                     && (uses.mutates || uses.calls.iter().any(|c| mutating.contains(c))))
                 && !assigned.contains(&name);
             if !ok {
-                // Computed at run time: later globals may depend on it.
-                stop = true;
+                // Computed at run time: code it runs (a call) could read later globals before
+                // their declarations ran, as could later globals reading it.
+                stop |= uses.impure || !uses.calls.is_empty();
                 continue;
             }
             // Earlier evaluated globals are read through their fields.
@@ -393,6 +399,17 @@ pub fn run(program: &mut Program, source: &str, versions: &[Version]) -> (usize,
     let pure = pure_functions(&funcs, &HashSet::new());
     let mut calls = 0;
     if !pure.is_empty() {
+        let scalars: HashMap<String, Expr> = members
+            .iter()
+            .filter_map(|m| match &m.kind {
+                MemberKind::Field {
+                    name,
+                    init: Some(v),
+                    ..
+                } if scalar_literal(v) => Some((name.name.clone(), v.clone())),
+                _ => None,
+            })
+            .collect();
         let mut c = Calls {
             a: &a,
             pure: &pure,
@@ -400,6 +417,8 @@ pub fn run(program: &mut Program, source: &str, versions: &[Version]) -> (usize,
             decls: &decls,
             evaluate: &evaluate,
             members: &mut members,
+            scalars: &scalars,
+            reads: HashMap::new(),
             count: 0,
         };
         walk_program(&mut c, program);
@@ -576,13 +595,116 @@ struct Calls<'a, F: Fn(&Program, &Expr) -> Option<Expr>> {
     decls: &'a Program,
     evaluate: &'a F,
     members: &'a mut Vec<ClassMember>,
+    /// Build-time scalar globals (`Lsx.X`) and their values.
+    scalars: &'a HashMap<String, Expr>,
+    /// Calls whose result is only read: by how many indexes (`None`: copied whole).
+    reads: HashMap<NodeId, Option<usize>>,
     count: usize,
+}
+
+/// The call under `e`'s indexes, and their number.
+fn indexed(e: &Expr) -> (&Expr, usize) {
+    match &e.kind {
+        ExprKind::Index {
+            target,
+            optional: false,
+            ..
+        } => {
+            let (c, n) = indexed(target);
+            (c, n + 1)
+        }
+        ExprKind::Paren(x) => indexed(x),
+        _ => (e, 0),
+    }
+}
+
+/// Nesting depth of arrays in a literal (a scalar: 0); `None` for other containers.
+fn depth(e: &Expr) -> Option<usize> {
+    match &e.kind {
+        ExprKind::Array(xs) => xs
+            .iter()
+            .map(depth)
+            .try_fold(0, |m, d| d.map(|d| m.max(d)))
+            .map(|d| d + 1),
+        _ if scalar_literal(e) => Some(0),
+        _ => None,
+    }
+}
+
+impl<F: Fn(&Program, &Expr) -> Option<Expr>> Calls<'_, F> {
+    /// A field name for the table `f(args)`: `band_3`, `f_m1_x` (negative numbers `m`).
+    fn table_name(&self, f: &str, args: &[Expr]) -> String {
+        let mut n = f.to_string();
+        for a in args {
+            n.push('_');
+            match &a.kind {
+                ExprKind::Number(x) => {
+                    if x.negative {
+                        n.push('m');
+                    }
+                    n.push_str(&x.raw.replace(['-', '.'], "_"));
+                }
+                ExprKind::Bool(b) => n.push_str(if *b { "t" } else { "f" }),
+                _ => n.push('x'),
+            }
+        }
+        let n: String = n
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let taken = |c: &str| {
+            self.members
+                .iter()
+                .any(|m| matches!(&m.kind, MemberKind::Field { name, .. } if name.name == c))
+        };
+        (1..)
+            .map(|k| {
+                if k == 1 {
+                    n.clone()
+                } else {
+                    format!("{n}_{k}")
+                }
+            })
+            .find(|c| !taken(c))
+            .expect("a free name")
+    }
 }
 
 impl<F: Fn(&Program, &Expr) -> Option<Expr>> VisitMut for Calls<'_, F> {
     fn visit_expr(&mut self, e: &mut Expr) {
+        // Where a result is only read.
+        match &e.kind {
+            ExprKind::Index { .. } => {
+                let (c, n) = indexed(e);
+                if matches!(c.kind, ExprKind::Call { .. }) {
+                    let id = NodeId::of(c);
+                    self.reads.entry(id).or_insert(Some(n));
+                }
+            }
+            ExprKind::Call { callee, args }
+                if args.len() == 1
+                    && matches!(&callee.kind, ExprKind::Ident(f) if f == "clone")
+                    && matches!(
+                        self.a.bindings.get(&NodeId::of(&**callee)),
+                        Some(Binding::System(_))
+                    ) =>
+            {
+                let (c, _) = indexed(&args[0]);
+                if matches!(c.kind, ExprKind::Call { .. }) {
+                    self.reads.insert(NodeId::of(c), None);
+                }
+            }
+            _ => {}
+        }
+        let id = NodeId::of(&*e);
         walk_expr(self, e);
-        let ExprKind::Call { callee, args } = &e.kind else {
+        let ExprKind::Call { callee, args } = &mut e.kind else {
             return;
         };
         let ExprKind::Ident(f) = &callee.kind else {
@@ -593,20 +715,82 @@ impl<F: Fn(&Program, &Expr) -> Option<Expr>> VisitMut for Calls<'_, F> {
                 self.a.bindings.get(&NodeId::of(&**callee)),
                 Some(Binding::Function(_))
             )
-            || !args.iter().all(scalar_literal)
         {
             return;
         }
-        let ty = self.returns.get(f).cloned().flatten();
-        // Scalars only: a call makes a new array (or map, …) each time, a field is shared.
-        if let Some(v) = (self.evaluate)(self.decls, e).filter(scalar_literal) {
-            let name = Ident {
-                name: format!("__lsxC{}", self.members.len()),
-                span: e.span,
-            };
-            self.members.push(field(&name, ty, v, e.span));
-            *e = lsx_member(&name.name, e.span);
-            self.count += 1;
+        // Build-time scalar globals stand for their values.
+        for x in args.iter_mut() {
+            if let ExprKind::Member { object, name, .. } = &x.kind
+                && matches!(&object.kind, ExprKind::Ident(c) if c == CLASS)
+                && let Some(v) = self.scalars.get(&name.name)
+            {
+                *x = Expr {
+                    kind: v.kind.clone(),
+                    span: x.span,
+                };
+            }
         }
+        if !args.iter().all(scalar_literal) {
+            return;
+        }
+        let f = f.clone();
+        let args = args.clone();
+        let ty = self.returns.get(&f).cloned().flatten();
+        let Some(v) = (self.evaluate)(self.decls, e) else {
+            return;
+        };
+        let name = if scalar_literal(&v) {
+            let name = format!("__lsxC{}", self.members.len());
+            self.members.push(field(
+                &Ident {
+                    name: name.clone(),
+                    span: e.span,
+                },
+                ty,
+                v,
+                e.span,
+            ));
+            name
+        } else {
+            // A table: only where nothing can change it.
+            let read = match self.reads.get(&id) {
+                Some(None) => true,
+                Some(Some(n)) => depth(&v).is_some_and(|d| d <= *n),
+                None => false,
+            };
+            if !read {
+                return;
+            }
+            // (by text: the literals' spans differ)
+            let text =
+                |e: &Expr| crate::print::print_expr(e, &crate::print::PrintOptions::default()).ok();
+            let key = text(&v);
+            let same = self.members.iter().find_map(|m| match &m.kind {
+                MemberKind::Field {
+                    name,
+                    init: Some(x),
+                    ..
+                } if key.is_some() && text(x) == key => Some(name.name.clone()),
+                _ => None,
+            });
+            match same {
+                Some(n) => n,
+                None => {
+                    let name = self.table_name(&f, &args);
+                    self.members.push(field(
+                        &Ident {
+                            name: name.clone(),
+                            span: e.span,
+                        },
+                        ty,
+                        v,
+                        e.span,
+                    ));
+                    name
+                }
+            }
+        };
+        *e = lsx_member(&name, e.span);
+        self.count += 1;
     }
 }
