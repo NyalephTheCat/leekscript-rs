@@ -286,6 +286,9 @@ impl Parser<'_> {
                 });
                 Ok(())
             }
+            TokenKind::LBracket if self.lsx && self.destructure_ahead().is_some() => {
+                self.parse_destructure_assign()
+            }
             TokenKind::Keyword(kw) => match kw {
                 Keyword::Var => self.parse_var(Vec::new(), None),
                 Keyword::Global => self.parse_global(Vec::new()),
@@ -392,6 +395,17 @@ impl Parser<'_> {
         };
         let mut items = Vec::new();
         loop {
+            if self.lsx
+                && matches!(kind, DeclKind::Var(_))
+                && self.cur().kind == TokenKind::LBracket
+            {
+                items.extend(self.parse_destructure_items()?);
+                if self.cur().kind == TokenKind::Comma {
+                    self.bump();
+                    continue;
+                }
+                break;
+            }
             let name = self.cur().clone();
             if name.kind != TokenKind::Ident {
                 return Err(if is_lexer_keyword(&name.text) {
@@ -444,6 +458,198 @@ impl Parser<'_> {
                 kind,
                 items,
             }),
+            span,
+        });
+        Ok(())
+    }
+
+    // -- lsx destructuring ----------------------------------------------------------------------
+
+    /// lsx: `[a, _, c]` at the current position (names or `_`), followed by `=` (not `==`):
+    /// the position after `]`.
+    pub(crate) fn destructure_ahead(&self) -> Option<usize> {
+        let mut i = self.pos;
+        if self.tok(i).kind != TokenKind::LBracket {
+            return None;
+        }
+        i += 1;
+        loop {
+            if self.tok(i).kind != TokenKind::Ident {
+                return None;
+            }
+            i += 1;
+            match self.tok(i).kind {
+                TokenKind::Comma => i += 1,
+                TokenKind::RBracket => break,
+                _ => return None,
+            }
+        }
+        self.tok(i + 1).is_op("=").then_some(i + 1)
+    }
+
+    /// `[a, _, c]` (current token `[`): the names, `None` for `_`.
+    fn destructure_names(&mut self) -> PResult<Vec<Option<Ident>>> {
+        let open = self.bump().span;
+        let mut names = Vec::new();
+        loop {
+            let t = self.cur().clone();
+            if t.kind != TokenKind::Ident {
+                return Err(self.fatal(ErrorCode::VarNameExpected, t.span));
+            }
+            self.bump();
+            names.push((t.text != "_").then(|| Ident {
+                name: t.text.clone(),
+                span: t.span,
+            }));
+            match self.cur().kind {
+                TokenKind::Comma => {
+                    self.bump();
+                }
+                TokenKind::RBracket => {
+                    self.bump();
+                    break;
+                }
+                _ => {
+                    let span = self.cur().span;
+                    return Err(self.fatal(ErrorCode::ClosingSquareBracketExpected, span));
+                }
+            }
+        }
+        if names.iter().all(Option::is_none) {
+            self.error(ErrorCode::VarNameExpected, open);
+        }
+        Ok(names)
+    }
+
+    fn fresh_destructure(&mut self) -> String {
+        self.destructures += 1;
+        format!("__lsxD{}", self.destructures)
+    }
+
+    /// lsx `var [a, _, c] = e`: the declaration's items. An array literal of as many values,
+    /// none naming a declared variable (and those skipped quiet), gives `a = x, c = z`;
+    /// otherwise a temporary holds `e`:
+    /// `__lsxD1 = e, a = __lsxD1[0], c = __lsxD1[2]`.
+    fn parse_destructure_items(&mut self) -> PResult<Vec<VarItem>> {
+        let start = self.cur().span;
+        let names = self.destructure_names()?;
+        if !self.cur().is_op("=") {
+            let span = self.cur().span;
+            return Err(self.fatal(ErrorCode::ValueExpected, span));
+        }
+        self.bump();
+        let value = self.read_expr(ExprFlags {
+            statement: true,
+            ..ExprFlags::default()
+        })?;
+        let span = self.span_from(start);
+        for n in names.iter().flatten() {
+            if self.in_main_block() {
+                self.main_vars.insert(n.name.clone());
+            }
+        }
+        // Values skipped by `_` are dropped: only when they cannot do anything.
+        let quiet = |v: &Expr| {
+            matches!(
+                v.kind,
+                ExprKind::Number(_)
+                    | ExprKind::String(_)
+                    | ExprKind::Bool(_)
+                    | ExprKind::Null
+                    | ExprKind::Ident(_)
+            )
+        };
+        if let ExprKind::Array(values) = &value.kind
+            && values.len() == names.len()
+            && !values.iter().any(|v| mentions(v, &names))
+            && values
+                .iter()
+                .zip(&names)
+                .all(|(v, n)| n.is_some() || quiet(v))
+        {
+            return Ok(names
+                .into_iter()
+                .zip(values.clone())
+                .filter_map(|(n, v)| {
+                    n.map(|name| VarItem {
+                        name,
+                        init: Some(v),
+                        span,
+                    })
+                })
+                .collect());
+        }
+        let temp = self.fresh_destructure();
+        let mut items = vec![VarItem {
+            name: Ident {
+                name: temp.clone(),
+                span,
+            },
+            init: Some(value),
+            span,
+        }];
+        for (i, n) in names.into_iter().enumerate() {
+            if let Some(name) = n {
+                items.push(VarItem {
+                    init: Some(index_of(&temp, i, name.span)),
+                    name,
+                    span,
+                });
+            }
+        }
+        Ok(items)
+    }
+
+    /// lsx `[a, b] = e;`: a scope block `{ var __lsxD1 = e; a = __lsxD1[0]; b = __lsxD1[1]; }`.
+    fn parse_destructure_assign(&mut self) -> PResult<()> {
+        let start = self.cur().span;
+        self.check_reachable(start);
+        let names = self.destructure_names()?;
+        self.bump();
+        let value = self.read_expr(ExprFlags {
+            statement: true,
+            ..ExprFlags::default()
+        })?;
+        self.eat_semi();
+        let span = self.span_from(start);
+        let temp = self.fresh_destructure();
+        let mut statements = vec![Stmt {
+            kind: StmtKind::Var(VarDecl {
+                annotations: Vec::new(),
+                kind: DeclKind::Var(span),
+                items: vec![VarItem {
+                    name: Ident {
+                        name: temp.clone(),
+                        span,
+                    },
+                    init: Some(value),
+                    span,
+                }],
+            }),
+            span,
+        }];
+        for (i, n) in names.into_iter().enumerate() {
+            let Some(name) = n else {
+                continue;
+            };
+            statements.push(Stmt {
+                kind: StmtKind::Expr(Expr {
+                    kind: ExprKind::Binary {
+                        op: BinaryOp::Assign,
+                        op_span: span,
+                        left: Box::new(Expr {
+                            kind: ExprKind::Ident(name.name),
+                            span: name.span,
+                        }),
+                        right: Box::new(index_of(&temp, i, name.span)),
+                    },
+                    span,
+                }),
+                span,
+            });
+        }
+        self.push_stmt(Stmt {
+            kind: StmtKind::Block(Block { statements, span }),
             span,
         });
         Ok(())
@@ -2188,6 +2394,38 @@ pub(crate) fn arrow_table(toks: &[Token]) -> Vec<bool> {
     }
     table.truncate(n.max(1));
     table
+}
+
+/// `temp[i]`.
+fn index_of(temp: &str, i: usize, span: Span) -> Expr {
+    Expr {
+        kind: ExprKind::Index {
+            target: Box::new(Expr {
+                kind: ExprKind::Ident(temp.to_string()),
+                span,
+            }),
+            index: Box::new(Expr {
+                kind: ExprKind::Number(NumberLit {
+                    raw: i.to_string(),
+                    negative: false,
+                    value: NumberValue::Integer(i as i64),
+                }),
+                span,
+            }),
+            optional: false,
+        },
+        span,
+    }
+}
+
+/// Whether `e` mentions one of `names` (any identifier token of that name in its range is
+/// enough: conservative).
+fn mentions(e: &Expr, names: &[Option<Ident>]) -> bool {
+    let text = format!("{e:?}");
+    names
+        .iter()
+        .flatten()
+        .any(|n| text.contains(&format!("Ident(\"{}\")", n.name)))
 }
 
 #[cfg(test)]

@@ -50,6 +50,7 @@ rewrote. A source map (`<stem>.vN.map.json`: output line → file and line) goes
 | `import { a, b as c } from "m"`, `import * as M from "m"`, `export …` | modules bundled into one file, each once: names a module does not export stay its own (renamed `m_name` when another file declares the name), `M.a` becomes the bundled name, a module's top-level `var` becomes a `global` (module state, set once) |
 | `@define global NAME = literal` | the literal at every read; `-D` overrides it; `if (NAME)` folds away |
 | `@cfg("feature") function …` | kept only when the build enables `feature` |
+| `var [a, _, c] = e`, `[a, b] = e` | destructuring: a temporary and its elements (`var a = x, c = z` for an array literal); `[a, b] = [b, a]` swaps |
 | `@debug function …`, `assert(c[, message])` | kept only in debug builds (`--debug`): `@debug` declarations (and statements calling `@debug` functions), checks as `if (!(c)) debugE("Assertion failed: …")`; release builds drop them, arguments not evaluated |
 | `@comptime global T = f()` | evaluated at build time; a table becomes a `static final` field (1 operation to initialise, 0 to read) |
 | `@comptime function f()` | build time only; a call with literal arguments (after `@define`, unrolling and folding) is replaced by its result |
@@ -78,6 +79,7 @@ conformance cases: same results, fewer operations).
 | switches | `return`/`x =`/`var x =` a `match` with integer or string literal patterns → `switch` (constant-time dispatch: 2-3 operations against 1 per pattern) |
 | tree shaking | functions, classes, globals and methods nothing reachable names removed (the host's `beforeFight`/`afterFight` kept; methods kept when the program lists them), and locals never used whose declaration has no effect |
 | single-instance classes | a class whose only instance is `global G = new C(…)`, used only through `G.x`/`G.m()` and `this.x`/`this.m()`, gets static fields and methods (a field access and an `o.m()` call each cost 1 more than their static forms) |
+| tuple returns | a function returning `[x, y]` (every `return`) only to destructurings returns `x` and leaves `y` in a global: 11 operations per call against 17 |
 | arrays split | a local or global array literal used only as `a[0]`, `a[1]`, … (literal indexes, as in an unrolled loop) becomes one variable per element (an element access costs 1 more than a variable). Not in strict mode; `+=`, `++` on an element only when it is a number or boolean |
 | constants | locals initialised with a literal and never written, and `static final` scalars, replaced by their literal where an operator, condition or index reads them; arithmetic, bit operations and string concatenation on literals computed (`y * 2 + 1` costs 3, a literal 0) |
 

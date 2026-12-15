@@ -440,6 +440,14 @@ impl Parser<'_> {
                 if flags.interval && !self.interval_index_follows(self.pos) {
                     return Ok(Step::End);
                 }
+                // lsx: `[a, b] = …` on a new line starts a destructuring assignment.
+                if self.lsx
+                    && self.pos > 0
+                    && self.newline_between(self.pos - 1, self.pos)
+                    && self.destructure_ahead().is_some()
+                {
+                    return Ok(Step::End);
+                }
                 self.read_index(tree, false)?;
                 Ok(Step::Operator)
             }

@@ -49,6 +49,7 @@ pub mod scalars;
 pub mod shake;
 pub mod singleton;
 pub mod specialise;
+pub mod tuples;
 pub mod unroll;
 pub mod visit;
 

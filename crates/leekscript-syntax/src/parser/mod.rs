@@ -107,6 +107,8 @@ pub(crate) struct Parser<'s> {
     pub(crate) arrow_memo: Option<Vec<bool>>,
     /// lsx sources (see [`crate::ParseOptions::lsx`]).
     pub(crate) lsx: bool,
+    /// lsx destructuring temporaries made so far.
+    pub(crate) destructures: usize,
 }
 
 impl<'s> Parser<'s> {
@@ -136,6 +138,7 @@ impl<'s> Parser<'s> {
             includes: None,
             arrow_memo: None,
             lsx: false,
+            destructures: 0,
         }
     }
 

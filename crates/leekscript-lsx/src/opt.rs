@@ -68,6 +68,8 @@ pub struct Stats {
     pub singletons: usize,
     /// Arrays split into variables ([`crate::scalars`]).
     pub scalars: usize,
+    /// Functions returning tuples through globals ([`crate::tuples`]).
+    pub tuples: usize,
 }
 
 /// Optimises `program` (the text its spans index is `source`) for `version`, run in
@@ -110,6 +112,8 @@ pub fn optimize(program: &mut Program, source: &str, version: Version, strict: b
         let mut ap = Apply { plan: p.plan };
         walk_program(&mut ap, program);
     }
+    // Tuple returns: after inlining (an inlined tuple is an array literal, split below).
+    stats.tuples = crate::tuples::run(program);
     // Inlining has exposed constant arguments.
     stats.folded = crate::fold::run(program);
     // Arrays indexed by literals only (unrolled loops) become variables, then fold again.

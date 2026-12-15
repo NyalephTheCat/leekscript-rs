@@ -1890,3 +1890,79 @@ return r
         c.errors
     );
 }
+
+#[test]
+fn destructuring_and_tuple_returns() {
+    let src = r#"
+function minmax(a) {
+	var lo = a[0]
+	var hi = a[0]
+	for (var x in a) { if (x < lo) lo = x; if (x > hi) hi = x }
+	return [lo, hi]
+}
+var [lo, hi] = minmax([5, 3, 9, 1])
+var [p, q] = [1, 2]
+[p, q] = [q, p]
+var [_, second, third] = [10, 20, 30]
+var s = 0
+for (var i = 0; i < 20; i++) {
+	var [l, h] = minmax([i, 2 * i, i - 3])
+	s += h - l
+}
+return [lo, hi, p, q, second, third, s]
+"#;
+    let expected = "[1, 9, 2, 1, 20, 30, 250]";
+    let plain = runs_to(
+        &[("main.lsx", src)],
+        &CompileOptions {
+            optimize: false,
+            ..CompileOptions::default()
+        },
+        expected,
+    );
+    let c = runs_to(&[("main.lsx", src)], &CompileOptions::default(), expected);
+    for (o, p) in c.outputs.iter().zip(&plain.outputs) {
+        let t = &o.text;
+        assert_eq!(o.stats.tuples, 1, "{t}");
+        assert!(
+            t.contains("__lsxR1 = hi;")
+                && t.contains("var l = minmax([i, 2 * i, i - 3]), h = __lsxR1;"),
+            "{t}"
+        );
+        let ops = |t: &str| {
+            run(
+                t,
+                &RunOptions {
+                    version: o.version,
+                    ..RunOptions::default()
+                },
+            )
+            .ops
+        };
+        assert!(ops(t) < ops(&p.text), "{t}");
+    }
+    // Skipped values and effects keep their order.
+    let src = r#"
+global calls = []
+function note(x) { push(calls, x); return x }
+function pair(a) { if (a > 5) return [note(a), note(-a)]; return [a, a * 2] }
+function trio(a) { return [a, a + 1, a + 2] }
+var x = 0
+var y = 0
+[x, y] = pair(7)
+var [u, _, w] = trio(1)
+var [m, n] = pair(2)
+var [_, z] = pair(9)
+return [x, y, u, w, m, n, z, calls]
+"#;
+    for optimize in [false, true] {
+        runs_to(
+            &[("main.lsx", src)],
+            &CompileOptions {
+                optimize,
+                ..CompileOptions::default()
+            },
+            "[7, -7, 1, 3, 2, 4, -9, [7, -7, 9, -9]]",
+        );
+    }
+}
