@@ -36,6 +36,7 @@ pub mod define;
 pub mod derive;
 pub mod dispatch;
 pub mod enums;
+pub mod extensions;
 pub mod fold;
 pub mod hoist;
 pub mod inline;

@@ -51,6 +51,7 @@ rewrote. A source map (`<stem>.vN.map.json`: output line → file and line) goes
 | `@define global NAME = literal` | the literal at every read; `-D` overrides it; `if (NAME)` folds away |
 | `@cfg("feature") function …` | kept only when the build enables `feature` |
 | `var [a, _, c] = e`, `[a, b] = e` | destructuring: a temporary and its elements (`var a = x, c = z` for an array literal); `[a, b] = [b, a]` swaps |
+| `@extension function sum(Array a)` | also called `xs.sum()` (→ `sum(xs)`, chains too); no class of the program may have a method of that name |
 | `@debug function …`, `assert(c[, message])` | kept only in debug builds (`--debug`): `@debug` declarations (and statements calling `@debug` functions), checks as `if (!(c)) debugE("Assertion failed: …")`; release builds drop them, arguments not evaluated |
 | `@comptime global T = f()` | evaluated at build time; a table becomes a `static final` field (1 operation to initialise, 0 to read) |
 | `@comptime function f()` | build time only; a call with literal arguments (after `@define`, unrolling and folding) is replaced by its result |

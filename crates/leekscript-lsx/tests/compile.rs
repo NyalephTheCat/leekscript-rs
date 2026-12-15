@@ -2007,3 +2007,41 @@ return [Perm.R, Perm.W, Perm.X, Perm.RW, p, can, turn(Dir.W), (p & Perm.RW) == P
         c.errors
     );
 }
+
+#[test]
+fn extension_methods() {
+    let src = r#"
+@extension function sum(Array a) { var s = 0; for (var x in a) s += x; return s }
+@extension function where(Array a, f) { var r = []; for (var x in a) if (f(x)) push(r, x); return r }
+@extension @inline function twice(n) { return n * 2 }
+var xs = [1, 2, 3, 4, 5, 6]
+return [xs.sum(), xs.where((x) => x % 2 == 0).sum(), (7).twice(), xs.where((x) => x > 3).sum().twice()]
+"#;
+    for optimize in [false, true] {
+        let c = runs_to(
+            &[("main.lsx", src)],
+            &CompileOptions {
+                optimize,
+                ..CompileOptions::default()
+            },
+            "[21, 12, 14, 30]",
+        );
+        assert!(
+            c.outputs[0].text.contains("sum(where(xs, "),
+            "{}",
+            c.outputs[0].text
+        );
+    }
+    let c = build(
+        &[(
+            "main.lsx",
+            "@extension function size(a) { return count(a) }\nclass B { size() { return 0 } }\nreturn [1].size()",
+        )],
+        &CompileOptions::default(),
+    );
+    assert!(
+        c.errors[0].message.contains("B.size has the same name"),
+        "{:?}",
+        c.errors
+    );
+}

@@ -58,11 +58,7 @@ pub fn front(program: &mut Program) -> Vec<Error> {
             continue;
         };
         if flags {
-            for (bit, k) in list
-                .iter_mut()
-                .filter(|k| k.value.is_none())
-                .enumerate()
-            {
+            for (bit, k) in list.iter_mut().filter(|k| k.value.is_none()).enumerate() {
                 if bit >= MAX_FLAGS {
                     errors.push(Error::new(
                         format!("@flags enum {}: more than {MAX_FLAGS} bits", c.name.name),

@@ -32,7 +32,16 @@ const ANNOTATIONS: &[&str] = &[
 /// lsx annotations (compile-time meaning, crate `leekscript-lsx`): known, with literal
 /// arguments, in every version when parsing lsx.
 pub(crate) const LSX_ANNOTATIONS: &[&str] = &[
-    "inline", "comptime", "define", "cfg", "record", "derive", "memo", "debug", "flags",
+    "inline",
+    "comptime",
+    "define",
+    "cfg",
+    "record",
+    "derive",
+    "memo",
+    "debug",
+    "flags",
+    "extension",
 ];
 /// v5 test-framework annotations.
 const TEST_ANNOTATIONS: &[&str] = &["test", "skip", "fails", "before", "after", "bench"];
