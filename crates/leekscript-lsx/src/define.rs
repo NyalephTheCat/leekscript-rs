@@ -661,8 +661,9 @@ pub(crate) fn fold_statements(stmts: &mut Vec<Stmt>) {
     let mut out: Vec<Stmt> = Vec::with_capacity(stmts.len());
     for s in stmts.drain(..) {
         // A spliced branch ending the block: what follows is unreachable (and refused after
-        // `return`, `break` or `continue`).
-        if out.last().is_some_and(|l| {
+        // `return`, `break` or `continue`), except the declarations (hoisted: functions,
+        // classes, enums — the lsx prelude's follow the root's code).
+        if out.iter().any(|l| {
             matches!(
                 l.kind,
                 StmtKind::Return(ReturnStmt {
@@ -672,7 +673,10 @@ pub(crate) fn fold_statements(stmts: &mut Vec<Stmt>) {
                     | StmtKind::Continue
             )
         }) {
-            break;
+            if matches!(s.kind, StmtKind::Function(_) | StmtKind::Class(_)) {
+                out.push(s);
+            }
+            continue;
         }
         match s.kind {
             StmtKind::If(i) => match lit(&i.cond) {

@@ -15,7 +15,7 @@ use leekscript_syntax::{IncludeResolver, ParseOptions, SourceMap, Version, parse
 use crate::print::{PrintOptions, print_program};
 use crate::visit::{VisitMut, walk_block, walk_member, walk_program, walk_stmt};
 use crate::{
-    comprehensions, comptime, define, derive, dispatch, enums, extensions, generics, inline,
+    adts, comprehensions, comptime, define, derive, dispatch, enums, extensions, generics, inline,
     interfaces, lower, memo, modules, operators, opt, specialise, unroll,
 };
 
@@ -176,7 +176,20 @@ pub fn front(
         lsx: true,
         ..ParseOptions::new(options.source)
     };
-    let parsed = parse_with_includes(root_name, root, &parse_options, resolver);
+    // The prelude (Option, Result) is served to `include("lsx:prelude")`, added at the end of
+    // the root when some file names its types or variants.
+    let mut with_prelude = |from: &str, path: &str| {
+        if path == adts::PRELUDE_NAME {
+            Some((adts::PRELUDE_NAME.to_string(), adts::PRELUDE.to_string()))
+        } else {
+            resolver.resolve(from, path)
+        }
+    };
+    let mut parsed = parse_with_includes(root_name, root, &parse_options, &mut with_prelude);
+    if adts::uses_prelude(parsed.sources.text()) {
+        let root = format!("{root}\ninclude(\"{}\")\n", adts::PRELUDE_NAME);
+        parsed = parse_with_includes(root_name, &root, &parse_options, &mut with_prelude);
+    }
     let sources = parsed.sources;
     let diagnostics = parsed.parsed.diagnostics;
     let mut program = parsed.parsed.program;
@@ -198,6 +211,9 @@ pub fn front(
     errors.extend(modules::run(&mut program, &sources));
     if errors.is_empty() {
         errors.extend(define::run(&mut program, options));
+    }
+    if errors.is_empty() {
+        errors.extend(adts::run(&mut program, sources.text()));
     }
     if errors.is_empty() {
         errors.extend(enums::front(&mut program));

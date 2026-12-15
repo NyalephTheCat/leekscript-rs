@@ -2272,3 +2272,65 @@ return [n, f(10), nested, [x for x in xs if x > 1 if x < 4] |> count]
         );
     }
 }
+
+#[test]
+fn payload_enums_option_result() {
+    let src = r#"
+enum Shape {
+	Circle(r), Rect(w, h), Empty
+
+	real area() { return match (this) { Circle(r) -> 3 * r * r, Rect(w, h) -> w * h, Empty -> 0 } }
+	string name() { return match (this) { Circle(_) -> "circle", Rect(_, _) -> "rect", _ -> "empty" } }
+}
+function find(Array xs, integer x) -> Option {
+	for (var i in xs) if (i == x) return Some(i * 10)
+	return None
+}
+function parse(string s) -> Result {
+	if (s == "") return Err("empty")
+	return Ok(length(s))
+}
+var shapes = [Circle(2), Rect(3, 4), Empty]
+var total = 0
+for (Shape s in shapes) total += s.area()
+var hit = find([1, 2, 3], 2)
+var miss = find([1, 2, 3], 7)
+Option o = Some(5)
+var r = parse("abc")
+var bad = parse("")
+var described = match (find([4], 4)) { Some(v) -> "found " + v, None -> "nothing" }
+return [total, Shape.Empty.name(), hit.unwrapOr(-1), miss.unwrapOr(-1), miss.isNone(), o.map((x) => x + 1).unwrapOr(0),
+	r.unwrapOr(0), bad.isErr(), bad.unwrapErr(), r.map((n) => n * 2).ok().unwrapOr(0), described, hit.okOr("none").isOk()]
+"#;
+    for optimize in [false, true] {
+        let c = runs_to(
+            &[("main.lsx", src)],
+            &CompileOptions {
+                optimize,
+                ..CompileOptions::default()
+            },
+            r#"[24.0, "empty", 20, -1, true, 6, 3, true, "empty", 6, "found 40", true]"#,
+        );
+        let t = &c.outputs[0].text;
+        assert!(
+            t.contains("[1, 3, 4]") && !t.contains("Option_expect") && !t.contains("enum "),
+            "{t}"
+        );
+    }
+    let errors = |src: &str| {
+        build(&[("main.lsx", src)], &CompileOptions::default())
+            .errors
+            .into_iter()
+            .map(|e| e.message)
+            .collect::<Vec<_>>()
+    };
+    let e = errors("enum S { A(x), B }\nvar s = A(1)\nreturn match (s) { A(v) -> v }");
+    assert!(e[0].contains("misses B"), "{e:?}");
+    let e = errors("function f(x) { return x.unwrapOr(0) }\nreturn f(Some(1))");
+    assert!(
+        e[0].contains("the type of this value is not known"),
+        "{e:?}"
+    );
+    let e = errors("var o = Some(null)\nreturn o");
+    assert!(e[0].contains("cannot hold null"), "{e:?}");
+}

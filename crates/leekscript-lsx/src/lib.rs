@@ -28,6 +28,7 @@
 //!
 //! Design: leekwars-dev `docs/design/bloom.md` §3.
 
+pub mod adts;
 pub mod compile;
 pub mod comprehensions;
 pub mod comptime;

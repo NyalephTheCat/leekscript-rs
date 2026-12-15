@@ -458,6 +458,8 @@ pub struct EnumConstant {
     pub name: Ident,
     /// Written value (an integer or string literal; checked by the analysis).
     pub value: Option<Expr>,
+    /// lsx payload variant `Circle(r)`: its fields.
+    pub fields: Option<Vec<Ident>>,
     /// Range of the constant.
     pub span: Span,
 }

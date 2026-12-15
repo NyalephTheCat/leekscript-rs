@@ -534,6 +534,16 @@ impl Printer {
                         self.w(", ");
                     }
                     self.w(&k.name.name);
+                    if let Some(fs) = &k.fields {
+                        self.w("(");
+                        for (j, f) in fs.iter().enumerate() {
+                            if j > 0 {
+                                self.w(", ");
+                            }
+                            self.w(&f.name);
+                        }
+                        self.w(")");
+                    }
                     if let Some(v) = &k.value {
                         self.w(" = ");
                         self.expr(v, MIN, true)?;

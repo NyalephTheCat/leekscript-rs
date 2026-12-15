@@ -1167,7 +1167,30 @@ impl Parser<'_> {
                 break;
             }
             self.bump();
-            let value = if self.cur().is_op("=") {
+            let fields = if self.lsx && self.cur().kind == TokenKind::LParen {
+                // lsx payload variant `Circle(r, …)`.
+                self.bump();
+                let mut fields = Vec::new();
+                while self.cur().kind == TokenKind::Ident {
+                    let f = self.bump();
+                    fields.push(Ident {
+                        name: f.text,
+                        span: f.span,
+                    });
+                    if self.cur().kind == TokenKind::Comma {
+                        self.bump();
+                    }
+                }
+                if self.cur().kind != TokenKind::RParen {
+                    let span = self.cur().span;
+                    return Err(self.fatal(ErrorCode::ClosingParenthesisExpected, span));
+                }
+                self.bump();
+                Some(fields)
+            } else {
+                None
+            };
+            let value = if fields.is_none() && self.cur().is_op("=") {
                 self.bump();
                 Some(self.read_expr(ExprFlags::default())?)
             } else {
@@ -1179,6 +1202,7 @@ impl Parser<'_> {
                     span: t.span,
                 },
                 value,
+                fields,
                 span: self.span_from(t.span),
             });
             match self.cur().kind {
@@ -1241,6 +1265,17 @@ impl Parser<'_> {
             return false;
         }
         let n = self.peek(1);
+        if self.lsx && n.kind == TokenKind::LParen {
+            // lsx `Circle(r)` (a variant) vs `area() {` (a method): what follows the `)`.
+            let mut i = self.pos + 2;
+            while !matches!(self.tok(i).kind, TokenKind::RParen | TokenKind::Eof) {
+                i += 1;
+            }
+            let after = self.tok(i + 1);
+            return after.kind != TokenKind::LBrace
+                && !after.is_op("->")
+                && after.kind != TokenKind::Arrow;
+        }
         matches!(
             n.kind,
             TokenKind::Comma | TokenKind::Semi | TokenKind::RBrace | TokenKind::Eof
@@ -2064,13 +2099,19 @@ impl Parser<'_> {
             raw: path_tok.text,
         };
         let span = self.span_from(start);
-        self.add_simple(Stmt {
+        let stmt = Stmt {
             kind: StmtKind::Include(IncludeStmt {
                 path,
                 path_span: path_tok.span,
             }),
             span,
-        });
+        };
+        if self.lsx {
+            // lsx: an include brings declarations, allowed after a `return` (the prelude's).
+            self.push_decl(stmt);
+        } else {
+            self.add_simple(stmt);
+        }
         // Spec §7.9 rule 2: the included file's top-level statements follow, once per program.
         let target = self
             .includes

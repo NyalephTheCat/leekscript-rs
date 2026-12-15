@@ -1,0 +1,48 @@
+// The lsx prelude: Option and Result (included when a program names them).
+// Option is null-based: Some(x) is x, None is null (an Option cannot hold null).
+// Result is a tagged array: Ok(v) is [0, v], Err(e) is [1, e].
+
+enum Option {
+	Some(value), None
+
+	@inline isSome() { return this != None }
+	@inline isNone() { return this == None }
+	@inline unwrapOr(d) { return match (this) { Some(v) -> v, None -> d } }
+	@inline unwrapOrElse(f) { return match (this) { Some(v) -> v, None -> f() } }
+	unwrap() {
+		if (this == None) debugE("Option.unwrap() on None")
+		return match (this) { Some(v) -> v, None -> null }
+	}
+	expect(message) {
+		if (this == None) debugE(message)
+		return match (this) { Some(v) -> v, None -> null }
+	}
+	Option map(f) { return match (this) { Some(v) -> Some(f(v)), None -> None } }
+	Option andThen(f) { return match (this) { Some(v) -> f(v), None -> None } }
+	Option filter(p) { return match (this) { Some(v) -> p(v) ? Some(v) : None, None -> None } }
+	Option orElse(f) { return match (this) { Some(v) -> Some(v), None -> f() } }
+	Result okOr(error) { return match (this) { Some(v) -> Ok(v), None -> Err(error) } }
+}
+
+enum Result {
+	Ok(value), Err(error)
+
+	@inline isOk() { return match (this) { Ok(_) -> true, Err(_) -> false } }
+	@inline isErr() { return match (this) { Ok(_) -> false, Err(_) -> true } }
+	@inline unwrapOr(d) { return match (this) { Ok(v) -> v, Err(_) -> d } }
+	unwrapOrElse(f) { return match (this) { Ok(v) -> v, Err(e) -> f(e) } }
+	unwrap() {
+		if (this.isErr()) debugE("Result.unwrap() on Err: " + this.unwrapErr())
+		return match (this) { Ok(v) -> v, Err(_) -> null }
+	}
+	expect(message) {
+		if (this.isErr()) debugE(message)
+		return match (this) { Ok(v) -> v, Err(_) -> null }
+	}
+	unwrapErr() { return match (this) { Ok(_) -> null, Err(e) -> e } }
+	Result map(f) { return match (this) { Ok(v) -> Ok(f(v)), Err(e) -> Err(e) } }
+	Result mapErr(f) { return match (this) { Ok(v) -> Ok(v), Err(e) -> Err(f(e)) } }
+	Result andThen(f) { return match (this) { Ok(v) -> f(v), Err(e) -> Err(e) } }
+	Option ok() { return match (this) { Ok(v) -> Some(v), Err(_) -> None } }
+	Option err() { return match (this) { Ok(_) -> None, Err(e) -> Some(e) } }
+}
