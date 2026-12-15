@@ -1,0 +1,403 @@
+//! Build variants: `@define` constants, `@cfg` declarations, and the folding that removes
+//! the code they disable.
+//!
+//! * `@define global NAME = literal` declares a compile-time constant: the declaration is
+//!   removed and every read of `NAME` becomes the literal. A build overrides the value
+//!   ([`crate::CompileOptions::defines`]). Assigning it is an error.
+//! * `@cfg("feature")` before a declaration (function, class, global, variable) keeps it only
+//!   when the build enables `feature` ([`crate::CompileOptions::features`]).
+//! * Folding: `!`, `&&`, `||`, `==`, `!=` on boolean, integer and string literals, ternaries
+//!   and `if`/`else` on a literal condition are reduced, so `if (DEBUG) log(…)` disappears
+//!   from a build where `DEBUG` is `false`.
+//!
+//! A local variable or parameter named like a `@define` constant would be replaced too:
+//! constants are meant to be named in capitals, apart from local names.
+
+use std::collections::HashMap;
+
+use leekscript_syntax::ast::*;
+use leekscript_syntax::span::Span;
+use leekscript_syntax::{ParseOptions, Version, parse};
+
+use crate::compile::{CompileOptions, Error};
+use crate::visit::{VisitMut, walk_block, walk_body, walk_expr, walk_program, walk_stmt};
+
+/// Runs the pass on `program`.
+pub fn run(program: &mut Program, options: &CompileOptions) -> Vec<Error> {
+    let mut errors = Vec::new();
+    // `@cfg`.
+    let mut cfg = Cfg {
+        features: &options.features,
+        errors: &mut errors,
+    };
+    cfg.filter(&mut program.statements);
+    walk_program(&mut cfg, program);
+    // `@define`.
+    let mut values: HashMap<String, Expr> = HashMap::new();
+    program.statements.retain(|s| {
+        let StmtKind::Global(g) = &s.kind else {
+            return true;
+        };
+        if !g.annotations.iter().any(|a| a.name.name == "define") {
+            return true;
+        }
+        for item in &g.items {
+            let value = match options.defines.get(&item.name.name) {
+                Some(text) => match literal(text) {
+                    Some(e) => e,
+                    None => {
+                        errors.push(Error::new(
+                            format!("--define {}={text}: not a literal", item.name.name),
+                            item.span,
+                        ));
+                        continue;
+                    }
+                },
+                None => match &item.init {
+                    Some(e) if is_literal(e) => e.clone(),
+                    _ => {
+                        errors.push(Error::new(
+                            format!("@define {}: the value must be a literal", item.name.name),
+                            item.span,
+                        ));
+                        continue;
+                    }
+                },
+            };
+            values.insert(item.name.name.clone(), value);
+        }
+        false
+    });
+    let mut sub = Substitute {
+        values: &values,
+        errors: &mut errors,
+    };
+    walk_program(&mut sub, program);
+    walk_program(&mut Fold, program);
+    fold_statements(&mut program.statements);
+    errors
+}
+
+/// Parses a literal given on the command line.
+fn literal(text: &str) -> Option<Expr> {
+    let parsed = parse(&format!("return {text}"), &ParseOptions::new(Version::V4));
+    if !parsed.is_ok() {
+        return None;
+    }
+    match parsed.program.statements.into_iter().next()?.kind {
+        StmtKind::Return(ReturnStmt {
+            value: Some(e),
+            optional: false,
+        }) if is_literal(&e) => Some(e),
+        _ => None,
+    }
+}
+
+fn is_literal(e: &Expr) -> bool {
+    matches!(
+        e.kind,
+        ExprKind::Number(_) | ExprKind::String(_) | ExprKind::Bool(_) | ExprKind::Null
+    )
+}
+
+// -- @cfg ---------------------------------------------------------------------------------------
+
+struct Cfg<'a> {
+    features: &'a [String],
+    errors: &'a mut Vec<Error>,
+}
+
+impl Cfg<'_> {
+    /// Whether the annotations keep their declaration.
+    fn keeps(&mut self, annotations: &[Annotation]) -> bool {
+        let mut keep = true;
+        for a in annotations.iter().filter(|a| a.name.name == "cfg") {
+            match a.args.as_slice() {
+                [AnnotationArg { name: None, value }] => match &value.kind {
+                    ExprKind::String(s) => keep &= self.features.contains(&s.value),
+                    _ => self
+                        .errors
+                        .push(Error::new("@cfg takes a feature name (a string)", a.span)),
+                },
+                _ => self
+                    .errors
+                    .push(Error::new("@cfg takes one feature name", a.span)),
+            }
+        }
+        keep
+    }
+
+    fn filter(&mut self, stmts: &mut Vec<Stmt>) {
+        stmts.retain(|s| match &s.kind {
+            StmtKind::Function(f) => self.keeps(&f.annotations),
+            StmtKind::Class(c) => self.keeps(&c.annotations),
+            StmtKind::Global(g) => self.keeps(&g.annotations),
+            StmtKind::Var(v) => self.keeps(&v.annotations),
+            _ => true,
+        });
+    }
+}
+
+impl VisitMut for Cfg<'_> {
+    fn visit_block(&mut self, b: &mut Block) {
+        self.filter(&mut b.statements);
+        walk_block(self, b);
+    }
+
+    fn visit_stmt(&mut self, s: &mut Stmt) {
+        if let StmtKind::Class(c) = &mut s.kind {
+            let mut members = std::mem::take(&mut c.members);
+            members.retain(|m| self.keeps(&m.annotations));
+            c.members = members;
+        }
+        walk_stmt(self, s);
+    }
+}
+
+// -- @define substitution ------------------------------------------------------------------------
+
+struct Substitute<'a> {
+    values: &'a HashMap<String, Expr>,
+    errors: &'a mut Vec<Error>,
+}
+
+impl VisitMut for Substitute<'_> {
+    fn visit_expr(&mut self, e: &mut Expr) {
+        match &e.kind {
+            ExprKind::Binary { op, left, .. } if op.is_assignment() => {
+                if let ExprKind::Ident(n) = &left.kind
+                    && self.values.contains_key(n)
+                {
+                    self.errors.push(Error::new(
+                        format!("@define {n} cannot be assigned"),
+                        e.span,
+                    ));
+                    return;
+                }
+            }
+            ExprKind::Unary {
+                op: UnaryOp::PreInc | UnaryOp::PreDec,
+                operand,
+                ..
+            }
+            | ExprKind::Postfix {
+                op: PostfixOp::Inc | PostfixOp::Dec,
+                operand,
+                ..
+            } => {
+                if let ExprKind::Ident(n) = &operand.kind
+                    && self.values.contains_key(n)
+                {
+                    self.errors.push(Error::new(
+                        format!("@define {n} cannot be assigned"),
+                        e.span,
+                    ));
+                    return;
+                }
+            }
+            ExprKind::Ident(n) => {
+                if let Some(v) = self.values.get(n) {
+                    *e = Expr {
+                        kind: v.kind.clone(),
+                        span: e.span,
+                    };
+                }
+                return;
+            }
+            _ => {}
+        }
+        walk_expr(self, e);
+    }
+}
+
+// -- folding --------------------------------------------------------------------------------------
+
+/// A literal's value, for folding.
+#[derive(Debug, Clone, PartialEq)]
+enum Lit {
+    Bool(bool),
+    Int(i64),
+    Str(String),
+    Null,
+}
+
+fn lit(e: &Expr) -> Option<Lit> {
+    match &e.kind {
+        ExprKind::Bool(b) => Some(Lit::Bool(*b)),
+        ExprKind::Null => Some(Lit::Null),
+        ExprKind::String(s) => Some(Lit::Str(s.value.clone())),
+        ExprKind::Number(NumberLit {
+            value: NumberValue::Integer(i),
+            ..
+        }) => Some(Lit::Int(*i)),
+        ExprKind::Paren(x) => lit(x),
+        _ => None,
+    }
+}
+
+/// Truthiness of a literal (semantics spec: zero, empty string, null and false are false).
+fn truthy(l: &Lit) -> bool {
+    match l {
+        Lit::Bool(b) => *b,
+        Lit::Int(i) => *i != 0,
+        Lit::Str(s) => !s.is_empty(),
+        Lit::Null => false,
+    }
+}
+
+fn bool_expr(b: bool, span: Span) -> Expr {
+    Expr {
+        kind: ExprKind::Bool(b),
+        span,
+    }
+}
+
+struct Fold;
+
+impl VisitMut for Fold {
+    fn visit_expr(&mut self, e: &mut Expr) {
+        walk_expr(self, e);
+        let span = e.span;
+        let folded = match &mut e.kind {
+            ExprKind::Unary {
+                op: UnaryOp::Not | UnaryOp::NotKeyword,
+                operand,
+                ..
+            } => lit(operand).map(|l| bool_expr(!truthy(&l), span)),
+            ExprKind::Binary {
+                op: BinaryOp::And,
+                left,
+                right,
+                ..
+            } => match lit(left) {
+                // `false && x` is false; `true && x` is x converted to a boolean, which only
+                // a literal x can give here.
+                Some(l) if !truthy(&l) => Some(bool_expr(false, span)),
+                Some(_) => lit(right).map(|r| bool_expr(truthy(&r), span)),
+                None => None,
+            },
+            ExprKind::Binary {
+                op: BinaryOp::Or,
+                left,
+                right,
+                ..
+            } => match lit(left) {
+                Some(l) if truthy(&l) => Some(bool_expr(true, span)),
+                Some(_) => lit(right).map(|r| bool_expr(truthy(&r), span)),
+                None => None,
+            },
+            ExprKind::Binary {
+                op: op @ (BinaryOp::Eq | BinaryOp::Ne | BinaryOp::StrictEq | BinaryOp::StrictNe),
+                left,
+                right,
+                ..
+            } => match (lit(left), lit(right)) {
+                // Same-kind literals only: mixed kinds follow the version's equality rules.
+                (Some(a), Some(b)) if std::mem::discriminant(&a) == std::mem::discriminant(&b) => {
+                    let eq = a == b;
+                    Some(bool_expr(
+                        if matches!(op, BinaryOp::Eq | BinaryOp::StrictEq) {
+                            eq
+                        } else {
+                            !eq
+                        },
+                        span,
+                    ))
+                }
+                _ => None,
+            },
+            ExprKind::Ternary {
+                cond,
+                then,
+                otherwise,
+            } => lit(cond).map(|c| {
+                if truthy(&c) {
+                    std::mem::replace(then.as_mut(), bool_expr(false, span))
+                } else {
+                    std::mem::replace(otherwise.as_mut(), bool_expr(false, span))
+                }
+            }),
+            _ => None,
+        };
+        if let Some(f) = folded {
+            *e = f;
+        }
+    }
+
+    fn visit_block(&mut self, b: &mut Block) {
+        walk_block(self, b);
+        fold_statements(&mut b.statements);
+    }
+
+    fn visit_body(&mut self, b: &mut Body) {
+        walk_body(self, b);
+        if let Body::Block(block) = b {
+            fold_statements(&mut block.statements);
+        }
+    }
+}
+
+/// Replaces each `if` on a literal condition by the branch it takes (spliced into the list
+/// when braced; scoping is kept by the target's block rules: v4 and v5 both scope a braced
+/// body, so a taken branch declaring variables stays an `if (true)` block).
+fn fold_statements(stmts: &mut Vec<Stmt>) {
+    let mut out = Vec::with_capacity(stmts.len());
+    for s in stmts.drain(..) {
+        match s.kind {
+            StmtKind::If(i) => match lit(&i.cond) {
+                Some(c) => {
+                    let taken = if truthy(&c) {
+                        Some(i.then_body)
+                    } else {
+                        i.else_branch.map(|e| match e.kind {
+                            ElseKind::If(next) => Body::Single(Box::new(Stmt {
+                                kind: StmtKind::If(next),
+                                span: e.span,
+                            })),
+                            ElseKind::Else(b) => b,
+                        })
+                    };
+                    match taken {
+                        None | Some(Body::Empty(_)) => {}
+                        Some(Body::Single(st)) => {
+                            let mut one = vec![*st];
+                            fold_statements(&mut one);
+                            out.extend(one);
+                        }
+                        Some(Body::Block(block)) => {
+                            if declares(&block.statements) {
+                                // Keep the scope: `if (true) { … }` costs nothing (constant
+                                // conditions are folded by the reference compiler too).
+                                out.push(Stmt {
+                                    kind: StmtKind::If(IfStmt {
+                                        cond: bool_expr(true, i.cond.span),
+                                        then_body: Body::Block(block),
+                                        else_branch: None,
+                                    }),
+                                    span: s.span,
+                                });
+                            } else {
+                                out.extend(block.statements);
+                            }
+                        }
+                    }
+                }
+                None => out.push(Stmt {
+                    kind: StmtKind::If(i),
+                    span: s.span,
+                }),
+            },
+            kind => out.push(Stmt { kind, span: s.span }),
+        }
+    }
+    *stmts = out;
+}
+
+fn declares(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| {
+        matches!(
+            s.kind,
+            StmtKind::Var(_) | StmtKind::Function(_) | StmtKind::Class(_)
+        )
+    })
+}

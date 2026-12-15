@@ -1,11 +1,23 @@
 //! lsx: a LeekScript superset compiled to plain LeekScript 4 and 5 (unofficial).
 //!
-//! lsx sources are LeekScript (v5 syntax accepted) with compile-time meaning attached to a few
-//! annotations; the compiler rewrites the tree with passes ([`visit`]) and prints it for each
-//! target version ([`print`]). Design: leekwars-dev `docs/design/bloom.md` §3.
+//! lsx sources are LeekScript with the version 5 grammar, `include` kept, and compile-time
+//! meaning attached to a few annotations. [`compile`] parses a program, rewrites the tree with
+//! passes ([`visit`]) and prints one bundled file per target version ([`print`]).
+//!
+//! | Feature | Pass |
+//! |---|---|
+//! | `include` bundled into one file | [`compile`] |
+//! | `@define` constants, `@cfg` declarations, dead branches folded | [`define`] |
+//! | v5-only syntax lowered for a v4 output | [`lower`] |
+//!
+//! Design: leekwars-dev `docs/design/bloom.md` §3.
 
+pub mod compile;
+pub mod define;
+pub mod lower;
 pub mod normalize;
 pub mod print;
 pub mod visit;
 
+pub use compile::{CompileOptions, Compiled, Error, Output, compile};
 pub use print::{LineMapping, PrintError, PrintOptions, Printed, print_expr, print_program};

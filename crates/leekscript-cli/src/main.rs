@@ -8,12 +8,14 @@
 //! * `lsc compile <file> -o <ai.so>`: compile a program (includes resolved) into a native
 //!   plugin (`leekscript-aot`).
 //! * `lsc lsp`: the language server on stdin/stdout.
+//! * `lsc lsx build <file.lsx>`: compile an lsx program to LeekScript 4 and 5.
 //! * `lsc manifest validate <file>`: check a host manifest.
 //!
 //! Settings come from the nearest `leekscript.toml` (see `leekscript_ls::project`); flags
 //! override them, and `// @version` / `// @strict` pragmas override both.
 
 mod files;
+mod lsx;
 
 use std::collections::HashMap;
 use std::io::{IsTerminal, Read, Write};
@@ -138,10 +140,43 @@ enum Command {
         #[arg(hide = true, allow_hyphen_values = true, trailing_var_arg = true)]
         rest: Vec<String>,
     },
+    /// lsx: compile a program written in the LeekScript superset.
+    Lsx {
+        #[command(subcommand)]
+        command: LsxCommand,
+    },
     /// Host manifests.
     Manifest {
         #[command(subcommand)]
         command: ManifestCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum LsxCommand {
+    /// Compile to one bundled file per target version (`<stem>.v4.leek`, `<stem>.v5.leek`,
+    /// with `.map.json` source maps), then check each output as the game would.
+    Build {
+        /// The program's main file.
+        file: PathBuf,
+        /// Output folder (default: `build/` next to the file).
+        #[arg(short, long, value_name = "DIR")]
+        output: Option<PathBuf>,
+        /// Target version (repeatable; default: 4 and 5).
+        #[arg(long = "target", value_name = "N", value_parser = clap::value_parser!(u32).range(4..=5))]
+        targets: Vec<u32>,
+        /// Value of a `@define` constant, as a literal (repeatable): `-D DEBUG=true`.
+        #[arg(short = 'D', long = "define", value_name = "NAME=VALUE")]
+        defines: Vec<String>,
+        /// Enable a feature for `@cfg("name")` declarations (repeatable).
+        #[arg(short = 'F', long = "feature", value_name = "NAME")]
+        features: Vec<String>,
+        /// Host manifest (JSON); default: from `leekscript.toml` or `.leekscript/manifest.json`.
+        #[arg(long, value_name = "FILE")]
+        manifest: Option<PathBuf>,
+        /// Print the outputs' warnings too.
+        #[arg(long)]
+        warnings: bool,
     },
 }
 
@@ -212,6 +247,26 @@ fn main() -> ExitCode {
         Command::Manifest {
             command: ManifestCommand::Validate { file },
         } => validate_manifest(&file),
+        Command::Lsx {
+            command:
+                LsxCommand::Build {
+                    file,
+                    output,
+                    targets,
+                    defines,
+                    features,
+                    manifest,
+                    warnings,
+                },
+        } => lsx::build(&lsx::BuildArgs {
+            file,
+            out_dir: output,
+            targets,
+            defines,
+            features,
+            manifest,
+            warnings,
+        }),
     };
     match result {
         Ok(code) => code,

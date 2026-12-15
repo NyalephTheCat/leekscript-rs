@@ -590,6 +590,7 @@ dependencies = [
  "leekscript-fmt",
  "leekscript-host",
  "leekscript-ls",
+ "leekscript-lsx",
  "leekscript-runtime",
  "leekscript-syntax",
  "leekscript-vm",

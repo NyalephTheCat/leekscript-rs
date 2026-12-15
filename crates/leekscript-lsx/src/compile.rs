@@ -1,0 +1,245 @@
+//! The compiler driver: parse an lsx program, run the passes, print one file per target.
+//!
+//! An lsx program is a root file and the files it includes, parsed with the version 5 grammar
+//! in lsx mode ([`leekscript_syntax::ParseOptions::lsx`]). The passes rewrite the tree; then,
+//! for each target version, the version-5-only syntax is lowered when the target is 4
+//! ([`crate::lower`]) and the tree is printed as **one bundled file**: includes are resolved at
+//! compile time, so the output needs neither `include` (removed in v5) nor modules.
+
+use std::collections::BTreeMap;
+
+use leekscript_syntax::ast::*;
+use leekscript_syntax::span::Span;
+use leekscript_syntax::{IncludeResolver, ParseOptions, SourceMap, Version, parse_with_includes};
+
+use crate::print::{PrintOptions, print_program};
+use crate::visit::{VisitMut, walk_block, walk_member, walk_program, walk_stmt};
+use crate::{define, lower};
+
+/// Options of [`compile`].
+#[derive(Debug, Clone)]
+pub struct CompileOptions {
+    /// Versions to emit (each gets its own output).
+    pub targets: Vec<Version>,
+    /// Values given to `@define` globals, as LeekScript literals (`"true"`, `"3"`, `"'x'"`),
+    /// overriding their declared values.
+    pub defines: BTreeMap<String, String>,
+    /// Enabled build features: declarations under `@cfg("name")` are kept only when `name`
+    /// is enabled.
+    pub features: Vec<String>,
+}
+
+impl Default for CompileOptions {
+    fn default() -> Self {
+        Self {
+            targets: vec![Version::V4, Version::V5],
+            defines: BTreeMap::new(),
+            features: Vec::new(),
+        }
+    }
+}
+
+/// A compile error, located in the combined source text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Error {
+    /// What is wrong.
+    pub message: String,
+    /// Where (offsets into [`SourceMap::text`]).
+    pub span: Span,
+}
+
+impl Error {
+    pub(crate) fn new(message: impl Into<String>, span: Span) -> Self {
+        Self {
+            message: message.into(),
+            span,
+        }
+    }
+}
+
+/// One emitted file.
+#[derive(Debug, Clone)]
+pub struct Output {
+    /// Its version.
+    pub version: Version,
+    /// The LeekScript text.
+    pub text: String,
+    /// For each emitted line holding a statement start: (output line, file index, source
+    /// line), all 0-based; files are [`Compiled::sources`]'s.
+    pub lines: Vec<(u32, u32, u32)>,
+}
+
+/// The result of [`compile`].
+#[derive(Debug, Clone)]
+pub struct Compiled {
+    /// The program's files (names and texts; error spans index its combined text).
+    pub sources: SourceMap,
+    /// One output per target, in the order asked, when there was no error.
+    pub outputs: Vec<Output>,
+    /// Errors (parse errors, then the passes'). Empty when `outputs` is complete.
+    pub errors: Vec<Error>,
+}
+
+impl Compiled {
+    /// `path:line:col: message` for an error.
+    pub fn render(&self, e: &Error) -> String {
+        let loc = self.sources.locate(e.span.start as usize);
+        let file = &self.sources.files()[loc.file].name;
+        format!(
+            "{file}:{}:{}: {}",
+            loc.pos.line,
+            loc.pos.column + 1,
+            e.message
+        )
+    }
+
+    /// The source map of an output as JSON: `{"version":1,"target":4,"files":[…],
+    /// "lines":[[out_line, file, src_line], …]}` (0-based lines).
+    pub fn source_map_json(&self, out: &Output) -> String {
+        let files: Vec<String> = self
+            .sources
+            .files()
+            .iter()
+            .map(|f| json_string(&f.name))
+            .collect();
+        let lines: Vec<String> = out
+            .lines
+            .iter()
+            .map(|(o, f, l)| format!("[{o},{f},{l}]"))
+            .collect();
+        format!(
+            "{{\"version\":1,\"target\":{},\"files\":[{}],\"lines\":[{}]}}",
+            out.version.number(),
+            files.join(","),
+            lines.join(",")
+        )
+    }
+}
+
+fn json_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Compiles the lsx program rooted at `root` (named `root_name`; includes loaded through
+/// `resolver`).
+pub fn compile(
+    root_name: &str,
+    root: &str,
+    resolver: &mut dyn IncludeResolver,
+    options: &CompileOptions,
+) -> Compiled {
+    let parse_options = ParseOptions {
+        lsx: true,
+        ..ParseOptions::new(Version::V5)
+    };
+    let parsed = parse_with_includes(root_name, root, &parse_options, resolver);
+    let sources = parsed.sources;
+    let mut errors: Vec<Error> = parsed
+        .parsed
+        .diagnostics
+        .iter()
+        .filter(|d| d.is_error())
+        .map(|d| Error::new(format!("{:?}", d.code), d.span))
+        .collect();
+    if !errors.is_empty() {
+        return Compiled {
+            sources,
+            outputs: Vec::new(),
+            errors,
+        };
+    }
+    let mut program = parsed.parsed.program;
+    walk_program(&mut StripIncludes, &mut program);
+    program
+        .statements
+        .retain(|s| !matches!(s.kind, StmtKind::Include(_)));
+    errors.extend(define::run(&mut program, options));
+    walk_program(&mut StripLsxAnnotations, &mut program);
+    let mut outputs = Vec::new();
+    if errors.is_empty() {
+        for &version in &options.targets {
+            let mut tree = program.clone();
+            if !version.at_least(5) {
+                errors.extend(lower::to_v4(&mut tree));
+            }
+            if !errors.is_empty() {
+                break;
+            }
+            match print_program(&tree, &PrintOptions { version }) {
+                Ok(p) => {
+                    let lines = p
+                        .lines
+                        .iter()
+                        .map(|m| {
+                            let loc = sources.locate(m.span.start as usize);
+                            (m.line, loc.file as u32, loc.pos.line - 1)
+                        })
+                        .collect();
+                    outputs.push(Output {
+                        version,
+                        text: p.text,
+                        lines,
+                    });
+                }
+                Err(e) => errors.push(Error::new(e.to_string(), Span::default())),
+            }
+        }
+    }
+    if !errors.is_empty() {
+        outputs.clear();
+    }
+    Compiled {
+        sources,
+        outputs,
+        errors,
+    }
+}
+
+/// lsx annotation names: they mean something to the compiler only.
+const LSX_ANNOTATIONS: &[&str] = &["inline", "comptime", "define", "cfg", "record"];
+
+/// Removes the lsx annotations from the tree (the output is plain LeekScript).
+struct StripLsxAnnotations;
+
+fn strip(list: &mut Vec<Annotation>) {
+    list.retain(|a| !LSX_ANNOTATIONS.contains(&a.name.name.as_str()));
+}
+
+impl VisitMut for StripLsxAnnotations {
+    fn visit_stmt(&mut self, s: &mut Stmt) {
+        match &mut s.kind {
+            StmtKind::Function(f) => strip(&mut f.annotations),
+            StmtKind::Class(c) => strip(&mut c.annotations),
+            StmtKind::Global(g) => strip(&mut g.annotations),
+            StmtKind::Var(v) => strip(&mut v.annotations),
+            _ => {}
+        }
+        walk_stmt(self, s);
+    }
+
+    fn visit_member(&mut self, m: &mut ClassMember) {
+        strip(&mut m.annotations);
+        walk_member(self, m);
+    }
+}
+
+/// Removes the `include` statements: their files' statements are already spliced after them.
+struct StripIncludes;
+
+impl VisitMut for StripIncludes {
+    fn visit_block(&mut self, b: &mut Block) {
+        b.statements
+            .retain(|s| !matches!(s.kind, StmtKind::Include(_)));
+        walk_block(self, b);
+    }
+}

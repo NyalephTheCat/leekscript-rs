@@ -1,0 +1,168 @@
+//! End to end: lsx programs compiled to v4 and v5, both outputs run in the VM.
+
+use std::collections::{BTreeMap, HashMap};
+
+use leekscript_lsx::{CompileOptions, Compiled, compile};
+use leekscript_syntax::{ParseOptions, Version, parse, resolve_relative};
+use leekscript_vm::{RunOptions, run};
+
+fn build(files: &[(&str, &str)], options: &CompileOptions) -> Compiled {
+    let map: HashMap<String, String> = files
+        .iter()
+        .map(|(n, t)| (n.to_string(), t.to_string()))
+        .collect();
+    compile(
+        files[0].0,
+        files[0].1,
+        &mut |from: &str, path: &str| {
+            let name = resolve_relative(from, path);
+            map.get(&name).map(|t| (name, t.clone()))
+        },
+        options,
+    )
+}
+
+/// Compiles, checks each output parses at its version without error and runs to `expected`.
+fn runs_to(files: &[(&str, &str)], options: &CompileOptions, expected: &str) -> Compiled {
+    let c = build(files, options);
+    let errors: Vec<String> = c.errors.iter().map(|e| c.render(e)).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(c.outputs.len(), options.targets.len());
+    for out in &c.outputs {
+        let p = parse(&out.text, &ParseOptions::new(out.version));
+        assert!(
+            p.is_ok(),
+            "v{}: {:?}\n{}",
+            out.version.number(),
+            p.diagnostics,
+            out.text
+        );
+        let r = run(
+            &out.text,
+            &RunOptions {
+                version: out.version,
+                ..RunOptions::default()
+            },
+        );
+        assert!(
+            r.compile_error().is_none(),
+            "v{}: {:?}\n{}",
+            out.version.number(),
+            r.diagnostics,
+            out.text
+        );
+        assert_eq!(
+            r.result.as_deref(),
+            Some(expected),
+            "v{}: {:?}\n{}",
+            out.version.number(),
+            r.error,
+            out.text
+        );
+    }
+    c
+}
+
+#[test]
+fn includes_are_bundled() {
+    let c = runs_to(
+        &[
+            ("main.lsx", "include(\"lib/a.lsx\")\nreturn twice(21)"),
+            (
+                "lib/a.lsx",
+                "include(\"b.lsx\")\nfunction twice(x) { return add(x, x) }",
+            ),
+            ("lib/b.lsx", "function add(a, b) { return a + b }"),
+        ],
+        &CompileOptions::default(),
+        "42",
+    );
+    assert!(!c.outputs[0].text.contains("include"));
+    // Source map: the `return` of main.lsx and the function of lib/b.lsx.
+    let lines = &c.outputs[0].lines;
+    assert!(lines.contains(&(0, 2, 0)), "{lines:?}");
+    assert!(c.source_map_json(&c.outputs[1]).starts_with(
+        "{\"version\":1,\"target\":5,\"files\":[\"main.lsx\",\"lib/a.lsx\",\"lib/b.lsx\"]"
+    ));
+}
+
+#[test]
+fn v5_syntax_lowered_for_v4() {
+    let src = r#"
+function first<T>(Array<T> a) -> T { return a[0] }
+function isInt(x) -> x is integer { return x instanceof Integer }
+var total = 0
+for [1, 2, 3] { total += it }
+{
+    var scoped = 10
+    total += scoped
+}
+var k = 2
+var name = match (k) { 1 => "one", 2, 3 => "few", _ => "many" }
+return "${name}:${total}:${first([7])}:${isInt(3)}"
+"#;
+    let c = runs_to(
+        &[("main.lsx", src)],
+        &CompileOptions::default(),
+        "\"few:16:7:true\"",
+    );
+    let v4 = &c.outputs[0].text;
+    assert!(
+        !v4.contains("match") && !v4.contains("${") && !v4.contains("<T>"),
+        "{v4}"
+    );
+}
+
+#[test]
+fn defines_and_cfg() {
+    let src = r#"
+@define global DEBUG = false
+@define global LEVEL = 2
+@cfg("trace") function trace(x) { debug(x) }
+var r = 0
+if (DEBUG) { r = 100 } else if (LEVEL == 2) { r += 2 } else { r += 3 }
+if (DEBUG && r > 0) { trace(r) }
+return r + (DEBUG ? 1000 : 0)
+"#;
+    let c = runs_to(&[("main.lsx", src)], &CompileOptions::default(), "2");
+    let text = &c.outputs[0].text;
+    assert!(
+        !text.contains("DEBUG") && !text.contains("trace") && !text.contains("100"),
+        "{text}"
+    );
+    // Overridden: DEBUG on, the trace feature built.
+    let options = CompileOptions {
+        defines: BTreeMap::from([("DEBUG".to_string(), "true".to_string())]),
+        features: vec!["trace".into()],
+        ..CompileOptions::default()
+    };
+    runs_to(&[("main.lsx", src)], &options, "1100");
+}
+
+#[test]
+fn errors_are_located() {
+    let c = build(
+        &[("main.lsx", "@define global X = 1\nX = 2\nreturn X")],
+        &CompileOptions::default(),
+    );
+    assert!(c.outputs.is_empty());
+    assert_eq!(
+        c.render(&c.errors[0]),
+        "main.lsx:2:1: @define X cannot be assigned"
+    );
+    let c = build(
+        &[(
+            "main.lsx",
+            "var v = match (f()) { _ => 1 }\nfunction f() { return 1 }",
+        )],
+        &CompileOptions {
+            targets: vec![Version::V4],
+            ..CompileOptions::default()
+        },
+    );
+    assert!(
+        c.errors[0].message.starts_with("match on a computed value"),
+        "{:?}",
+        c.errors
+    );
+}

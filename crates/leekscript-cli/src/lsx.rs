@@ -1,0 +1,140 @@
+//! `lsc lsx build`: compile an lsx program to LeekScript 4 and 5.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use leekscript_lsx::{CompileOptions, compile};
+use leekscript_syntax::{Severity, Version};
+use leekscript_vm::{CompileOptions as VmOptions, compile_with_includes};
+
+use crate::files::Project;
+
+/// Arguments of `lsc lsx build`.
+pub struct BuildArgs {
+    pub file: PathBuf,
+    pub out_dir: Option<PathBuf>,
+    pub targets: Vec<u32>,
+    pub defines: Vec<String>,
+    pub features: Vec<String>,
+    pub manifest: Option<PathBuf>,
+    pub warnings: bool,
+}
+
+/// Compiles, writes `<stem>.v<N>.leek` and `<stem>.v<N>.map.json` per target, then checks
+/// each output as the game would (version, host manifest).
+pub fn build(args: &BuildArgs) -> Result<ExitCode, String> {
+    let project = Project::open(&args.file, args.manifest.as_deref())?;
+    let name = project.name_of(&args.file)?;
+    let text =
+        std::fs::read_to_string(&args.file).map_err(|e| format!("{}: {e}", args.file.display()))?;
+    let mut defines = BTreeMap::new();
+    for d in &args.defines {
+        let (k, v) = d
+            .split_once('=')
+            .ok_or_else(|| format!("--define {d}: expected NAME=VALUE"))?;
+        defines.insert(k.to_string(), v.to_string());
+    }
+    let targets = if args.targets.is_empty() {
+        vec![Version::V4, Version::V5]
+    } else {
+        args.targets
+            .iter()
+            .map(|n| Version::from_number(*n).ok_or(format!("unknown version {n}")))
+            .collect::<Result<_, _>>()?
+    };
+    let options = CompileOptions {
+        targets,
+        defines,
+        features: args.features.clone(),
+    };
+    let compiled = compile(
+        &name,
+        &text,
+        &mut |from: &str, path: &str| project.resolve(from, path),
+        &options,
+    );
+    if !compiled.errors.is_empty() {
+        for e in &compiled.errors {
+            eprintln!("error: {}", compiled.render(e));
+        }
+        return Ok(ExitCode::FAILURE);
+    }
+    let out_dir = args
+        .out_dir
+        .clone()
+        .unwrap_or_else(|| args.file.parent().unwrap_or(Path::new(".")).join("build"));
+    std::fs::create_dir_all(&out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
+    let stem = args
+        .file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("main");
+    let mut failed = false;
+    for out in &compiled.outputs {
+        let n = out.version.number();
+        let path = out_dir.join(format!("{stem}.v{n}.leek"));
+        let map = out_dir.join(format!("{stem}.v{n}.map.json"));
+        std::fs::write(&path, &out.text).map_err(|e| format!("{}: {e}", path.display()))?;
+        std::fs::write(&map, compiled.source_map_json(out))
+            .map_err(|e| format!("{}: {e}", map.display()))?;
+        // The game's check: the output alone, at its version, with the host's functions.
+        let file_name = format!("{stem}.v{n}.leek");
+        let check = compile_with_includes(
+            &out.text,
+            &VmOptions {
+                version: out.version,
+                strict: false,
+                manifest: project.manifest.as_ref(),
+                name: &file_name,
+            },
+            &mut |_: &str, _: &str| None,
+        );
+        let (mut errors, mut warnings) = (0, 0);
+        for d in &check.diagnostics {
+            let error = d.severity == Severity::Error;
+            if error {
+                errors += 1;
+            } else {
+                warnings += 1;
+            }
+            if error || args.warnings {
+                let (_, pos) = check.locate(d);
+                let origin = source_line(&compiled, out, pos.line.saturating_sub(1))
+                    .map(|s| format!(" (from {s})"))
+                    .unwrap_or_default();
+                eprintln!(
+                    "{}: {}:{}:{}: {}{origin}",
+                    if error { "error" } else { "warning" },
+                    path.display(),
+                    pos.line,
+                    pos.column + 1,
+                    leekscript_ls::features::message(d)
+                );
+            }
+        }
+        failed |= errors > 0;
+        println!(
+            "{} ({} lines, {errors} errors, {warnings} warnings)",
+            path.display(),
+            out.text.lines().count()
+        );
+    }
+    Ok(if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+/// `file:line` of the lsx source behind an output line (0-based): the statement starting at
+/// or before it.
+fn source_line(
+    compiled: &leekscript_lsx::Compiled,
+    out: &leekscript_lsx::Output,
+    line: u32,
+) -> Option<String> {
+    let (_, file, src) = out.lines.iter().rev().find(|(o, _, _)| *o <= line)?;
+    let name = &compiled.sources.files().get(*file as usize)?.name;
+    Some(format!("{name}:{}", src + 1))
+}
