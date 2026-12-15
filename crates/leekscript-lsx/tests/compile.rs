@@ -74,7 +74,11 @@ fn includes_are_bundled() {
             ),
             ("lib/b.lsx", "function add(a, b) { return a + b }"),
         ],
-        &CompileOptions::default(),
+        // Not optimised: `add` would be inlined, then removed.
+        &CompileOptions {
+            optimize: false,
+            ..CompileOptions::default()
+        },
         "42",
     );
     assert!(!c.outputs[0].text.contains("include"));
@@ -1189,9 +1193,10 @@ return f(1)
         ] {
             assert!(t.contains(folded), "{folded}\n{t}");
         }
-        // Map keys and arguments keep the variable; the global and the parameter stay.
+        // Map keys and arguments keep the variable; the global stays. `shadow` (its parameter
+        // hides the static) was inlined, then removed.
         assert!(t.contains("[k : 2]") || t.contains("[k: 2]"), "{t}");
-        assert!(t.contains("return W * 2"), "{t}");
+        assert!(!t.contains("shadow"), "{t}");
         assert!(!t.contains("var inner") && !t.contains("var n2"), "{t}");
     }
 }
@@ -1281,4 +1286,60 @@ return out
         };
         assert!(ops(&o.text) < ops(&p.text), "{}", o.text);
     }
+}
+
+#[test]
+fn unreachable_declarations_removed() {
+    let src = r#"
+global USED = [1, 2]
+global UNUSED = [3, 4]
+global EFFECT = debug("init")
+class Unused { integer v = 1 }
+class Base { integer x = 1 }
+class Kept extends Base {
+    used() { return this.x }
+    dead() { return 0 }
+    string() { return "Kept" }
+}
+function helper(n) { return n + 1 }
+function deadHelper() { return helper(1) }
+function beforeFight() { }
+function f(a) {
+    var tmp = [a, a]
+    integer t = 1
+    Kept k = new Kept()
+    return [helper(a), k.used(), count(USED)]
+}
+return f(2)
+"#;
+    let c = runs_to(
+        &[("main.lsx", src)],
+        &CompileOptions::default(),
+        "[3, 1, 2]",
+    );
+    for o in &c.outputs {
+        let t = &o.text;
+        // UNUSED, Unused, deadHelper, helper (inlined), dead().
+        assert!(o.stats.shaken >= 5, "{t}");
+        for gone in [
+            "UNUSED",
+            "class Unused",
+            "helper",
+            "dead()",
+            "var tmp",
+            "integer t",
+        ] {
+            assert!(!t.contains(gone), "{gone}\n{t}");
+        }
+        for kept in ["EFFECT", "class Base", "k.x", "string()", "beforeFight"] {
+            assert!(t.contains(kept), "{kept}\n{t}");
+        }
+    }
+    // Listed methods stay.
+    let c = runs_to(
+        &[("main.lsx", "class L { a() {} b() {} }\nreturn L.methods")],
+        &CompileOptions::default(),
+        "[\"a\", \"b\"]",
+    );
+    assert_eq!(c.outputs[0].stats.shaken, 0);
 }

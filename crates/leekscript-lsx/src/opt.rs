@@ -62,6 +62,8 @@ pub struct Stats {
     pub shifts: usize,
     /// `match` statements made switches ([`crate::dispatch`]).
     pub dispatched: usize,
+    /// Declarations removed as unreachable ([`crate::shake`]).
+    pub shaken: usize,
 }
 
 /// Optimises `program` (the text its spans index is `source`) for `version`, run in
@@ -107,6 +109,7 @@ pub fn optimize(program: &mut Program, source: &str, version: Version, strict: b
     let a = analyze_program(program, source, version.number(), strict);
     stats.hoisted = crate::hoist::run(program, &a);
     crate::specialise::remove_unused(program);
+    stats.shaken = crate::shake::run(program);
     stats
 }
 

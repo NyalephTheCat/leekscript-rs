@@ -7,7 +7,8 @@
 //! - the reads of a local initialised with a literal and never written: declared once in its
 //!   function (the program's top-level code, a function, a method; lambdas belong to the
 //!   function they are in), never assigned, incremented or passed by reference there. Its
-//!   declaration is removed (1 operation) once no read of it remains;
+//!   declaration is removed (1 operation) once no read of it remains, as is that of a local
+//!   never written nor read whose initialiser has no effect ([`crate::shake`]);
 //! - `C.NAME` for a public `static final NAME = literal` of class `C`, and `NAME` in the
 //!   methods of `C` that declare no local of that name,
 //!
@@ -28,6 +29,7 @@
 use std::collections::{HashMap, HashSet};
 
 use leekscript_syntax::ast::*;
+use leekscript_syntax::span::Span;
 
 use crate::define::Fold;
 use crate::visit::*;
@@ -58,6 +60,8 @@ struct Context {
     names: HashSet<String>,
     /// Names read inside functions and classes (top-level variables they may see).
     inner: HashSet<String>,
+    /// The program calls `getUsedRAM`: removing declarations would show.
+    measures_ram: bool,
 }
 
 fn round(program: &mut Program) -> usize {
@@ -74,13 +78,20 @@ fn round(program: &mut Program) -> usize {
         for s in top.iter_mut() {
             c.visit_stmt(s);
         }
+        let mut dead = if cx.measures_ram {
+            HashMap::new()
+        } else {
+            c.dead(&cx)
+        };
+        dead.retain(|name, _| !cx.inner.contains(name));
         let mut candidates = c.candidates(&cx);
         candidates.retain(|name, _| !cx.inner.contains(name));
         let mut sub = Substitute::new(candidates, &cx, None);
         for s in top.iter_mut() {
             sub.visit_stmt(s);
         }
-        let mut unused = Unused::new(sub.locals);
+        dead.extend(sub.locals);
+        let mut unused = Unused::new(dead);
         for s in top.iter_mut() {
             unused.visit_stmt(s);
         }
@@ -133,9 +144,15 @@ fn unit(params: &[Param], body: &mut Block, cx: &Context, class: Option<&str>) -
     }
     c.visit_block(body);
     let declared: HashSet<String> = c.decls.keys().cloned().collect();
+    let mut dead = if cx.measures_ram {
+        HashMap::new()
+    } else {
+        c.dead(cx)
+    };
     let mut sub = Substitute::new(c.candidates(cx), cx, class.map(|k| (k, declared)));
     sub.visit_block(body);
-    let mut unused = Unused::new(sub.locals);
+    dead.extend(sub.locals);
+    let mut unused = Unused::new(dead);
     unused.visit_block(body);
     unused.unused();
     unused.visit_block(body);
@@ -191,6 +208,7 @@ fn context(program: &mut Program) -> Context {
     Context {
         statics,
         classes,
+        measures_ram: names.all.contains("getUsedRAM"),
         names: names.all,
         inner: names.in_functions,
     }
@@ -261,6 +279,8 @@ struct Collect {
     written: HashSet<String>,
     /// Locals declared with a literal: name → literal.
     literal: HashMap<String, Expr>,
+    /// Locals declared without a value or with one whose evaluation has no effect.
+    pure: HashSet<String>,
 }
 
 impl Collect {
@@ -268,11 +288,33 @@ impl Collect {
         *self.decls.entry(name.to_string()).or_default() += 1;
     }
 
+    /// Locals never written whose declaration has no effect: removed when nothing reads them.
+    fn dead(&self, cx: &Context) -> HashMap<String, Expr> {
+        self.pure
+            .iter()
+            .filter(|n| {
+                self.decls.get(*n) == Some(&1)
+                    && !self.written.contains(*n)
+                    && !cx.names.contains(&format!("u_{n}"))
+            })
+            .map(|n| {
+                (
+                    n.clone(),
+                    Expr {
+                        kind: ExprKind::Null,
+                        span: Span::empty(0),
+                    },
+                )
+            })
+            .collect()
+    }
+
     fn candidates(self, cx: &Context) -> HashMap<String, Expr> {
         let Collect {
             decls,
             written,
             literal,
+            ..
         } = self;
         literal
             .into_iter()
@@ -322,6 +364,15 @@ impl VisitMut for Collect {
                         && fits(ty, e)
                     {
                         self.literal.insert(i.name.name.clone(), e.clone());
+                    }
+                    // A typed declaration converts its value (and may fail).
+                    let quiet = match &i.init {
+                        None => true,
+                        Some(e) if ty.is_none() => crate::shake::pure(e),
+                        Some(e) => scalar(e) && fits(ty, e),
+                    };
+                    if quiet {
+                        self.pure.insert(i.name.name.clone());
                     }
                 }
             }

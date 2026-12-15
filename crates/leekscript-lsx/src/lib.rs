@@ -21,6 +21,7 @@
 //! | repeated reads (fields, `count`, indexes) cached out of loops and across statements | [`hoist`] |
 //! | constant locals and `static final` scalars propagated, arithmetic folded | [`fold`] |
 //! | `match` statements with literal patterns as constant-time `switch` | [`dispatch`] |
+//! | unreachable functions, classes, globals and methods removed | [`shake`] |
 //!
 //! Design: leekwars-dev `docs/design/bloom.md` §3.
 
@@ -40,6 +41,7 @@ pub mod memo;
 pub mod normalize;
 pub mod opt;
 pub mod print;
+pub mod shake;
 pub mod specialise;
 pub mod visit;
 
