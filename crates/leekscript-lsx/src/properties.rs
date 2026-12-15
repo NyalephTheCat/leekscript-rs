@@ -27,6 +27,8 @@
 //!   (declared once, the first packed field at bit 0): a getter and a setter with shifts and a
 //!   pre-negated mask. Values are unsigned and must fit (the setter does not mask them). At most
 //!   64 bits per field; initialisers are integer literals.
+//! - `get p` / `set p` without parameters or body are the default accessors: they read and
+//!   write the field `p` directly (as a side without an accessor does), and say so.
 //! - Getters of one `return` are inlined by the optimiser (and by the value classes, which also
 //!   inline single-assignment setters: a `@value` class of packed fields is an integer).
 
@@ -123,6 +125,7 @@ pub fn run(program: &mut Program, source: &str) -> Vec<Error> {
         let StmtKind::Class(c) = &mut s.kind else {
             continue;
         };
+        defaults(c, &mut errors);
         let mut cp = ClassProps {
             parent: c.extends.as_ref().map(|p| p.name.clone()),
             ..ClassProps::default()
@@ -260,6 +263,54 @@ pub fn run(program: &mut Program, source: &str) -> Vec<Error> {
         }
     }
     errors
+}
+
+/// Bodiless accessors (`get p`, `set p`): the default ones, which read and write the field
+/// `p` as if there were no accessor (no call). They state the property's plain side and go.
+fn defaults(c: &mut ClassDecl, errors: &mut Vec<Error>) {
+    let accessor = |m: &ClassMember| ["get", "set"].into_iter().find(|k| has(&m.annotations, k));
+    let fields: HashSet<String> = c
+        .members
+        .iter()
+        .filter(|m| accessor(m).is_none())
+        .filter_map(|m| match &m.kind {
+            MemberKind::Field { name, .. } => Some(name.name.clone()),
+            _ => None,
+        })
+        .collect();
+    let explicit: HashSet<(String, &str)> = c
+        .members
+        .iter()
+        .filter_map(|m| match (&m.kind, accessor(m)) {
+            (MemberKind::Method { name, .. }, Some(k)) => Some((name.name.clone(), k)),
+            _ => None,
+        })
+        .collect();
+    let mut seen = HashSet::new();
+    c.members.retain(|m| {
+        let (MemberKind::Field { ty, name, init }, Some(k)) = (&m.kind, accessor(m)) else {
+            return true;
+        };
+        let p = &name.name;
+        let problem = if ty.is_some() || init.is_some() {
+            Some(format!(
+                "bodiless {k}ter {p}: the property's name only (`{k} {p}`)"
+            ))
+        } else if !fields.contains(p) {
+            Some(format!(
+                "bodiless {k}ter {p}: no field {p} to {}",
+                if k == "get" { "read" } else { "write" }
+            ))
+        } else if explicit.contains(&(p.clone(), k)) || !seen.insert((p.clone(), k)) {
+            Some(format!("{p}: two {k}ters"))
+        } else {
+            None
+        };
+        if let Some(msg) = problem {
+            errors.push(Error::new(msg, name.span));
+        }
+        false
+    });
 }
 
 /// Literal argument `i` of an annotation.

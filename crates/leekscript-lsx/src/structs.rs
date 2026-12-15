@@ -227,11 +227,30 @@ pub fn run(program: &mut Program) -> Vec<Error> {
                     ..
                 } if m.static_span.is_none() => {
                     let fname = st.methods[&name.name].clone();
+                    // An `@inline` method with a statement body is a block function: it may
+                    // assign the fields, which are then the receiver's variables.
+                    let inline: Vec<Annotation> = m
+                        .annotations
+                        .iter()
+                        .filter(|a| a.name.name == "inline")
+                        .cloned()
+                        .collect();
+                    let block = !inline.is_empty()
+                        && !matches!(
+                            body.statements.as_slice(),
+                            [Stmt {
+                                kind: StmtKind::Return(ReturnStmt {
+                                    optional: false,
+                                    value: Some(_),
+                                }),
+                                ..
+                            }]
+                        );
                     let mut all: Vec<Param> = st
                         .fields
                         .iter()
                         .map(|(f, t)| Param {
-                            ty: Some(t.clone()),
+                            ty: (!block).then(|| t.clone()),
                             reference: None,
                             name: Ident {
                                 name: field_var("this", f),
@@ -245,7 +264,7 @@ pub fn run(program: &mut Program) -> Vec<Error> {
                     receivers.insert(fname.clone(), class.clone());
                     methods_out.push(Stmt {
                         kind: StmtKind::Function(Box::new(FunctionDecl {
-                            annotations: Vec::new(),
+                            annotations: if block { inline } else { Vec::new() },
                             name: Ident {
                                 name: fname,
                                 span: name.span,
@@ -297,6 +316,7 @@ pub fn run(program: &mut Program) -> Vec<Error> {
         receiver: None,
         ret: None,
         locals: HashSet::new(),
+        mutating: false,
         temps: 0,
         pending: Vec::new(),
         errors: &mut errors,
@@ -326,6 +346,8 @@ struct Lower<'a> {
     ret: Option<String>,
     /// Locals and parameters of the current function (they hide fields).
     locals: HashSet<String>,
+    /// The current function is a block `@inline` method: it may assign the fields.
+    mutating: bool,
     temps: usize,
     /// Temporaries the current statement uses, declared before it.
     pending: Vec<String>,
@@ -389,6 +411,7 @@ impl Lower<'_> {
             self.ret.take(),
             std::mem::take(&mut self.locals),
         );
+        let mutating = std::mem::replace(&mut self.mutating, crate::blocks::is_block(f));
         self.receiver = receiver;
         self.ret = ret;
         self.scopes.push(HashMap::new());
@@ -426,6 +449,7 @@ impl Lower<'_> {
         self.list(&mut f.body.statements);
         self.scopes.pop();
         (self.receiver, self.ret, self.locals) = outer;
+        self.mutating = mutating;
     }
 
     /// The struct class of `e`, if a value of one.
@@ -904,9 +928,9 @@ impl VisitMut for Lower<'_> {
                 }
                 _ => false,
             };
-            if assigns {
+            if assigns && !self.mutating {
                 self.error(
-                    "a method of a multi-field value class may not assign its fields (return a new value)",
+                    "a method of a multi-field value class may not assign its fields (return a new value, or make it a block `@inline` method)",
                     span,
                 );
             }

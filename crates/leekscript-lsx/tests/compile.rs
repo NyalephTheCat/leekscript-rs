@@ -3317,3 +3317,133 @@ return [f([1, 2, 3]), g(n[0]), g(n[1])]
     let c = runs_to(&[("main.lsx", src)], &options, "[12, 1, 0]");
     assert!(!c.outputs[0].text.contains("//"));
 }
+
+#[test]
+fn block_inline_functions() {
+    let src = r#"
+global LOG = []
+@inline function bump(x, by) {
+	var t = by * 2
+	x += t
+}
+@inline function grow(layer, n) {
+	for (var i in unroll(0, 3)) layer[i] |= layer[i] << n
+	bump(layer[3], n)
+}
+function next() { push(LOG, 1); return 1 }
+function f() {
+	var a = [1, 2, 4, 0]
+	var t = 5
+	var k = 0
+	grow(a, next())
+	bump(k, t)
+	bump(t, 1)
+	return [a, k, t, count(LOG)]
+}
+return f()
+"#;
+    let c = runs_to(
+        &[("main.lsx", src)],
+        &CompileOptions::default(),
+        "[[3, 6, 12, 2], 10, 7, 1]",
+    );
+    let t = &c.outputs[0].text;
+    assert!(!t.contains("grow") && !t.contains("bump"), "{t}");
+    let errors = [
+        (
+            "@inline function g(x) { x++ }\nfunction f() { g(1) }\nreturn 1",
+            "must be a variable",
+        ),
+        (
+            "@inline function g(x) { return }\nfunction f() { g(1) }\nreturn 1",
+            "returns nothing",
+        ),
+        (
+            "@inline function g(x) { var y = x }\nreturn g(1)",
+            "as a statement only",
+        ),
+        (
+            "global G = 1\n@inline function g() { G++ }\nfunction f() { var G = 2\n g() }\nreturn 1",
+            "would hide",
+        ),
+    ];
+    for (src, want) in errors {
+        let c = build(&[("main.lsx", src)], &CompileOptions::default());
+        let msgs: Vec<String> = c.errors.iter().map(|e| c.render(e)).collect();
+        assert!(msgs.iter().any(|m| m.contains(want)), "{src}: {msgs:?}");
+    }
+}
+
+#[test]
+fn block_inline_struct_methods() {
+    let src = r#"
+@value class Square {
+	Array<integer> rows
+	integer even
+	integer odd
+	@inline widen(x) {
+		if (x & 1) odd |= 1 << x
+		else even |= 1 << x
+		rows[x % 3] |= 1 << x
+	}
+	integer all() { return even | odd }
+}
+function f(integer n) {
+	Square q = new Square([0, 0, 0], 0, 0)
+	q.widen(n)
+	q.widen(n + 1)
+	return [q.rows, q.even, q.odd, q.all()]
+}
+return f(count([1, 2, 3]))
+"#;
+    let c = runs_to(
+        &[("main.lsx", src)],
+        &CompileOptions::default(),
+        "[[8, 16, 0], 16, 8, 24]",
+    );
+    let t = &c.outputs[0].text;
+    assert!(!t.contains("widen"), "{t}");
+}
+
+#[test]
+fn bodiless_accessors() {
+    let src = r#"
+class Unit {
+	integer life = 100
+	integer maxLife = 150
+	get life
+	set life(v) { life = v < 0 ? 0 : v > maxLife ? maxLife : v }
+	get boolean alive() { return life > 0 }
+	set maxLife
+}
+var u = new Unit()
+u.life += 80
+u.maxLife = 160
+var a = u.life
+u.life = -5
+return [a, u.life, u.alive, u.maxLife]
+"#;
+    let c = runs_to(
+        &[("main.lsx", src)],
+        &CompileOptions::default(),
+        "[150, 0, false, 160]",
+    );
+    let t = &c.outputs[0].text;
+    assert!(!t.contains("get_life") && !t.contains("set_maxLife"), "{t}");
+    let errors = [
+        ("class A { get x }\nreturn 1", "no field x"),
+        (
+            "class A { integer x\n get x\n get integer x() { return 1 } }\nreturn 1",
+            "two getters",
+        ),
+        (
+            "class A { integer x\n set integer x }\nreturn 1",
+            "the property's name only",
+        ),
+    ];
+    for (src, want) in errors {
+        let c = build(&[("main.lsx", src)], &CompileOptions::default());
+        let msgs: Vec<String> = c.errors.iter().map(|e| c.render(e)).collect();
+        assert!(msgs.iter().any(|m| m.contains(want)), "{src}: {msgs:?}");
+    }
+}

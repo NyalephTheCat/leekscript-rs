@@ -34,6 +34,7 @@ pub mod adts;
 pub mod autocomptime;
 pub mod autounroll;
 pub mod autovalue;
+pub mod blocks;
 pub(crate) mod chain;
 pub mod compile;
 pub mod comprehensions;

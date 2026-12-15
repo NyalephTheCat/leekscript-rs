@@ -49,10 +49,10 @@ pub fn run(program: &mut Program) {
 /// Occurrences of every name: variables read or declared, parameters, functions, classes,
 /// type names.
 #[derive(Default)]
-struct Names(HashMap<String, usize>);
+pub(crate) struct Names(pub(crate) HashMap<String, usize>);
 
 impl Names {
-    fn add(&mut self, n: &str) {
+    pub(crate) fn add(&mut self, n: &str) {
         *self.0.entry(n.to_string()).or_default() += 1;
     }
 }
