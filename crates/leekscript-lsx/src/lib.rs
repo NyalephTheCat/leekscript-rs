@@ -38,6 +38,7 @@ pub mod dispatch;
 pub mod enums;
 pub mod extensions;
 pub mod fold;
+pub mod generics;
 pub mod hoist;
 pub mod inline;
 pub mod interfaces;

@@ -62,13 +62,41 @@ fn compound(op: BinaryOp) -> Option<BinaryOp> {
 
 /// What the operators of a class call.
 #[derive(Default, Clone)]
-struct Operators {
+pub(crate) struct Operators {
     binary: Vec<(BinaryOp, String)>,
     negate: Option<String>,
 }
 
 /// Rewrites the overloaded operators of `program` (spans in `source`).
 pub fn run(program: &mut Program, source: &str) -> Vec<Error> {
+    let (by_class, mut errors) = table(program);
+    if by_class.is_empty() || !errors.is_empty() {
+        return errors;
+    }
+    for _ in 0..ROUNDS {
+        let a = analyze_program(program, source, 5, false);
+        let locals = infer_locals(program, &a, &by_class);
+        let mut plan = Plan {
+            classes: Classes {
+                a: &a,
+                locals: &locals,
+                operators: &by_class,
+            },
+            rewrites: HashMap::new(),
+            errors: &mut errors,
+        };
+        walk_program(&mut plan, program);
+        if plan.rewrites.is_empty() {
+            break;
+        }
+        let rewrites = plan.rewrites;
+        walk_program(&mut Apply { rewrites }, program);
+    }
+    errors
+}
+
+/// The operators of each class of `program`, and the errors of their declarations.
+pub(crate) fn table(program: &Program) -> (HashMap<String, Operators>, Vec<Error>) {
     let mut errors = Vec::new();
     let mut by_class: HashMap<String, Operators> = HashMap::new();
     for s in &program.statements {
@@ -115,94 +143,119 @@ pub fn run(program: &mut Program, source: &str) -> Vec<Error> {
             }
         }
     }
-    if by_class.is_empty() || !errors.is_empty() {
-        return errors;
-    }
-    for _ in 0..ROUNDS {
-        let a = analyze_program(program, source, 5, false);
-        // Optimistic: the initialisers' classes, then the locals some write disagrees with
-        // removed until none does.
-        let mut locals: HashMap<VarId, ClassId> = HashMap::new();
-        let mut inits_only = true;
-        for _ in 0..ROUNDS {
-            let mut infer = Infer {
-                classes: Classes {
-                    a: &a,
-                    locals: &locals,
-                },
-                inits_only,
-                seen: HashMap::new(),
-            };
-            walk_program(&mut infer, program);
-            let next: HashMap<VarId, ClassId> = infer
-                .seen
-                .into_iter()
-                .filter_map(|(v, c)| Some((v, c?)))
-                .collect();
-            let stable = !inits_only && next == locals;
-            locals = next;
-            inits_only = false;
-            if stable {
-                break;
-            }
-        }
-        let mut plan = Plan {
-            classes: Classes {
-                a: &a,
-                locals: &locals,
-            },
-            by_class: &by_class,
-            rewrites: HashMap::new(),
-            errors: &mut errors,
-        };
-        walk_program(&mut plan, program);
-        if plan.rewrites.is_empty() {
-            break;
-        }
-        let rewrites = plan.rewrites;
-        walk_program(&mut Apply { rewrites }, program);
-    }
-    errors
+    (by_class, errors)
 }
 
-/// The classes of values.
-struct Classes<'a> {
-    a: &'a Analysis,
-    /// Untyped locals holding instances of one class.
-    locals: &'a HashMap<VarId, ClassId>,
+/// The static types of values, beyond the analysis's.
+pub(crate) struct Classes<'a> {
+    pub(crate) a: &'a Analysis,
+    /// Untyped locals only ever given values of one type.
+    pub(crate) locals: &'a HashMap<VarId, Type>,
+    /// The overloaded operators.
+    pub(crate) operators: &'a HashMap<String, Operators>,
+}
+
+/// Whether `t` says something (no `any` in it).
+fn informative(t: &Type) -> bool {
+    match t {
+        Type::Any | Type::Empty | Type::Error | Type::Warning | Type::Void | Type::Union(_) => {
+            false
+        }
+        Type::Array(x) | Type::Set(x) | Type::Interval(x) => informative(x),
+        Type::Map(k, v) => informative(k) && informative(v),
+        _ => true,
+    }
 }
 
 impl Classes<'_> {
-    /// The class of `e`'s values: its static type, an inferred local's class, or the declared
-    /// return class of a method called on a value of known class.
-    fn class_of(&self, e: &Expr) -> Option<ClassId> {
-        if let Some(&Type::Instance(c)) = self.a.types.get(&NodeId::of(e)) {
-            return Some(c);
+    /// The type of `e`'s values: its static type, an inferred local's type, or the declared
+    /// return type of a method (or an overloaded operator) applied to a value of known class.
+    pub(crate) fn type_of(&self, e: &Expr) -> Option<Type> {
+        if let Some(t) = self.a.types.get(&NodeId::of(e)) {
+            // `T | null` (an array element, a nullable value) is taken as `T`: a null value
+            // fails the same with the method as with the operator.
+            let t = match t {
+                Type::Union(xs) => {
+                    let mut rest = xs.iter().filter(|x| **x != Type::Null);
+                    match (rest.next(), rest.next()) {
+                        (Some(x), None) => x,
+                        _ => t,
+                    }
+                }
+                _ => t,
+            };
+            if informative(t) {
+                return Some(t.clone());
+            }
         }
         match &e.kind {
-            ExprKind::Paren(x) => self.class_of(x),
+            ExprKind::Paren(x) => self.type_of(x),
             ExprKind::Ident(_) => match self.a.bindings.get(&NodeId::of(e)) {
-                Some(Binding::Local(v)) => self.locals.get(v).copied(),
+                Some(Binding::Local(v)) => self.locals.get(v).cloned(),
                 _ => None,
             },
             ExprKind::Call { callee, .. } => {
                 let ExprKind::Member { object, name, .. } = &callee.kind else {
                     return None;
                 };
-                let mut c = self.class_of(object)?;
-                loop {
-                    let info = self.a.classes.get(c)?;
-                    if let Some(m) = info.methods.iter().find(|m| m.name == name.name) {
-                        let f = self.a.funcs.get(m.func)?;
-                        return match f.ret {
-                            Type::Instance(r) if f.ret_declared => Some(r),
-                            _ => None,
-                        };
-                    }
-                    c = info.parent?;
-                }
+                self.method_ret(self.class_of(object)?, &name.name)
+            }
+            ExprKind::Binary { op, left, .. } if !op.is_assignment() => {
+                let c = self.class_of(left)?;
+                let m = self.operator(c, |o| {
+                    o.binary
+                        .iter()
+                        .find(|(b, _)| b == op)
+                        .map(|(_, m)| m.clone())
+                })?;
+                self.method_ret(c, &m)
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Neg,
+                operand,
+                ..
+            } => {
+                let c = self.class_of(operand)?;
+                let m = self.operator(c, |o| o.negate.clone())?;
+                self.method_ret(c, &m)
             }
             _ => None,
+        }
+    }
+
+    /// The class of `e`'s values.
+    pub(crate) fn class_of(&self, e: &Expr) -> Option<ClassId> {
+        match self.type_of(e)? {
+            Type::Instance(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// The declared return type of method `name` of class `c` (or a parent).
+    fn method_ret(&self, mut c: ClassId, name: &str) -> Option<Type> {
+        loop {
+            let info = self.a.classes.get(c)?;
+            if let Some(m) = info.methods.iter().find(|m| m.name == name) {
+                let f = self.a.funcs.get(m.func)?;
+                return (f.ret_declared && informative(&f.ret)).then(|| f.ret.clone());
+            }
+            c = info.parent?;
+        }
+    }
+
+    /// The method an operator of class `c` calls (the operators of `c`, or of its nearest
+    /// parent having some).
+    pub(crate) fn operator(
+        &self,
+        mut c: ClassId,
+        pick: impl Fn(&Operators) -> Option<String>,
+    ) -> Option<String> {
+        loop {
+            let info = self.a.classes.get(c)?;
+            if let Some(o) = self.operators.get(&info.name) {
+                return pick(o);
+            }
+            c = info.parent?;
         }
     }
 }
@@ -212,14 +265,14 @@ struct Infer<'a> {
     classes: Classes<'a>,
     /// First round: the initialisers only.
     inits_only: bool,
-    seen: HashMap<VarId, Option<ClassId>>,
+    seen: HashMap<VarId, Option<Type>>,
 }
 
 impl Infer<'_> {
     fn write(&mut self, v: VarId, value: Option<&Expr>) {
-        let class = value.and_then(|e| self.classes.class_of(e));
-        let entry = self.seen.entry(v).or_insert(class);
-        if *entry != class {
+        let t = value.and_then(|e| self.classes.type_of(e));
+        let entry = self.seen.entry(v).or_insert_with(|| t.clone());
+        if *entry != t {
             *entry = None;
         }
     }
@@ -273,26 +326,47 @@ impl VisitMut for Infer<'_> {
     }
 }
 
+/// The type of each untyped local only ever given values of one type (optimistic: the
+/// initialisers' types, then the locals some write disagrees with removed until none does).
+/// The contents of an array are its initialiser's: what is pushed into it later is not seen.
+pub(crate) fn infer_locals(
+    program: &mut Program,
+    a: &Analysis,
+    operators: &HashMap<String, Operators>,
+) -> HashMap<VarId, Type> {
+    let mut locals: HashMap<VarId, Type> = HashMap::new();
+    let mut inits_only = true;
+    for _ in 0..ROUNDS {
+        let mut infer = Infer {
+            classes: Classes {
+                a,
+                locals: &locals,
+                operators,
+            },
+            inits_only,
+            seen: HashMap::new(),
+        };
+        walk_program(&mut infer, program);
+        let next: HashMap<VarId, Type> = infer
+            .seen
+            .into_iter()
+            .filter_map(|(v, c)| Some((v, c?)))
+            .collect();
+        let stable = !inits_only && next == locals;
+        locals = next;
+        inits_only = false;
+        if stable {
+            break;
+        }
+    }
+    locals
+}
+
 struct Plan<'a> {
     classes: Classes<'a>,
-    by_class: &'a HashMap<String, Operators>,
     /// Node → method to call.
     rewrites: HashMap<NodeId, String>,
     errors: &'a mut Vec<Error>,
-}
-
-impl Plan<'_> {
-    /// The operators of `e`'s class (or its nearest parent having some).
-    fn operators(&self, e: &Expr) -> Option<&Operators> {
-        let mut c = self.classes.class_of(e)?;
-        loop {
-            let info = self.classes.a.classes.get(c)?;
-            if let Some(o) = self.by_class.get(&info.name) {
-                return Some(o);
-            }
-            c = info.parent?;
-        }
-    }
 }
 
 impl VisitMut for Plan<'_> {
@@ -304,10 +378,14 @@ impl VisitMut for Plan<'_> {
                     Some(o) => (o, true),
                     None => (*op, false),
                 };
-                let m = self
-                    .operators(left)
-                    .and_then(|o| o.binary.iter().find(|(b, _)| *b == op))
-                    .map(|(_, m)| m.clone());
+                let m = self.classes.class_of(left).and_then(|c| {
+                    self.classes.operator(c, |o| {
+                        o.binary
+                            .iter()
+                            .find(|(b, _)| *b == op)
+                            .map(|(_, m)| m.clone())
+                    })
+                });
                 if m.is_some() && assign && !matches!(left.kind, ExprKind::Ident(_)) {
                     self.errors.push(Error::new(
                         "an overloaded compound assignment needs a variable on the left",
@@ -321,7 +399,10 @@ impl VisitMut for Plan<'_> {
                 op: UnaryOp::Neg,
                 operand,
                 ..
-            } => self.operators(operand).and_then(|o| o.negate.clone()),
+            } => self
+                .classes
+                .class_of(operand)
+                .and_then(|c| self.classes.operator(c, |o| o.negate.clone())),
             _ => None,
         };
         if let Some(m) = method {

@@ -15,8 +15,8 @@ use leekscript_syntax::{IncludeResolver, ParseOptions, SourceMap, Version, parse
 use crate::print::{PrintOptions, print_program};
 use crate::visit::{VisitMut, walk_block, walk_member, walk_program, walk_stmt};
 use crate::{
-    comptime, define, derive, dispatch, enums, extensions, inline, interfaces, lower, memo,
-    modules, operators, opt, specialise, unroll,
+    comptime, define, derive, dispatch, enums, extensions, generics, inline, interfaces, lower,
+    memo, modules, operators, opt, specialise, unroll,
 };
 
 /// Options of [`compile`].
@@ -208,8 +208,17 @@ pub fn front(
     if errors.is_empty() {
         errors.extend(extensions::run(&mut program));
     }
+    let mut copies = generics::Copies::default();
+    if errors.is_empty() {
+        let (e, made) = generics::run(&mut program, sources.text());
+        errors.extend(e);
+        copies = made;
+    }
     if errors.is_empty() {
         errors.extend(operators::run(&mut program, sources.text()));
+    }
+    if errors.is_empty() {
+        errors.extend(generics::finish(&mut program, copies));
     }
     if errors.is_empty() {
         errors.extend(unroll::run(&mut program));

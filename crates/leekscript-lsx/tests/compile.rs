@@ -2158,3 +2158,62 @@ return [total(shapes), arrayMap(shapes, (Shape s) => s.describe()), shapes[2] in
     let e = errors("interface I extends J { }\ninterface J extends I { }\nreturn 0");
     assert!(e[0].contains("extends itself"), "{e:?}");
 }
+
+#[test]
+fn monomorphised_generics() {
+    let src = r#"
+class Vec {
+	integer x
+	integer y
+	constructor(integer x, integer y) { this.x = x; this.y = y }
+	static Vec zero() { return new Vec(0, 0) }
+	@operator("+") Vec plus(Vec o) { return new Vec(x + o.x, y + o.y) }
+	@operator("<") boolean less(Vec o) { return x * x + y * y < o.x * o.x + o.y * o.y }
+	string string() { return "(" + x + ", " + y + ")" }
+}
+function sum<T>(Array<T> xs, T zero) {
+	var acc = zero
+	for (T x in xs) acc = acc + x
+	return acc
+}
+function best<T>(Array<T> xs) {
+	var b = xs[0]
+	for (T x in xs) if (b < x) b = x
+	return b
+}
+function total<T>(Array<T> xs) { return sum(xs, T.zero()) }
+var vs = [new Vec(1, 2), new Vec(3, 4), new Vec(-5, 0)]
+return [string(sum(vs, new Vec(0, 0))), sum([1, 2, 3], 0), string(best(vs)), best([3, 9, 2]), string(total(vs)), sum(["a", "b"], "")]
+"#;
+    for optimize in [false, true] {
+        let c = runs_to(
+            &[("main.lsx", src)],
+            &CompileOptions {
+                optimize,
+                ..CompileOptions::default()
+            },
+            r#"["(-1, 6)", 6, "(3, 4)", 9, "(-1, 6)", "ab"]"#,
+        );
+        let t = &c.outputs[0].text;
+        assert!(
+            t.contains("acc = acc.plus(x)")
+                && t.contains("b.less(x)")
+                && (t.contains("Vec.zero()") || optimize)
+                && !t.contains("sum_integer")
+                && !t.contains("Vec zero)"),
+            "{t}"
+        );
+    }
+    let c = build(
+        &[(
+            "main.lsx",
+            "class A { static A make() { return new A() } }\nfunction make<T>(T x) { return T.make() }\nfunction g(x) { return make(x) }\nreturn g(new A())",
+        )],
+        &CompileOptions::default(),
+    );
+    assert!(
+        c.errors[0].message.contains("must determine them"),
+        "{:?}",
+        c.errors
+    );
+}
