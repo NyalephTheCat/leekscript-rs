@@ -819,19 +819,22 @@ return [r, CALLS - before, NULLS]
 
 #[test]
 fn functions_specialised_for_literal_arguments() {
+    // The functions read a run-time global: not evaluated at build time (autocomptime).
     let src = r#"
+global Z = 0
+Z = 0
 function score(mode, x) {
-    if (mode == 0) return x * 2
+    if (mode == 0) return x * 2 + Z
     else if (mode == 1) return x + 100
     return mode > 1 ? -x : x
 }
 function walk(integer n, boolean deep) {
-    if (n <= 0) return 0
+    if (n <= Z) return 0
     return (deep ? 2 : 1) + walk(n - 1, deep)
 }
-function plain(a, b) { return a + b }
-function typed(integer k, x) { return k == 1 ? x : 0 }
-function bumped(k, x) { k++ return k == 1 ? x : -x }
+function plain(a, b) { return a + b + Z }
+function typed(integer k, x) { return k == 1 ? x : Z }
+function bumped(k, x) { k++ return k == 1 ? x : -x + Z }
 var s = 0
 for (var i = 0; i < 100; i++) {
     s += score(0, i) + score(1, i) + score(2, i)
@@ -1190,13 +1193,14 @@ return f(1)
         for folded in [
             "x * 12 + 0.5 + 3",
             "'x7k'",
-            "[15, m, 8.0, s, n, 256, -65281, 3.5, 3, -1, 144",
+            // `n`, a global never assigned, is evaluated at build time (autocomptime).
+            "[15, m, 8.0, s, Lsx.n, 256, -65281, 3.5, 3, -1, 144",
             "push(out, 25)",
             "(x + 7)",
         ] {
             assert!(t.contains(folded), "{folded}\n{t}");
         }
-        // Map keys and arguments keep the variable; the global stays. `shadow` (its parameter
+        // Map keys and arguments keep the variable. `shadow` (its parameter
         // hides the static) was inlined, then removed.
         assert!(t.contains("[k : 2]") || t.contains("[k: 2]"), "{t}");
         assert!(!t.contains("shadow"), "{t}");
@@ -3033,5 +3037,61 @@ return [far(c), total, count(cs), none == null, s == t, m.v, shown.v]
             .ops
         };
         assert!(ops(t) < ops(&p.text), "{} vs {}", ops(t), ops(&p.text));
+    }
+}
+
+#[test]
+fn automatic_build_time_evaluation() {
+    let src = r#"
+function squares(integer n) -> Array<integer> {
+	var out = []
+	for (var i = 0; i < n; i++) push(out, i * i)
+	return out
+}
+function cube(integer x) -> integer { return x * x * x }
+function pair(x) { return [x, x] }
+global SQ = squares(300)
+global BUF = [0, 0]
+global R = rand() < 2
+global W = split('ab', '')
+BUF[0] = 4
+var p = pair(1)
+push(p, 9)
+var q = pair(1)
+return [SQ[17], count(SQ), cube(3), BUF[0], R, count(q)]
+"#;
+    let expected = "[289, 300, 27, 4, true, 2]";
+    let plain = runs_to(
+        &[("main.lsx", src)],
+        &CompileOptions {
+            optimize: false,
+            ..CompileOptions::default()
+        },
+        expected,
+    );
+    let c = runs_to(&[("main.lsx", src)], &CompileOptions::default(), expected);
+    for (o, p) in c.outputs.iter().zip(&plain.outputs) {
+        let t = &o.text;
+        assert!(
+            t.contains("Lsx.SQ")
+                && t.contains("Lsx.__lsxC")
+                // Written (a buffer), random, different in v4 and v5; a new array per call.
+                && t.contains("global BUF_0")
+                && t.contains("global R")
+                && t.contains("global W")
+                && t.contains("var q = [1, 1];"),
+            "{t}"
+        );
+        let ops = |t: &str| {
+            run(
+                t,
+                &RunOptions {
+                    version: o.version,
+                    ..RunOptions::default()
+                },
+            )
+            .ops
+        };
+        assert!(ops(t) + 1000 < ops(&p.text), "{} vs {}", ops(t), ops(&p.text));
     }
 }

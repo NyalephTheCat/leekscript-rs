@@ -15,7 +15,7 @@ use leekscript_syntax::{IncludeResolver, ParseOptions, SourceMap, Version, parse
 use crate::print::{PrintOptions, print_program};
 use crate::visit::{VisitMut, walk_block, walk_member, walk_program, walk_stmt};
 use crate::{
-    adts, autounroll, autovalue, comprehensions, comptime, define, derive, dispatch, enums, extensions, generics, inline,
+    adts, autocomptime, autounroll, autovalue, comprehensions, comptime, define, derive, dispatch, enums, extensions, generics, inline,
     interfaces, lower, memo, modules, operators, opt, properties, specialise, types, unroll, values,
 };
 
@@ -274,6 +274,9 @@ pub fn front(
     }
     if errors.is_empty() {
         errors.extend(comptime::run(&mut program));
+    }
+    if errors.is_empty() && options.optimize && !options.strict {
+        autocomptime::run(&mut program, sources.text(), &options.targets);
     }
     if errors.is_empty() {
         errors.extend(inline::run(&mut program, &mut links));
