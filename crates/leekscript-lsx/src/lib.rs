@@ -70,6 +70,7 @@ pub mod singleton;
 pub mod size;
 pub mod specialise;
 pub mod structs;
+pub mod tabulate;
 pub mod tidy;
 pub mod tuples;
 pub mod types;

@@ -270,6 +270,12 @@ pub fn front(
     if errors.is_empty() && options.optimize {
         autovalue::run(&mut program, sources.text());
     }
+    let mut tables = Vec::new();
+    if errors.is_empty() {
+        let (e, t) = crate::tabulate::run(&mut program, options.optimize && !options.strict);
+        errors.extend(e);
+        tables = t;
+    }
     if errors.is_empty() {
         errors.extend(values::run(&mut program, sources.text()));
     }
@@ -290,6 +296,7 @@ pub fn front(
     }
     if errors.is_empty() && options.optimize && !options.strict {
         autocomptime::run(&mut program, sources.text(), &options.targets);
+        crate::tabulate::settle(&mut program, &tables);
     }
     if errors.is_empty() {
         errors.extend(inline::run(&mut program, &mut links));

@@ -48,6 +48,7 @@ pub(crate) const LSX_ANNOTATIONS: &[&str] = &[
     "set",
     "packed",
     "profile",
+    "range",
 ];
 /// v5 test-framework annotations.
 const TEST_ANNOTATIONS: &[&str] = &["test", "skip", "fails", "before", "after", "bench"];

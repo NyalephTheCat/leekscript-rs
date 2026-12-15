@@ -3633,6 +3633,71 @@ return x
 }
 
 #[test]
+fn range_getters_tabulated() {
+    // A cell whose id has a known range: the getters dearer than a table read become
+    // build-time tables (also one built on others, one reading a build-time global); a cheap
+    // one, one returning a container, one reading a run-time global stay formulas.
+    let src = r#"
+global G = count([1, 2, 3])
+global H = [rand() < 2 ? 1 : 0]
+@value class Cell {
+	@range(613) integer id
+	get row() { return (id \ 35) * 2 + (id % 35 >= 18 ? 1 : 0) }
+	get place() {
+		var r = id % 35
+		return r < 18 ? r : r - 18
+	}
+	get twice() { return id * 2 }
+	get key() { return row * 100 + place }
+	get pair() { return [id \ 35, id % 35] }
+	get shifted() { return (id + G) % 7 }
+	get live() { return (id + H[0]) % 7 }
+}
+var c = new Cell(count([1, 2]) + 40)
+var p = c.pair
+push(p, 9)
+return [c.row, c.place, c.twice, c.key, p, c.pair, c.shifted, c.live]
+"#;
+    let c = runs_to(
+        &[("main.lsx", src)],
+        &CompileOptions::default(),
+        "[2, 7, 84, 207, [1, 7, 9], [1, 7], 3, 1]",
+    );
+    let t = &c.outputs[0].text;
+    for table in ["Cell_row", "Cell_place", "Cell_key", "Cell_shifted"] {
+        assert!(
+            t.contains(&format!("static final {table} = [")),
+            "{table}: {t}"
+        );
+        assert!(t.contains(&format!("Lsx.{table}[c]")), "{table}: {t}");
+    }
+    assert!(
+        !t.contains("Cell_twice") && !t.contains("Cell_pair") && !t.contains("Cell_live"),
+        "{t}"
+    );
+    assert!(
+        t.contains("c << 1") && t.contains("[c \\ 35, c % 35]"),
+        "{t}"
+    );
+
+    // The annotation's place and form.
+    let bad = r#"
+class A { @range(3) integer x }
+@value class B { @range(5, 2) integer y }
+return 1
+"#;
+    let c = build(&[("main.lsx", bad)], &CompileOptions::default());
+    let errors: Vec<String> = c.errors.iter().map(|e| e.message.clone()).collect();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("on the field of a @value class")),
+        "{errors:?}"
+    );
+    assert!(errors.iter().any(|e| e.contains("lo < hi")), "{errors:?}");
+}
+
+#[test]
 fn build_time_fields_split_across_classes() {
     // Two tables of 3000 elements: together near the Java method limit, one class each.
     let src = r#"

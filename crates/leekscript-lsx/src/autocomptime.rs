@@ -260,9 +260,11 @@ pub fn run(program: &mut Program, source: &str, versions: &[Version]) -> (usize,
         if let StmtKind::Function(f) = &mut s.kind {
             let name = f.name.name.clone();
             let mut uses = uses_of(&a, |sc| sc.visit_block(&mut f.body));
-            // An annotated function (`@profile`, …) is the author's: left as it is. A generic
-            // one's return type is not a type outside it.
-            uses.impure |= !f.annotations.is_empty() || !f.type_params.is_empty();
+            // An annotated function (`@profile`, …) is the author's: left as it is (`@inline`
+            // changes nothing it computes). A generic one's return type is not a type outside
+            // it.
+            uses.impure |=
+                f.annotations.iter().any(|a| a.name.name != "inline") || !f.type_params.is_empty();
             funcs.insert(name.clone(), uses);
             returns.insert(
                 name,
@@ -370,6 +372,22 @@ pub fn run(program: &mut Program, source: &str, versions: &[Version]) -> (usize,
             members.push(field(&item.name, ty.clone(), lit, item.span));
             evaluated.insert(name);
         }
+        // The functions read the evaluated globals through their fields (later values may
+        // call them): in the program (its nodes have not moved) and its declarations.
+        let functions = |s: &Stmt| matches!(s.kind, StmtKind::Function(_) | StmtKind::Class(_));
+        let mut sub = Substitute {
+            a: &a,
+            names: &evaluated,
+        };
+        for s in program.statements.iter_mut().filter(|s| functions(s)) {
+            sub.visit_stmt(s);
+        }
+        decls.statements = program
+            .statements
+            .iter()
+            .filter(|s| functions(s))
+            .cloned()
+            .collect();
         if stop {
             break;
         }
@@ -398,8 +416,22 @@ pub fn run(program: &mut Program, source: &str, versions: &[Version]) -> (usize,
             .insert(lsx_index, lsx_class(members.clone(), Span::default()));
     }
 
-    // 2. Calls of pure functions with literal arguments.
-    let pure = pure_functions(&funcs, &HashSet::new());
+    // 2. Calls of pure functions with literal arguments (not of `@inline` ones: their calls
+    // are expanded, and folded where their arguments are constants).
+    let inline: HashSet<String> = program
+        .statements
+        .iter()
+        .filter_map(|s| match &s.kind {
+            StmtKind::Function(f) if f.annotations.iter().any(|a| a.name.name == "inline") => {
+                Some(f.name.name.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    let pure: HashSet<String> = pure_functions(&funcs, &HashSet::new())
+        .into_iter()
+        .filter(|f| !inline.contains(f))
+        .collect();
     let mut calls = 0;
     if !pure.is_empty() {
         let scalars: HashMap<String, Expr> = members

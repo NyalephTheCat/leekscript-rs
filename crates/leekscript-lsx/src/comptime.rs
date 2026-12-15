@@ -286,6 +286,12 @@ pub(crate) fn evaluate_expr_in(
         statements: crate::shake::reached(&decls.statements, crate::shake::expr_names(e)),
         ..decls.clone()
     };
+    // `@inline` (the optimiser's) is nothing to the evaluator.
+    for s in &mut eval.statements {
+        if let StmtKind::Function(f) = &mut s.kind {
+            f.annotations.retain(|a| a.name.name != "inline");
+        }
+    }
     eval.statements.push(Stmt {
         kind: StmtKind::Return(ReturnStmt {
             optional: false,

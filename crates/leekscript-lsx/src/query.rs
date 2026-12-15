@@ -29,6 +29,13 @@ impl Names {
         n
     }
 
+    /// The names of a class member.
+    pub(crate) fn of_member(m: &ClassMember) -> Self {
+        let mut n = Self::default();
+        n.visit_member(&mut m.clone());
+        n
+    }
+
     /// The names of a statement.
     pub(crate) fn of_stmt(s: &Stmt) -> Self {
         let mut n = Self::default();
