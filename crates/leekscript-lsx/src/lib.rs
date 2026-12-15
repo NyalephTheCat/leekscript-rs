@@ -12,7 +12,7 @@
 //! | `@inline` functions expanded at their calls | [`inline`] |
 //! | functions specialised for literal arguments when that folds branches | [`specialise`] |
 //! | `@memo` functions and static methods: results cached per turn or fight | [`memo`] |
-//! | `copy`/`equals`/`hash`/`compare`/`string` and `@record` generated | [`derive`] |
+//! | `copy`/`equals`/`hash`/`compare`/`string` and `@record` generated | [`mod@derive`] |
 //! | v5-only syntax lowered for a v4 output | [`lower`] |
 //! | v5 enums as `static final` tables and literals in a v4 output | [`enums`] |
 //! | fewer operations: inlining, null tests, compound assignments, halvings | [`opt`] |

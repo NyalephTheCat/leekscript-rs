@@ -1,16 +1,27 @@
-//! Field reads of `this` hoisted out of loops.
+//! Field reads hoisted out of loops.
 //!
-//! Reading `this.f` (or the implicit `f`) costs 1 each time (operations spec §2.2); a local
-//! costs nothing. In an instance method, a loop whose body reads a field `f` that nothing in the
-//! loop can change gets `T __lsxF<n> = this.f` (2: declaration and read) before it, with `T`
-//! the field's declared type (static types are kept), and its reads replaced by the local.
+//! Reading `o.f` (or the implicit `f` of `this`) costs 1 each time (operations spec §2.2); a
+//! local costs nothing. A loop whose body reads a field `f` that nothing in the loop can change
+//! gets `var __lsxF<n> = …` (2: declaration and read) before it, and its reads replaced by the
+//! local:
+//!
+//! - `this.f` / `f` in an instance method: `T __lsxF<n>_f = this.f`, `T` the field's declared
+//!   type (static types are kept);
+//! - `o.f` of a local `o` typed `C` or `C | null`, `f` a declared field that is not a
+//!   container: `var __lsxF<n>_o_f = o?.f` (null-safe: same cost, no early error), when the
+//!   loop neither assigns nor declares `o` nor, if it calls user code, can reassign it through
+//!   a closure capturing it.
 //!
 //! The field cannot change in the loop when the loop writes no field named `f` (any object:
 //! `x.f = …`, `f++`, compound assignments) and either calls no user code (functions, methods,
 //! closures, library functions taking callbacks) or `f` is written nowhere outside constructors.
-//! `this` is never null: the early read raises nothing. Reads inside lambdas and nested
-//! functions stay reads (they may run after the loop). Hoisted only when the loop reads the
-//! field at least twice per iteration, or once in its condition.
+//! Reads inside lambdas and nested functions stay reads (they may run after the loop), as do
+//! reads of a `for … in` iterable (evaluated once) and v2–4 reads masked by a Java variable.
+//!
+//! Hoisting pays only when the reads run: a field is hoisted when at least one read is sure to
+//! run every iteration (not under a branch, `&&` `||` `??`, an inner loop, or after a
+//! `continue`/`break`/`return`) or it is read in the loop's condition — and not in a `for`
+//! whose literal bounds run it at most twice, unless read twice per iteration.
 
 use std::collections::{HashMap, HashSet};
 
@@ -22,6 +33,10 @@ use leekscript_syntax::ast::*;
 use crate::visit::{
     VisitMut, walk_block, walk_body, walk_expr, walk_member, walk_program, walk_stmt,
 };
+
+/// Reads sure to run every iteration needed to hoist (2 once against 1 per read per
+/// iteration).
+pub const MIN_UNCONDITIONAL: usize = 1;
 
 /// Library functions taking a callback (they run user code).
 const CALLBACK_WORDS: &[&str] = &[
@@ -72,6 +87,8 @@ pub fn run(program: &mut Program, a: &Analysis) -> usize {
         insert: plan.insert,
     };
     walk_program(&mut ins, program);
+    // Loops at the top level.
+    ins.splice(&mut program.statements);
     n
 }
 
@@ -182,12 +199,28 @@ fn is_assign(op: BinaryOp) -> bool {
     )
 }
 
-/// What a loop does, for the fields of `this`.
+/// Reads of a field in a loop.
+#[derive(Default)]
+struct Reads {
+    nodes: Vec<NodeId>,
+    /// In the loop's condition (evaluated every iteration and once more).
+    in_cond: usize,
+    /// In the body, evaluated every iteration (not under a condition or in an inner loop).
+    unconditional: usize,
+}
+
+/// What a loop does, for the fields it reads.
 #[derive(Default)]
 struct LoopFacts {
-    /// Reads of `this.f` / implicit `f` (outside nested functions): field → (nodes, reads in
-    /// the condition).
-    reads: HashMap<String, (Vec<NodeId>, usize)>,
+    /// Reads of `this.f` / implicit `f` (receiver `None`) and `o.f` of a local `o` (outside
+    /// nested functions): (receiver, field) → (nodes, reads in the condition).
+    reads: HashMap<(Option<String>, String), Reads>,
+    /// Locals assigned in the loop.
+    assigned: HashSet<String>,
+    /// Names declared in the loop (its own variables included).
+    declared: HashSet<String>,
+    /// Receivers captured by closures (a call may reassign them).
+    captured: HashSet<String>,
     /// Field names written anywhere in the loop.
     written: HashSet<String>,
     /// The loop may run user code.
@@ -200,16 +233,60 @@ struct Scan<'a> {
     /// Depth of nested functions (their reads are not replaced; their writes count).
     nested: usize,
     in_cond: bool,
+    /// In an expression evaluated once (a `for … in` iterable).
+    once: bool,
+    /// Depth of conditional parts (branches, right operands of `&&` `||` `??`, inner loop
+    /// bodies).
+    conditional: usize,
+    /// Depth of loops (the scanned one is 1).
+    loops: usize,
+    /// An exit of the iteration (`continue`, `break`, `return`) was seen: what follows may
+    /// not run.
+    exited: bool,
     skip: &'a HashSet<NodeId>,
 }
 
 impl Scan<'_> {
-    fn read(&mut self, e: &Expr) -> Option<String> {
+    fn read(&mut self, e: &Expr) -> Option<(Option<String>, String)> {
+        // v2–4: a read masked by a Java variable of the reference reads that variable (it
+        // depends on where it stands).
+        if self.a.java_shadow.contains_key(&NodeId::of(e)) {
+            return None;
+        }
         match &e.kind {
             ExprKind::Ident(n) => match self.a.bindings.get(&NodeId::of(e)) {
-                Some(Binding::Field(..)) => Some(n.clone()),
+                Some(Binding::Field(..)) => Some((None, n.clone())),
                 _ => None,
             },
+            ExprKind::Member {
+                object,
+                name,
+                optional: false,
+            } if matches!(object.kind, ExprKind::Ident(_)) => {
+                let ExprKind::Ident(o) = &object.kind else {
+                    return None;
+                };
+                let Some(Binding::Local(v)) = self.a.bindings.get(&NodeId::of(&**object)) else {
+                    return None;
+                };
+                let c = instance_class(self.a.types.get(&NodeId::of(&**object))?)?;
+                // A declared field that is not a container (an untyped local holding a
+                // container would be checked when given to typed code in v5).
+                let declared = self.a.class_chain(c).into_iter().find_map(|k| {
+                    self.a.classes[k]
+                        .fields
+                        .iter()
+                        .find(|f| f.name == name.name)
+                        .map(|f| f.declared.clone())
+                })?;
+                if declared.as_ref().is_some_and(is_container) {
+                    return None;
+                }
+                if self.a.vars[*v].captured {
+                    self.facts.captured.insert(o.clone());
+                }
+                Some((Some(o.clone()), name.name.clone()))
+            }
             ExprKind::Member {
                 object,
                 name,
@@ -218,7 +295,7 @@ impl Scan<'_> {
                 // A field (not a method value).
                 match self.a.types.get(&NodeId::of(e)) {
                     Some(leekscript_analysis::Type::Function(_)) => None,
-                    _ => Some(name.name.clone()),
+                    _ => Some((None, name.name.clone())),
                 }
             }
             _ => None,
@@ -260,8 +337,101 @@ impl Scan<'_> {
 }
 
 impl VisitMut for Scan<'_> {
+    fn visit_expr(&mut self, e: &mut Expr) {
+        self.expr(e);
+    }
+
     fn visit_stmt(&mut self, s: &mut Stmt) {
+        match &s.kind {
+            StmtKind::Var(d) => {
+                for i in &d.items {
+                    self.facts.declared.insert(i.name.name.clone());
+                }
+            }
+            StmtKind::For(f) => {
+                self.facts.declared.insert(f.binding.name.name.clone());
+            }
+            StmtKind::ForIn(f) => {
+                self.facts.declared.insert(f.value.name.name.clone());
+                if let Some(k) = &f.key {
+                    self.facts.declared.insert(k.name.name.clone());
+                }
+            }
+            StmtKind::ForIt(_) => {
+                self.facts.declared.insert("it".into());
+            }
+            StmtKind::Function(f) => {
+                self.facts.declared.insert(f.name.name.clone());
+            }
+            _ => {}
+        }
+        let inner = matches!(
+            s.kind,
+            StmtKind::While(_) | StmtKind::For(_) | StmtKind::DoWhile(_) | StmtKind::ForIn(_)
+        ) && self.loops > 0;
+        if matches!(
+            s.kind,
+            StmtKind::While(_) | StmtKind::For(_) | StmtKind::DoWhile(_) | StmtKind::ForIn(_)
+        ) {
+            self.loops += 1;
+        }
+        // An inner loop: all of it may run any number of times, or not at all.
+        if inner {
+            self.conditional += 1;
+        }
+        self.scan_stmt(s);
+        match s.kind {
+            StmtKind::Return(_) => self.exited = true,
+            StmtKind::Break | StmtKind::Continue if self.loops == 1 => self.exited = true,
+            _ => {}
+        }
+        if inner {
+            self.conditional -= 1;
+        }
+        if matches!(
+            s.kind,
+            StmtKind::While(_) | StmtKind::For(_) | StmtKind::DoWhile(_) | StmtKind::ForIn(_)
+        ) {
+            self.loops -= 1;
+        }
+    }
+}
+
+impl Scan<'_> {
+    fn scan_stmt(&mut self, s: &mut Stmt) {
         match &mut s.kind {
+            StmtKind::If(i) => {
+                self.visit_expr(&mut i.cond);
+                self.conditional += 1;
+                self.visit_body(&mut i.then_body);
+                if let Some(e) = &mut i.else_branch {
+                    match &mut e.kind {
+                        ElseKind::If(next) => {
+                            let mut st = Stmt {
+                                kind: StmtKind::If(std::mem::replace(
+                                    next,
+                                    IfStmt {
+                                        cond: Expr {
+                                            kind: ExprKind::Null,
+                                            span: Span::default(),
+                                        },
+                                        then_body: Body::Empty(Span::default()),
+                                        else_branch: None,
+                                    },
+                                )),
+                                span: e.span,
+                            };
+                            self.visit_stmt(&mut st);
+                            let StmtKind::If(back) = st.kind else {
+                                unreachable!()
+                            };
+                            *next = back;
+                        }
+                        ElseKind::Else(b) => self.visit_body(b),
+                    }
+                }
+                self.conditional -= 1;
+            }
             StmtKind::While(w) => {
                 let c = self.in_cond;
                 self.in_cond = true;
@@ -278,6 +448,14 @@ impl VisitMut for Scan<'_> {
                 self.in_cond = c;
                 self.visit_body(&mut f.body);
             }
+            StmtKind::ForIn(f) => {
+                // The iterable is evaluated once: its reads are not repeated.
+                let once = self.once;
+                self.once = true;
+                self.visit_expr(&mut f.iterable);
+                self.once = once;
+                self.visit_body(&mut f.body);
+            }
             StmtKind::DoWhile(d) => {
                 self.visit_body(&mut d.body);
                 let c = self.in_cond;
@@ -289,11 +467,31 @@ impl VisitMut for Scan<'_> {
         }
     }
 
-    fn visit_expr(&mut self, e: &mut Expr) {
+    /// Visits `x` as a conditional part.
+    fn conditional_expr(&mut self, x: &mut Expr) {
+        self.conditional += 1;
+        self.visit_expr(x);
+        self.conditional -= 1;
+    }
+}
+
+impl Scan<'_> {
+    fn expr(&mut self, e: &mut Expr) {
         for t in targets(e) {
             if let Some(f) = field_target(self.a, t) {
                 self.facts.written.insert(f);
+            } else if let ExprKind::Ident(n) = &t.kind {
+                self.facts.assigned.insert(n.clone());
             }
+        }
+        if let ExprKind::Unary {
+            op: UnaryOp::Ref,
+            operand,
+            ..
+        } = &e.kind
+            && let ExprKind::Ident(n) = &operand.kind
+        {
+            self.facts.assigned.insert(n.clone());
         }
         if self.calls_user(e) {
             self.facts.calls_user = true;
@@ -305,16 +503,39 @@ impl VisitMut for Scan<'_> {
             return;
         }
         if self.nested == 0
+            && !self.once
             && !self.skip.contains(&NodeId::of(&*e))
             && let Some(f) = self.read(e)
         {
             let r = self.facts.reads.entry(f).or_default();
-            r.0.push(NodeId::of(&*e));
+            r.nodes.push(NodeId::of(&*e));
             if self.in_cond {
-                r.1 += 1;
+                r.in_cond += 1;
+            } else if self.conditional == 0 && !self.exited {
+                r.unconditional += 1;
             }
         }
-        walk_expr(self, e);
+        match &mut e.kind {
+            ExprKind::Ternary {
+                cond,
+                then,
+                otherwise,
+            } => {
+                self.visit_expr(cond);
+                self.conditional_expr(then);
+                self.conditional_expr(otherwise);
+            }
+            ExprKind::Binary {
+                op: BinaryOp::And | BinaryOp::Or | BinaryOp::Coalesce,
+                left,
+                right,
+                ..
+            } => {
+                self.visit_expr(left);
+                self.conditional_expr(right);
+            }
+            _ => walk_expr(self, e),
+        }
     }
 }
 
@@ -351,38 +572,70 @@ impl VisitMut for Planner<'_> {
                 self.field_types = saved.1;
                 return;
             }
-            StmtKind::While(_) | StmtKind::For(_) | StmtKind::DoWhile(_) | StmtKind::ForIn(_)
-                if self.in_method =>
-            {
+            StmtKind::While(_) | StmtKind::For(_) | StmtKind::DoWhile(_) | StmtKind::ForIn(_) => {
                 let mut scan = Scan {
                     a: self.a,
                     facts: LoopFacts::default(),
                     nested: 0,
                     in_cond: false,
+                    once: false,
+                    conditional: 0,
+                    loops: 0,
+                    exited: false,
                     skip: &self.hoisted,
                 };
                 scan.visit_stmt(s);
                 let facts = scan.facts;
+                // A read per iteration pays from three iterations on.
+                let short = short_for(s);
                 let mut decls = Vec::new();
                 let mut fields: Vec<_> = facts.reads.into_iter().collect();
                 fields.sort_by(|x, y| x.0.cmp(&y.0));
-                for (f, (nodes, in_cond)) in fields {
-                    let Some(ty) = self.field_types.get(&f) else {
-                        continue;
-                    };
+                for ((receiver, f), r) in fields {
+                    // 2 once against 1 per read: reads sure to run each iteration (or in the
+                    // condition) pay; others only with an unconditional one and enough of them.
+                    let pays = r.unconditional >= MIN_UNCONDITIONAL
+                        || r.in_cond >= 1
+                        || (r.unconditional >= 1 && r.nodes.len() >= 3);
                     if facts.written.contains(&f)
                         || (facts.calls_user && self.written_outside_ctors.contains(&f))
-                        || (nodes.len() < 2 && in_cond == 0)
+                        || !pays
+                        || (short && r.nodes.len() < 2 && r.in_cond == 0)
                     {
                         continue;
                     }
-                    self.counter += 1;
-                    let local = format!("__lsxF{}_{f}", self.counter);
+                    let nodes = r.nodes;
+                    let (local, d) = match &receiver {
+                        None => {
+                            // `this`: in instance methods, typed like the field.
+                            let Some(ty) = self.field_types.get(&f).filter(|_| self.in_method)
+                            else {
+                                continue;
+                            };
+                            self.counter += 1;
+                            let local = format!("__lsxF{}_{f}", self.counter);
+                            let d = decl(&local, ty.clone(), &f);
+                            (local, d)
+                        }
+                        Some(o) => {
+                            // A local not changed by the loop; `o?.f` (null-safe, same cost).
+                            if facts.assigned.contains(o)
+                                || facts.declared.contains(o)
+                                || (facts.calls_user && facts.captured.contains(o))
+                            {
+                                continue;
+                            }
+                            self.counter += 1;
+                            let local = format!("__lsxF{}_{o}_{f}", self.counter);
+                            let d = decl_of_local(&local, o, &f);
+                            (local, d)
+                        }
+                    };
                     for n in &nodes {
                         self.replace.insert(*n, local.clone());
                         self.hoisted.insert(*n);
                     }
-                    decls.push(decl(&local, ty.clone(), &f));
+                    decls.push(d);
                 }
                 if !decls.is_empty() {
                     self.insert.insert(NodeId::of(&*s), decls);
@@ -413,6 +666,93 @@ impl VisitMut for Planner<'_> {
             return;
         }
         walk_expr(self, e);
+    }
+}
+
+/// The class of a type `C` or `C | null`.
+fn instance_class(t: &leekscript_analysis::Type) -> Option<ClassId> {
+    use leekscript_analysis::Type;
+    match t {
+        Type::Instance(c) => Some(*c),
+        Type::Union(list) => {
+            let mut rest = list.iter().filter(|x| **x != Type::Null);
+            match (rest.next(), rest.next()) {
+                (Some(Type::Instance(c)), None) => Some(*c),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// A `for` loop running at most twice by its literal bounds (`for (var i = a; i < b; …)`):
+/// a hoisted read (2) would not pay.
+fn short_for(s: &Stmt) -> bool {
+    let StmtKind::For(f) = &s.kind else {
+        return false;
+    };
+    let int = |e: &Expr| match &e.kind {
+        ExprKind::Number(NumberLit {
+            value: NumberValue::Integer(i),
+            ..
+        }) => Some(*i),
+        _ => None,
+    };
+    let Some(a) = int(&f.init) else {
+        return false;
+    };
+    match &f.cond.kind {
+        ExprKind::Binary {
+            op: op @ (BinaryOp::Lt | BinaryOp::Le),
+            left,
+            right,
+            ..
+        } if matches!(&left.kind, ExprKind::Ident(n) if *n == f.binding.name.name) => {
+            int(right).is_some_and(|b| b - a + i64::from(*op == BinaryOp::Le) <= 2)
+        }
+        _ => false,
+    }
+}
+
+fn is_container(t: &leekscript_analysis::Type) -> bool {
+    use leekscript_analysis::Type;
+    match t {
+        Type::Array(_) | Type::Map(..) | Type::Set(_) => true,
+        Type::Union(list) => list.iter().any(is_container),
+        _ => false,
+    }
+}
+
+/// `var local = o?.f`.
+fn decl_of_local(local: &str, o: &str, field: &str) -> Stmt {
+    let span = Span::default();
+    Stmt {
+        kind: StmtKind::Var(VarDecl {
+            annotations: Vec::new(),
+            kind: DeclKind::Var(span),
+            items: vec![VarItem {
+                name: Ident {
+                    name: local.into(),
+                    span,
+                },
+                init: Some(Expr {
+                    kind: ExprKind::Member {
+                        object: Box::new(Expr {
+                            kind: ExprKind::Ident(o.into()),
+                            span,
+                        }),
+                        name: Ident {
+                            name: field.into(),
+                            span,
+                        },
+                        optional: true,
+                    },
+                    span,
+                }),
+                span,
+            }],
+        }),
+        span,
     }
 }
 

@@ -304,7 +304,8 @@ return [s, p.half()]
         )
     };
     let ((plain, _), (fast, text)) = (ops(false), ops(true));
-    // Per iteration: sum() 1, getX() 1, `!= null` 1, `s = s +` 1; half(): call 1, `/ 2` 3.
+    // Per iteration: sum() 1, getX() 1, `!= null` 1, `s = s +` 1 (`p.x` is read under a
+    // condition: not hoisted); half(): call 1, `/ 2` 3.
     assert_eq!(plain - fast, 400 + 1 + 3, "{text}");
     assert!(text.contains("s += p.x + i;"), "{text}");
 }
@@ -450,8 +451,7 @@ return [s.sum(), s.bump(), s.withCalls(), s.nulls(), s.lambdas()]
         };
         let ((plain, _, _), (fast, text, hoisted)) = (ops(false), ops(true));
         assert!(
-            !text.contains("this.counter;")
-                && !text.contains("this.scale;\n\t\tfor (var i = 0; i < __lsxF"),
+            !text.contains("this.counter;") && text.contains("s += scale + "),
             "{text}"
         );
         assert!(hoisted >= 3, "{hoisted}\n{text}");
@@ -868,6 +868,88 @@ return [s, walk(30, true), walk(30, false), plain(1, 2), typed("1", 5), bumped(0
         );
         assert!(
             fast * 2 < plain,
+            "v{}: {plain} → {fast}\n{text}",
+            version.number()
+        );
+    }
+}
+
+#[test]
+fn field_reads_of_locals_hoisted_out_of_loops() {
+    let src = r#"
+class V { integer x = 1 integer y = 2 integer w = 0 V? next = null }
+function grow(V v) { v.w = v.w + 1 }
+function sum(V a, integer n) {
+    var s = 0
+    for (var i = 0; i < n; i++) s += a.x * i + a.y
+    return s
+}
+function guarded(V? a) {
+    var s = 0
+    for (var i = 0; i < 5; i++) { if (a != null) s += a.x + a.x }
+    return s
+}
+function moving(V a) {
+    var s = 0
+    var p = a
+    for (var i = 0; i < 3; i++) { s += p.x + p.x p = p.next ?? a }
+    return s
+}
+function written(V a) {
+    var s = 0
+    for (var i = 0; i < 4; i++) { s += a.w + a.w a.w = i }
+    return s
+}
+function called(V a) {
+    var s = 0
+    for (var i = 0; i < 4; i++) { s += a.w + a.w grow(a) }
+    return s
+}
+function captured(V a, V b) {
+    var s = 0
+    var swap = function() { a = b }
+    for (var i = 0; i < 3; i++) { s += a.x + a.x swap() }
+    return s
+}
+var vs = [new V(), new V()]
+var t = 0
+for (V v in vs) { t += v.x + v.y + v.x }
+var b = new V()
+b.x = 10
+return [sum(new V(), 100), guarded(null), guarded(b), moving(b), written(new V()), called(new V()), captured(new V(), b), t]
+"#;
+    let expected = "[5150, 0, 100, 60, 6, 12, 42, 8]";
+    for version in [Version::V4, Version::V5] {
+        let build_ops = |optimize: bool| {
+            let c = runs_to(
+                &[("main.lsx", src)],
+                &CompileOptions {
+                    optimize,
+                    targets: vec![version],
+                    ..CompileOptions::default()
+                },
+                expected,
+            );
+            let o = &c.outputs[0];
+            (
+                run(
+                    &o.text,
+                    &RunOptions {
+                        version,
+                        ..RunOptions::default()
+                    },
+                )
+                .ops,
+                o.text.clone(),
+            )
+        };
+        let ((plain, _), (fast, text)) = (build_ops(false), build_ops(true));
+        // sum: a.x, a.y (null-safe reads). Not: guarded's a.x (read under a condition), p
+        // (reassigned), a.w (written, or written by a call), a (captured, reassigned by a
+        // closure called), v (loop variable).
+        assert_eq!(text.matches("?.").count(), 2, "{text}");
+        assert!(
+            plain - fast > 200,
             "v{}: {plain} → {fast}\n{text}",
             version.number()
         );
