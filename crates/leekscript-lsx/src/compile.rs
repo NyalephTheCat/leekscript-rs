@@ -14,7 +14,7 @@ use leekscript_syntax::{IncludeResolver, ParseOptions, SourceMap, Version, parse
 
 use crate::print::{PrintOptions, print_program};
 use crate::visit::{VisitMut, walk_block, walk_member, walk_program, walk_stmt};
-use crate::{define, lower};
+use crate::{comptime, define, lower};
 
 /// Options of [`compile`].
 #[derive(Debug, Clone)]
@@ -164,12 +164,17 @@ pub fn compile(
         .statements
         .retain(|s| !matches!(s.kind, StmtKind::Include(_)));
     errors.extend(define::run(&mut program, options));
+    if errors.is_empty() {
+        errors.extend(comptime::run(&mut program));
+    }
     walk_program(&mut StripLsxAnnotations, &mut program);
     let mut outputs = Vec::new();
     if errors.is_empty() {
         for &version in &options.targets {
             let mut tree = program.clone();
-            if !version.at_least(5) {
+            if version.at_least(5) {
+                errors.extend(lower::to_v5(&mut tree));
+            } else {
                 errors.extend(lower::to_v4(&mut tree));
             }
             if !errors.is_empty() {

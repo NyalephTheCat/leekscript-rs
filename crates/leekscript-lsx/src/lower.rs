@@ -9,6 +9,11 @@
 //! | type parameters, `Box<T>` | removed; a type variable becomes `any` |
 //! | type guard `-> p is T` | `-> boolean` |
 //!
+//! [`to_v5`] does the reverse for the standard library: lsx code calls library functions in
+//! their free form (`push(a, x)`, `sqrt(x)`, valid in v4), which v5 removed in favour of
+//! methods and namespaces; the v5 output calls the namespace form (`Array.push(a, x)`,
+//! `Math.sqrt(x)`), which costs the same as the v4 free call (operations spec §2.4).
+//!
 //! `match` compares with loose equality in v5 and with `==` here: lsx requires patterns of the
 //! subject's kind. Modules (`import`, `export`, `package`, `depends`) have no v4 form: lsx
 //! programs use `include`, which the compiler bundles.
@@ -27,6 +32,74 @@ pub fn to_v4(program: &mut Program) -> Vec<Error> {
     };
     walk_program(&mut l, program);
     l.errors
+}
+
+/// Rewrites the free calls of library functions v5 removed into their v5 form; returns the
+/// calls that have none.
+pub fn to_v5(program: &mut Program) -> Vec<Error> {
+    let mut user: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for s in &program.statements {
+        match &s.kind {
+            StmtKind::Function(f) => {
+                user.insert(f.name.name.clone());
+            }
+            StmtKind::Global(g) => user.extend(g.items.iter().map(|i| i.name.name.clone())),
+            StmtKind::Class(c) => {
+                user.insert(c.name.name.clone());
+            }
+            _ => {}
+        }
+    }
+    let mut l = Stdlib5 {
+        user,
+        errors: Vec::new(),
+    };
+    walk_program(&mut l, program);
+    l.errors
+}
+
+struct Stdlib5 {
+    /// Top-level names the program declares (they shadow library functions).
+    user: std::collections::HashSet<String>,
+    errors: Vec<Error>,
+}
+
+impl VisitMut for Stdlib5 {
+    fn visit_expr(&mut self, e: &mut Expr) {
+        walk_expr(self, e);
+        let ExprKind::Call { callee, .. } = &mut e.kind else {
+            return;
+        };
+        let ExprKind::Ident(name) = &callee.kind else {
+            return;
+        };
+        if self.user.contains(name) {
+            return;
+        }
+        use leekscript_runtime::stdlib::{Lookup, lookup};
+        let span = callee.span;
+        match lookup(name, 5) {
+            Lookup::Removed {
+                replacement: Some(r),
+            } => {
+                callee.kind = match r.split_once('.') {
+                    Some((class, method)) => ExprKind::Member {
+                        object: Box::new(Expr {
+                            kind: ExprKind::Ident(class.into()),
+                            span,
+                        }),
+                        name: ident(method, span),
+                        optional: false,
+                    },
+                    None => ExprKind::Ident(r),
+                };
+            }
+            Lookup::Removed { replacement: None } => self
+                .errors
+                .push(Error::new(format!("{name} has no LeekScript 5 form"), span)),
+            _ => {}
+        }
+    }
 }
 
 struct Lower {

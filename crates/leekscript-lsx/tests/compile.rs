@@ -166,3 +166,50 @@ fn errors_are_located() {
         c.errors
     );
 }
+
+#[test]
+fn comptime_tables() {
+    let src = r#"
+@comptime function squares(n) {
+    var a = []
+    for (var i = 0; i < n; i++) { push(a, i * i) }
+    return a
+}
+function half(x) { return x / 2 }
+@comptime global SQ = squares(6)
+@comptime global N = count(SQ)
+@comptime global NAMES = ["a": 'it\'s', "b": "x\"y", "c": half(3)]
+@comptime global BIG = 1L << 70
+@comptime global S = <3, 1>
+return [SQ[5], N, NAMES["a"], NAMES["b"], NAMES["c"], BIG == 1L << 70, 3 in S, 2 in S]
+"#;
+    let c = runs_to(
+        &[("main.lsx", src)],
+        &CompileOptions::default(),
+        r#"[25, 6, "it\'s", "x"y", 1.5, true, true, false]"#,
+    );
+    let v4 = &c.outputs[0].text;
+    assert!(
+        v4.starts_with("class Lsx {\n\tstatic final SQ = [0, 1, 4, 9, 16, 25];"),
+        "{v4}"
+    );
+    assert!(
+        !v4.contains("squares") && v4.contains("return [Lsx.SQ[5], 6,"),
+        "{v4}"
+    );
+}
+
+#[test]
+fn comptime_errors() {
+    let c = build(
+        &[("main.lsx", "@comptime global X = getCell()\nreturn X")],
+        &CompileOptions::default(),
+    );
+    assert!(
+        c.errors[0]
+            .message
+            .starts_with("@comptime evaluation failed"),
+        "{:?}",
+        c.errors
+    );
+}

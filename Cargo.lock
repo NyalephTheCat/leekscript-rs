@@ -667,6 +667,7 @@ dependencies = [
 name = "leekscript-lsx"
 version = "0.27.0"
 dependencies = [
+ "leekscript-runtime",
  "leekscript-syntax",
  "leekscript-vm",
  "serde_json",
