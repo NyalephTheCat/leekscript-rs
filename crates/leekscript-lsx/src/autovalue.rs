@@ -349,7 +349,9 @@ impl VisitMut for Check<'_> {
             StmtKind::Expr(e) => self.allow(e, Accepts::All),
             StmtKind::ForIn(f) => {
                 let typed = !matches!(f.value.decl, ForDecl::None)
-                    && f.key.as_ref().is_none_or(|k| !matches!(k.decl, ForDecl::None));
+                    && f.key
+                        .as_ref()
+                        .is_none_or(|k| !matches!(k.decl, ForDecl::None));
                 if typed
                     && let Some(t) = self.a.types.get(&NodeId::of(&f.iterable))
                     && matches!(t, Type::Array(_))
@@ -370,7 +372,8 @@ impl VisitMut for Check<'_> {
                 return;
             }
             StmtKind::Class(c) => {
-                self.class.push(self.a.class_names.get(&c.name.name).copied());
+                self.class
+                    .push(self.a.class_names.get(&c.name.name).copied());
                 walk_stmt(self, s);
                 self.class.pop();
                 return;

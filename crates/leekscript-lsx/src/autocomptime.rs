@@ -29,8 +29,8 @@ use std::collections::{HashMap, HashSet};
 
 use leekscript_analysis::{Analysis, Binding, MUTATING, NodeId, analyze_program};
 use leekscript_runtime::stdlib::FUNCTIONS;
-use leekscript_syntax::{Span, Version};
 use leekscript_syntax::ast::*;
+use leekscript_syntax::{Span, Version};
 
 use crate::comptime::{CLASS, evaluate_expr_in};
 use crate::visit::*;
@@ -196,10 +196,7 @@ fn mutating(funcs: &HashMap<String, Uses>) -> HashSet<String> {
 /// The pure functions, given the globals already evaluated at build time. One that reads a
 /// table and writes into containers (itself or through its calls) is not: it could change the
 /// table, which happens at run time but not at build time.
-fn pure_functions(
-    funcs: &HashMap<String, Uses>,
-    evaluated: &HashSet<String>,
-) -> HashSet<String> {
+fn pure_functions(funcs: &HashMap<String, Uses>, evaluated: &HashSet<String>) -> HashSet<String> {
     let mutating = mutating(funcs);
     let mut pure: HashSet<String> = funcs
         .iter()
@@ -468,7 +465,10 @@ fn assigned_globals(a: &Analysis, program: &mut Program) -> HashSet<String> {
             if let Some(t) = target {
                 let t = Self::root(t);
                 if let ExprKind::Ident(n) = &t.kind
-                    && matches!(self.0.bindings.get(&NodeId::of(t)), Some(Binding::Global(_)))
+                    && matches!(
+                        self.0.bindings.get(&NodeId::of(t)),
+                        Some(Binding::Global(_))
+                    )
                 {
                     self.1.insert(n.clone());
                 }
@@ -557,7 +557,10 @@ impl VisitMut for Substitute<'_> {
     fn visit_expr(&mut self, e: &mut Expr) {
         if let ExprKind::Ident(n) = &e.kind
             && self.names.contains(n)
-            && matches!(self.a.bindings.get(&NodeId::of(&*e)), Some(Binding::Global(_)))
+            && matches!(
+                self.a.bindings.get(&NodeId::of(&*e)),
+                Some(Binding::Global(_))
+            )
         {
             *e = lsx_member(n, e.span);
             return;

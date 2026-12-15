@@ -273,7 +273,11 @@ pub(crate) fn evaluate_expr(decls: &Program, e: &Expr) -> Result<Expr, String> {
 }
 
 /// [`evaluate_expr`] with the semantics of `version` (4 or 5).
-pub(crate) fn evaluate_expr_in(decls: &Program, e: &Expr, version: Version) -> Result<Expr, String> {
+pub(crate) fn evaluate_expr_in(
+    decls: &Program,
+    e: &Expr,
+    version: Version,
+) -> Result<Expr, String> {
     let span = Span::default();
     let mut eval = Program {
         statements: crate::shake::reached(&decls.statements, crate::shake::expr_names(e)),
@@ -313,8 +317,8 @@ fn evaluate(program: &Program) -> Result<Vec<Value>, String> {
 /// [`evaluate`] in `version`.
 fn evaluate_in(program: &Program, version: Version) -> Result<Vec<Value>, String> {
     let text = print_program(program, &PrintOptions { version })
-    .map_err(|e| e.to_string())?
-    .text;
+        .map_err(|e| e.to_string())?
+        .text;
     let compiled = vm_compile(
         &text,
         &VmOptions {

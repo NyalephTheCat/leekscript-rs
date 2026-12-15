@@ -15,8 +15,9 @@ use leekscript_syntax::{IncludeResolver, ParseOptions, SourceMap, Version, parse
 use crate::print::{PrintOptions, print_program};
 use crate::visit::{VisitMut, walk_block, walk_member, walk_program, walk_stmt};
 use crate::{
-    adts, autocomptime, autounroll, autovalue, comprehensions, comptime, define, derive, dispatch, enums, extensions, generics, inline,
-    interfaces, lower, memo, modules, operators, opt, properties, specialise, types, unroll, values,
+    adts, autocomptime, autounroll, autovalue, comprehensions, comptime, define, derive, dispatch,
+    enums, extensions, generics, inline, interfaces, lower, memo, modules, operators, opt,
+    properties, specialise, structs, types, unroll, values,
 };
 
 /// Options of [`compile`].
@@ -259,6 +260,9 @@ pub fn front(
     }
     if errors.is_empty() {
         errors.extend(generics::finish(&mut program, copies));
+    }
+    if errors.is_empty() {
+        errors.extend(structs::run(&mut program));
     }
     if errors.is_empty() && options.optimize {
         autovalue::run(&mut program, sources.text());

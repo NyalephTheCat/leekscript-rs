@@ -65,6 +65,7 @@ pub mod shake;
 pub mod singleton;
 pub mod size;
 pub mod specialise;
+pub mod structs;
 pub mod tuples;
 pub mod types;
 pub mod unroll;

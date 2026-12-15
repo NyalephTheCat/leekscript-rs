@@ -2087,8 +2087,7 @@ return [string(c), string(d), string(e), string(a), a == new Vec(11, 22), [1, 2]
         let t = &c.outputs[0].text;
         // Optimised: the locals are declared `Vec` and the single-return methods inlined.
         let calls = if optimize {
-            t.contains("Vec a = new Vec(1, 2);")
-                && t.contains("a = new Vec(a.x + b.x, a.y + b.y);")
+            t.contains("Vec a = new Vec(1, 2);") && t.contains("a = new Vec(a.x + b.x, a.y + b.y);")
         } else {
             t.contains("a.plus(b).plus(a.times(3))") && t.contains("a = a.plus(b);")
         };
@@ -2666,8 +2665,8 @@ return [a.has(600), a.has(3), a.has(5), u.size(), u.bits == (a.bits | b.bits), c
 fn value_class_errors() {
     let cases = [
         (
-            "@value class A { integer x\n integer y }\nreturn 1",
-            "exactly one instance field",
+            "@value class A { integer x\n integer y = 2 }\nreturn 1",
+            "without initialiser",
         ),
         (
             "@value class A { integer x\n constructor() {} }\nreturn 1",
@@ -2952,7 +2951,9 @@ return [count(a), a[299], count(b), b[9], c[0], c[8], count(c), d]
     for (o, p) in c.outputs.iter().zip(&plain.outputs) {
         assert_eq!(o.stats.patterns, 2, "{}", o.text);
         assert!(
-            o.text.contains("fill(a, -1, 300);") && o.text.contains("push(c, [])") && o.text.contains("push(d, 0)"),
+            o.text.contains("fill(a, -1, 300);")
+                && o.text.contains("push(c, [])")
+                && o.text.contains("push(d, 0)"),
             "{}",
             o.text
         );
@@ -2966,7 +2967,12 @@ return [count(a), a[299], count(b), b[9], c[0], c[8], count(c), d]
             )
             .ops
         };
-        assert!(ops(&o.text) + 1000 < ops(&p.text), "{} vs {}", ops(&o.text), ops(&p.text));
+        assert!(
+            ops(&o.text) + 1000 < ops(&p.text),
+            "{} vs {}",
+            ops(&o.text),
+            ops(&p.text)
+        );
     }
 }
 
@@ -3092,6 +3098,91 @@ return [SQ[17], count(SQ), cube(3), BUF[0], R, count(q)]
             )
             .ops
         };
-        assert!(ops(t) + 1000 < ops(&p.text), "{} vs {}", ops(t), ops(&p.text));
+        assert!(
+            ops(t) + 1000 < ops(&p.text),
+            "{} vs {}",
+            ops(t),
+            ops(&p.text)
+        );
+    }
+}
+
+#[test]
+fn multi_field_value_classes() {
+    let src = r#"
+@value class Bits {
+	integer lo
+	integer hi
+	static final W = 64
+	Bits union(Bits o) { return new Bits(lo | o.lo, hi | o.hi) }
+	Bits shifted() { return new Bits(lo << 1, (hi << 1) | ((lo >> 63) & 1)) }
+	boolean has(integer i) { return i < W ? ((lo >> i) & 1) == 1 : ((hi >> (i - W)) & 1) == 1 }
+	integer size() { return bitCount(lo) + bitCount(hi) }
+	Bits twice() { return union(shifted()) }
+}
+function single(integer i) -> Bits {
+	if (i < 64) return new Bits(1 << i, 0)
+	return new Bits(0, 1 << (i - 64))
+}
+function grow(Bits b, integer k) -> Bits {
+	Bits s = b
+	for (var j = 0; j < k; j++) {
+		Bits t = s.shifted()
+		s = s.union(t)
+	}
+	return s
+}
+Bits a = single(62)
+var b = grow(a, 3)
+Bits c = new Bits(b.hi, b.lo)
+c = new Bits(c.hi, c.lo)
+c.lo = c.lo | 4
+var d = single(70).union(new Bits(1, 0))
+return [b.size(), b.has(62), b.has(65), b.has(66), c.has(2), c.size(), Bits.W, d.has(70), d.has(0)]
+"#;
+    let expected = "[4, true, true, false, true, 5, 64, true, true]";
+    for optimize in [false, true] {
+        let c = runs_to(
+            &[("main.lsx", src)],
+            &CompileOptions {
+                optimize,
+                ..CompileOptions::default()
+            },
+            expected,
+        );
+        let t = &c.outputs[0].text;
+        assert!(
+            t.contains("integer a__lo") && !t.contains("new Bits") && t.contains("Bits_union("),
+            "{t}"
+        );
+    }
+}
+
+#[test]
+fn multi_field_value_class_errors() {
+    for (src, message) in [
+        (
+            "@value class P { integer a\n integer b }\nP p = new P(1, 2)\ndebug(p)",
+            "used through its fields",
+        ),
+        (
+            "@value class P { integer a\n integer b\n set(integer v) { a = v } }\nP p = new P(1, 2)\np.set(3)",
+            "assign",
+        ),
+        (
+            "@value class P { integer a\n integer b }\nvar xs = [new P(1, 2)]",
+            "out of place",
+        ),
+        (
+            "@value class P { integer a\n integer b }\nfunction f() -> P { return new P(1, 2) }\nvar x = f().a",
+            "read it from a variable",
+        ),
+    ] {
+        let c = build(&[("main.lsx", src)], &CompileOptions::default());
+        let errors: Vec<String> = c.errors.iter().map(|e| c.render(e)).collect();
+        assert!(
+            errors.iter().any(|e| e.contains(message)),
+            "{src}\n{errors:?}"
+        );
     }
 }
