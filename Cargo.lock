@@ -663,6 +663,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "leekscript-lsx"
+version = "0.27.0"
+dependencies = [
+ "leekscript-syntax",
+ "leekscript-vm",
+ "serde_json",
+]
+
+[[package]]
 name = "leekscript-py"
 version = "0.27.0"
 dependencies = [
