@@ -186,3 +186,11 @@ short:
 - The editor (VS Code with the LeekScript extension) shows lsx errors in place, and hover and
   go to definition work through modules, variants and prelude methods. **Show Generated
   LeekScript** opens the v4 output with its operation lenses.
+
+
+### Where the operations go
+
+`lsc lsx build main.lsx --profile` instruments every function. At the end of each turn the AI
+prints one `debug` line per function called, `prof <tab> name <tab> calls <tab> inclusive <tab>
+exclusive`, without the instrumentation's own cost. Mark a function `@profile` to also get its
+statements: `prof-line <tab> function <tab> file:line <tab> count <tab> operations`.

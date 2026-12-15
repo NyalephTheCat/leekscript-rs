@@ -39,6 +39,9 @@ pub struct CompileOptions {
     /// The outputs run in strict mode (types inferred and checked): the optimiser keeps
     /// every expression's static type.
     pub strict: bool,
+    /// Profiling build ([`crate::profile`]): operations per function, and per statement in
+    /// `@profile` functions, reported with `debug` at the end of each turn.
+    pub profile: bool,
 }
 
 impl Default for CompileOptions {
@@ -50,6 +53,7 @@ impl Default for CompileOptions {
             features: Vec::new(),
             optimize: true,
             strict: false,
+            profile: false,
         }
     }
 }
@@ -168,6 +172,8 @@ pub struct Front {
     /// Uses whose call the passes removed → the declaration they named (a variant built
     /// into an array, an `@inline` function expanded): go to definition in the editor.
     pub links: Vec<(Span, Span)>,
+    /// The functions marked `@profile` (`f`, `Class.m`).
+    pub profiled: std::collections::HashSet<String>,
 }
 
 /// Parses the lsx program rooted at `root` (named `root_name`; includes loaded through
@@ -210,6 +216,7 @@ pub fn front(
             specialised: 0,
             dispatched: 0,
             links: Vec::new(),
+            profiled: Default::default(),
         };
     }
     walk_program(&mut StripIncludes, &mut program);
@@ -278,6 +285,7 @@ pub fn front(
     if errors.is_empty() {
         errors.extend(memo::run(&mut program));
     }
+    let profiled = profiled(&program);
     walk_program(&mut StripLsxAnnotations, &mut program);
     Front {
         sources,
@@ -287,7 +295,32 @@ pub fn front(
         specialised,
         dispatched,
         links,
+        profiled,
     }
+}
+
+/// The functions and methods marked `@profile`.
+fn profiled(program: &Program) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    let marked = |a: &[Annotation]| a.iter().any(|a| a.name.name == "profile");
+    for s in &program.statements {
+        match &s.kind {
+            StmtKind::Function(f) if marked(&f.annotations) => {
+                out.insert(f.name.name.clone());
+            }
+            StmtKind::Class(c) => {
+                for m in &c.members {
+                    if let MemberKind::Method { name, .. } = &m.kind
+                        && marked(&m.annotations)
+                    {
+                        out.insert(format!("{}.{}", c.name.name, name.name));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// The front's program lowered to plain LeekScript `version` (not optimised); with what could
@@ -390,6 +423,9 @@ pub fn compile(
             if !errors.is_empty() {
                 break;
             }
+            if options.profile {
+                crate::profile::instrument(&mut tree, version, &f.sources, &f.profiled);
+            }
             let methods = crate::size::estimate(&mut tree);
             match print_program(&tree, &PrintOptions { version }) {
                 Ok(p) => {
@@ -440,6 +476,7 @@ const LSX_ANNOTATIONS: &[&str] = &[
     "get",
     "set",
     "packed",
+    "profile",
 ];
 
 /// Removes the lsx annotations from the tree (the output is plain LeekScript).

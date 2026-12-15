@@ -186,6 +186,10 @@ enum LsxCommand {
         /// The AI runs in strict mode (the optimiser then keeps every static type).
         #[arg(long)]
         strict: bool,
+        /// Profiling build: operations per function (and per statement of `@profile`
+        /// functions), reported with `debug` at the end of each turn.
+        #[arg(long)]
+        profile: bool,
         /// Grammar of the sources (default: 5 for `.lsx` files, 4 for others).
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(4..=5))]
         source: Option<u32>,
@@ -273,6 +277,7 @@ fn main() -> ExitCode {
                     source,
                     no_opt,
                     strict,
+                    profile,
                 },
         } => lsx::build(&lsx::BuildArgs {
             features: {
@@ -284,6 +289,7 @@ fn main() -> ExitCode {
             source,
             no_opt,
             strict,
+            profile,
             file,
             out_dir: output,
             targets,

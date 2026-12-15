@@ -22,6 +22,7 @@ pub struct BuildArgs {
     pub no_opt: bool,
     pub strict: bool,
     pub source: Option<u32>,
+    pub profile: bool,
 }
 
 /// Compiles, writes `<stem>.v<N>.leek` and `<stem>.v<N>.map.json` per target, then checks
@@ -60,6 +61,7 @@ pub fn build(args: &BuildArgs) -> Result<ExitCode, String> {
         features: args.features.clone(),
         optimize: !args.no_opt,
         strict: args.strict,
+        profile: args.profile,
     };
     let compiled = compile(
         &name,

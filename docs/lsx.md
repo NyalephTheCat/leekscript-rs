@@ -35,6 +35,7 @@ lsc lsx build main.lsx --target 4 -o out -D DEBUG=true -F boss
 | `-D NAME=VALUE` | value of a `@define` constant |
 | `-F NAME` | enable the `@cfg("NAME")` declarations |
 | `--debug` | debug build: keep `@debug` code and `assert` checks (the feature `debug`) |
+| `--profile` | profiling build: calls, inclusive and exclusive operations per function (`main` for the top level), and per statement of the `@profile` functions, as `debug` lines `prof …` / `prof-line …` at the end of each turn. The instrumentation's cost is calibrated each turn and taken out (exact up to the call itself) |
 | `--strict` | the AI runs in strict mode: the optimiser keeps every static type (and can do more) |
 | `--no-opt` | the program as written, without the optimiser |
 | `--manifest FILE` | host manifest (fight functions) for checking the outputs |

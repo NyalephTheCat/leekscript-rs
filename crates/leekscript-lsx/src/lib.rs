@@ -54,6 +54,7 @@ pub mod normalize;
 pub mod operators;
 pub mod opt;
 pub mod print;
+pub mod profile;
 pub mod properties;
 pub mod scalars;
 pub mod shake;

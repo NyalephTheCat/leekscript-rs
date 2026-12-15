@@ -2840,3 +2840,34 @@ fn property_errors() {
         assert!(errors.iter().any(|e| e.contains(want)), "{src}: {errors:?}");
     }
 }
+
+#[test]
+fn profile_build_keeps_results() {
+    let src = r#"
+class A {
+    integer n = 0
+    add(integer k) { n += k; if (n > 100) return; n++ }
+}
+@profile function f(integer x) {
+    var y = x * 2
+    if (y > 10) return y - 1
+    return y + 1
+}
+var a = new A()
+for (var i = 0; i < 5; i++) a.add(f(i))
+return [a.n, f(7)]
+"#;
+    let c = runs_to(
+        &[("main.lsx", src)],
+        &CompileOptions {
+            profile: true,
+            ..CompileOptions::default()
+        },
+        "[30, 13]",
+    );
+    let v4 = &c.outputs[0].text;
+    assert!(
+        v4.contains("__lsxPReport()") && v4.contains("\"f\tmain.lsx:7\""),
+        "{v4}"
+    );
+}
