@@ -2217,3 +2217,58 @@ return [string(sum(vs, new Vec(0, 0))), sum([1, 2, 3], 0), string(best(vs)), bes
         c.errors
     );
 }
+
+#[test]
+fn comprehensions_and_pipelines() {
+    let lifted = r#"
+function twice(x) { return x * 2 }
+function add(x, y) { return x + y }
+var xs = [1, 2, 3, 4, 5, 6]
+var evens = [x * x for x in xs if x % 2 == 0]
+var pairs = [x + y for x in [1, 2] for y in [10, 20]]
+var keys = [k + ":" + v for k : v in ["a", "b"]]
+var total = 0
+total = xs |> sum
+var piped = 5 |> twice |> add(1)
+var mapped = xs |> arrayMap((x) => x + 1) |> count
+var x = 3
+var inline = count([y for y in xs if y > x]) + 1
+return [evens, pairs, keys, total, piped, mapped, inline, x]
+"#;
+    let kept = r#"
+var xs = [1, 2, 3, 4, 5, 6]
+var n = 0
+while (count([z for z in xs if z > n]) > 2) n++
+var f = (k) => [k * z for z in xs]
+var nested = [[a * b for b in [1, 2]] for a in [1, 2, 3]]
+return [n, f(10), nested, [x for x in xs if x > 1 if x < 4] |> count]
+"#;
+    for optimize in [false, true] {
+        let options = CompileOptions {
+            optimize,
+            ..CompileOptions::default()
+        };
+        let c = runs_to(
+            &[("main.lsx", lifted)],
+            &options,
+            r#"[[4, 16, 36], [11, 21, 12, 22], ["0:a", "1:b"], 21.0, 11, 6, 4, 3]"#,
+        );
+        let t = &c.outputs[0].text;
+        assert!(
+            !t.contains("function ()")
+                && t.contains("push(evens, ")
+                && (optimize || t.contains("add(twice(5), 1)")),
+            "{t}"
+        );
+        let c = runs_to(
+            &[("main.lsx", kept)],
+            &options,
+            "[4, [10, 20, 30, 40, 50, 60], [[1, 2], [2, 4], [3, 6]], 2]",
+        );
+        let t = &c.outputs[0].text;
+        assert!(
+            t.contains("while (count((function ()") && t.contains("push(nested, "),
+            "{t}"
+        );
+    }
+}

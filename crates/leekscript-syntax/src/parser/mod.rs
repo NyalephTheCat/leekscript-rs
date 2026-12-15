@@ -111,6 +111,10 @@ pub(crate) struct Parser<'s> {
     pub(crate) lsx: bool,
     /// lsx destructuring temporaries made so far.
     pub(crate) destructures: usize,
+    /// lsx: comprehensions read so far (their result variables `__lsxC{n}`).
+    pub(crate) comprehensions: usize,
+    /// lsx: reading a pipeline stage (a `|>` ends it).
+    pub(crate) pipe_stage: bool,
 }
 
 impl<'s> Parser<'s> {
@@ -141,6 +145,8 @@ impl<'s> Parser<'s> {
             arrow_memo: None,
             lsx: false,
             destructures: 0,
+            comprehensions: 0,
+            pipe_stage: false,
         }
     }
 

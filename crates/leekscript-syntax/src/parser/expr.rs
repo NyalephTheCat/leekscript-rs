@@ -173,6 +173,23 @@ impl Parser<'_> {
                     Operand::Skipped => {}
                 }
             } else {
+                if self.lsx && self.pipe_ahead() {
+                    if self.pipe_stage {
+                        break;
+                    }
+                    // `lhs |> stage`: the stage applies to the operand on the right of the
+                    // assignments and ternaries read so far (a pipe binds looser than `||`).
+                    let lhs = match std::mem::replace(&mut tree, Tree::new(self.version)).finish() {
+                        Ok(e) => e,
+                        Err(_) => {
+                            let span = self.cur().span;
+                            return Err(self.fatal(ErrorCode::UncompleteExpression, span));
+                        }
+                    };
+                    let piped = self.read_pipe(lhs, flags)?;
+                    tree.add_operand(Node::Leaf(piped));
+                    continue;
+                }
                 match self.read_operator(&mut tree, flags)? {
                     Step::Operand => operand = true,
                     Step::Operator => {}
@@ -856,6 +873,173 @@ impl Parser<'_> {
     }
 
     /// `[` in the operand state: array, map or interval (spec §6.9 rule 1).
+    /// lsx: a `|` immediately followed by `>`.
+    fn pipe_ahead(&self) -> bool {
+        let (a, b) = (self.cur(), self.peek(1));
+        a.is_op("|") && b.is_op(">") && a.span.end == b.span.start
+    }
+
+    /// lsx `lhs |> stage` (the current token is the `|`): `stage(lhs)`, `f(a) → f(lhs, a)`.
+    fn read_pipe(&mut self, lhs: Expr, flags: ExprFlags) -> PResult<Expr> {
+        self.bump();
+        self.bump();
+        let saved = self.pipe_stage;
+        self.pipe_stage = true;
+        let stage = self.read_expr(ExprFlags {
+            statement: false,
+            ..flags
+        });
+        self.pipe_stage = saved;
+        let stage = stage?;
+        // A stage is a function: a name, a member, a call (`f(a)` → `f(lhs, a)`) or a
+        // function value.
+        if !matches!(
+            stage.kind,
+            ExprKind::Ident(_)
+                | ExprKind::Member { .. }
+                | ExprKind::Call { .. }
+                | ExprKind::Paren(_)
+                | ExprKind::Lambda(_)
+                | ExprKind::Function(_)
+        ) {
+            return Err(self.fatal(ErrorCode::OperatorUnexpected, stage.span));
+        }
+        Ok(pipe_into(lhs, stage))
+    }
+
+    /// lsx `[e for x in xs if c …]` (`first` = `e` read, the current token is `for`): an
+    /// immediately called function filling an array, which the compiler turns into
+    /// statements where it can.
+    fn comprehension(&mut self, open: Span, element: Expr) -> PResult<Expr> {
+        enum Clause {
+            For(Option<Ident>, Ident, Expr),
+            If(Expr),
+        }
+        let mut clauses = Vec::new();
+        loop {
+            if self.cur().is_kw(Keyword::For) {
+                self.bump();
+                let name = |p: &mut Self| -> PResult<Ident> {
+                    let t = p.cur().clone();
+                    if t.kind != TokenKind::Ident {
+                        return Err(p.fatal(ErrorCode::VarNameExpected, t.span));
+                    }
+                    p.bump();
+                    Ok(Ident {
+                        name: t.text,
+                        span: t.span,
+                    })
+                };
+                let first = name(self)?;
+                let (key, value) = if self.cur().is_op(":") {
+                    self.bump();
+                    (Some(first), name(self)?)
+                } else {
+                    (None, first)
+                };
+                if !self.at_text_kw(Keyword::In, "in") {
+                    return Err(self.fatal_after(ErrorCode::KeywordInExpected));
+                }
+                self.bump();
+                let iterable = self.read_expr(Self::list_flags())?;
+                clauses.push(Clause::For(key, value, iterable));
+            } else if self.cur().is_kw(Keyword::If) {
+                self.bump();
+                clauses.push(Clause::If(self.read_expr(Self::list_flags())?));
+            } else {
+                break;
+            }
+        }
+        if self.cur().kind != TokenKind::RBracket {
+            let span = self.cur().span;
+            return Err(self.fatal(ErrorCode::ClosingSquareBracketExpected, span));
+        }
+        let close = self.bump().span;
+        let span = open.to(close);
+        let result = format!("__lsxC{}", self.comprehensions);
+        self.comprehensions += 1;
+        let ident = |name: &str, span: Span| Expr {
+            kind: ExprKind::Ident(name.to_string()),
+            span,
+        };
+        let stmt = |kind: StmtKind| Stmt { kind, span };
+        // Inside out: push, then each clause around it.
+        let es = element.span;
+        let mut body = stmt(StmtKind::Expr(Expr {
+            kind: ExprKind::Call {
+                callee: Box::new(ident("push", es)),
+                args: vec![ident(&result, es), element],
+            },
+            span: es,
+        }));
+        for c in clauses.into_iter().rev() {
+            let inner = Body::Block(Block {
+                statements: vec![body],
+                span,
+            });
+            body = stmt(match c {
+                Clause::If(cond) => StmtKind::If(IfStmt {
+                    cond,
+                    then_body: inner,
+                    else_branch: None,
+                }),
+                Clause::For(key, value, iterable) => {
+                    let binding = |name: Ident| ForBinding {
+                        decl: ForDecl::Var(name.span),
+                        reference: None,
+                        name,
+                    };
+                    StmtKind::ForIn(Box::new(ForInStmt {
+                        key: key.map(binding),
+                        value: binding(value),
+                        iterable,
+                        body: inner,
+                    }))
+                }
+            });
+        }
+        let declare = stmt(StmtKind::Var(VarDecl {
+            annotations: Vec::new(),
+            kind: DeclKind::Var(open),
+            items: vec![VarItem {
+                name: Ident {
+                    name: result.clone(),
+                    span: open,
+                },
+                init: Some(Expr {
+                    kind: ExprKind::Array(Vec::new()),
+                    span: open,
+                }),
+                span: open,
+            }],
+        }));
+        let ret = stmt(StmtKind::Return(ReturnStmt {
+            optional: false,
+            value: Some(ident(&result, close)),
+        }));
+        let function = Expr {
+            kind: ExprKind::Function(Box::new(FunctionExpr {
+                params: Vec::new(),
+                ret: None,
+                body: Block {
+                    statements: vec![declare, body, ret],
+                    span,
+                },
+            })),
+            span,
+        };
+        Ok(Expr {
+            kind: ExprKind::Call {
+                callee: Box::new(Expr {
+                    kind: ExprKind::Paren(Box::new(function)),
+                    span,
+                }),
+                args: Vec::new(),
+            },
+            span,
+        })
+    }
+
     fn read_bracket_literal(&mut self) -> PResult<Expr> {
         let open = self.bump().span;
         if self.cur().is_op(":") {
@@ -881,6 +1065,9 @@ impl Parser<'_> {
             return self.interval_rest(open, None, true);
         }
         let first = self.read_expr(Self::list_flags())?;
+        if self.lsx && self.cur().is_kw(Keyword::For) {
+            return self.comprehension(open, first);
+        }
         if self.cur().is_op(":") {
             return self.map_rest(open, first);
         }
@@ -1354,5 +1541,62 @@ impl Parser<'_> {
         } else {
             lambda
         }))
+    }
+}
+
+/// `lhs |> stage` applied to the operand right of `lhs`'s assignments and ternaries.
+fn pipe_into(lhs: Expr, stage: Expr) -> Expr {
+    match lhs.kind {
+        ExprKind::Binary {
+            op,
+            op_span,
+            left,
+            right,
+        } if op.is_assignment() => Expr {
+            kind: ExprKind::Binary {
+                op,
+                op_span,
+                left,
+                right: Box::new(pipe_into(*right, stage)),
+            },
+            span: lhs.span,
+        },
+        ExprKind::Ternary {
+            cond,
+            then,
+            otherwise,
+        } => Expr {
+            kind: ExprKind::Ternary {
+                cond,
+                then,
+                otherwise: Box::new(pipe_into(*otherwise, stage)),
+            },
+            span: lhs.span,
+        },
+        kind => {
+            let value = Expr {
+                kind,
+                span: lhs.span,
+            };
+            let span = value.span.to(stage.span);
+            let kind = match stage.kind {
+                ExprKind::Call { callee, mut args } => {
+                    args.insert(0, value);
+                    ExprKind::Call { callee, args }
+                }
+                ExprKind::Ident(_) | ExprKind::Member { .. } => ExprKind::Call {
+                    callee: Box::new(stage),
+                    args: vec![value],
+                },
+                _ => ExprKind::Call {
+                    callee: Box::new(Expr {
+                        span: stage.span,
+                        kind: ExprKind::Paren(Box::new(stage)),
+                    }),
+                    args: vec![value],
+                },
+            };
+            Expr { kind, span }
+        }
     }
 }

@@ -29,6 +29,7 @@
 //! Design: leekwars-dev `docs/design/bloom.md` §3.
 
 pub mod compile;
+pub mod comprehensions;
 pub mod comptime;
 pub mod copy;
 pub mod ctor;
