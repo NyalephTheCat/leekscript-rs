@@ -76,8 +76,8 @@ pub fn generate(ws: &mut Workspace, path: &Path, out: Option<&Path>) -> Result<V
             "path": file.to_string_lossy(),
             "lines": o.text.lines().count(),
             "stats": format!(
-                "{} inlined, {} null tests, {} compound assignments, {} divisions, {} constructors, {} copies, {} cached reads, {} specialised",
-                s.inlined, s.null_tests, s.compound, s.halvings, s.constructors, s.copies, s.hoisted, s.specialised
+                "{} inlined, {} null tests, {} compound assignments, {} divisions, {} constructors, {} copies, {} cached reads, {} specialised, {} constants folded",
+                s.inlined, s.null_tests, s.compound, s.halvings, s.constructors, s.copies, s.hoisted, s.specialised, s.folded
             ),
         }));
     }

@@ -56,6 +56,8 @@ pub struct Stats {
     pub hoisted: usize,
     /// Copies of functions specialised for literal arguments ([`crate::specialise`]).
     pub specialised: usize,
+    /// Constants propagated and expressions folded ([`crate::fold`]).
+    pub folded: usize,
 }
 
 /// Optimises `program` (the text its spans index is `source`) for `version`, run in
@@ -94,6 +96,8 @@ pub fn optimize(program: &mut Program, source: &str, version: Version, strict: b
         let mut ap = Apply { plan: p.plan };
         walk_program(&mut ap, program);
     }
+    // Inlining has exposed constant arguments.
+    stats.folded = crate::fold::run(program);
     // Last: inlined getters have become field reads.
     let a = analyze_program(program, source, version.number(), strict);
     stats.hoisted = crate::hoist::run(program, &a);

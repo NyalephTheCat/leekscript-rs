@@ -9,7 +9,8 @@
 //! * Folding: `!`, `&&`, `||`, `==`, `!=` on boolean, integer and string literals, `<`, `<=`,
 //!   `>`, `>=` on integers, ternaries
 //!   and `if`/`else` on a literal condition are reduced, so `if (DEBUG) log(…)` disappears
-//!   from a build where `DEBUG` is `false`.
+//!   from a build where `DEBUG` is `false`. Optimised builds also fold arithmetic on literals
+//!   ([`fold_value`]).
 //!
 //! A local variable or parameter named like a `@define` constant would be replaced too:
 //! constants are meant to be named in capitals, apart from local names.
@@ -74,7 +75,13 @@ pub fn run(program: &mut Program, options: &CompileOptions) -> Vec<Error> {
         errors: &mut errors,
     };
     walk_program(&mut sub, program);
-    walk_program(&mut Fold, program);
+    walk_program(
+        &mut Fold {
+            arith: options.optimize,
+            folded: 0,
+        },
+        program,
+    );
     fold_statements(&mut program.statements);
     errors
 }
@@ -253,17 +260,149 @@ fn bool_expr(b: bool, span: Span) -> Expr {
     }
 }
 
-struct Fold;
+/// Folds literal conditions (and literal arithmetic when `arith`).
+pub(crate) struct Fold {
+    pub arith: bool,
+    /// Expressions folded so far.
+    pub folded: usize,
+}
 
-/// Folds literal conditions in `b` (see the module documentation).
+/// Folds literal conditions and arithmetic in `b` (see the module documentation).
 pub(crate) fn fold_block(b: &mut Block) {
-    Fold.visit_block(b);
+    Fold {
+        arith: true,
+        folded: 0,
+    }
+    .visit_block(b);
+}
+
+/// A literal operand of an arithmetic fold.
+#[derive(Debug, Clone, PartialEq)]
+enum Num {
+    Int(i64),
+    Real(f64),
+    Str(String),
+}
+
+fn num(e: &Expr) -> Option<Num> {
+    match &e.kind {
+        ExprKind::Number(NumberLit { value, .. }) => match value {
+            NumberValue::Integer(i) => Some(Num::Int(*i)),
+            NumberValue::Real(r) => Some(Num::Real(*r)),
+            NumberValue::BigInteger(_) => None,
+        },
+        ExprKind::String(s) => Some(Num::Str(s.value.clone())),
+        ExprKind::Paren(x) => num(x),
+        _ => None,
+    }
+}
+
+fn real_of(n: &Num) -> Option<f64> {
+    match n {
+        Num::Int(i) => Some(*i as f64),
+        Num::Real(r) => Some(*r),
+        Num::Str(_) => None,
+    }
+}
+
+/// The literal for a folded value (`None` when it has no exact literal: `i64::MIN`, a
+/// non-finite real, a string that cannot be quoted).
+fn num_expr(n: Num, span: Span) -> Option<Expr> {
+    match n {
+        Num::Int(i) if i != i64::MIN => Some(crate::comptime::number(
+            i.unsigned_abs().to_string(),
+            i < 0,
+            NumberValue::Integer(i),
+            span,
+        )),
+        Num::Real(r) if r.is_finite() => {
+            let mut raw = format!("{}", r.abs());
+            if !raw.contains('.') {
+                raw.push_str(".0");
+            }
+            Some(crate::comptime::number(
+                raw,
+                r.is_sign_negative(),
+                NumberValue::Real(r),
+                span,
+            ))
+        }
+        Num::Str(s) => crate::comptime::string(&s, span).ok(),
+        _ => None,
+    }
+}
+
+/// `e` computed at build time when it is arithmetic on literals: integer `+ - * \ %` (wrapping
+/// like the VM, no division by zero), bit operations and shifts, real `+ - * /` (finite
+/// results), unary `-` and `~`, and string concatenation with strings and integers. Booleans,
+/// `null`, big integers and `**` stay (their conversions differ between versions).
+pub(crate) fn fold_value(e: &Expr) -> Option<Expr> {
+    let span = e.span;
+    let v = match &e.kind {
+        ExprKind::Unary { op, operand, .. } => match (op, num(operand)?) {
+            (UnaryOp::Neg, Num::Int(i)) => Num::Int(i.checked_neg()?),
+            (UnaryOp::Neg, Num::Real(r)) => Num::Real(-r),
+            (UnaryOp::BitNot, Num::Int(i)) => Num::Int(!i),
+            _ => return None,
+        },
+        ExprKind::Binary {
+            op, left, right, ..
+        } => {
+            let (a, b) = (num(left)?, num(right)?);
+            match (op, &a, &b) {
+                (BinaryOp::Add, Num::Str(x), Num::Str(y)) => Num::Str(format!("{x}{y}")),
+                (BinaryOp::Add, Num::Str(x), Num::Int(y)) => Num::Str(format!("{x}{y}")),
+                (BinaryOp::Add, Num::Int(x), Num::Str(y)) => Num::Str(format!("{x}{y}")),
+                (_, Num::Str(_), _) | (_, _, Num::Str(_)) => return None,
+                (op, Num::Int(x), Num::Int(y)) => {
+                    let (x, y) = (*x, *y);
+                    let s = (y & 63) as u32;
+                    Num::Int(match op {
+                        BinaryOp::Add => x.wrapping_add(y),
+                        BinaryOp::Sub => x.wrapping_sub(y),
+                        BinaryOp::Mul => x.wrapping_mul(y),
+                        BinaryOp::IntDiv if y != 0 => x.wrapping_div(y),
+                        BinaryOp::Mod if y != 0 => x.wrapping_rem(y),
+                        BinaryOp::BitAnd => x & y,
+                        BinaryOp::BitOr => x | y,
+                        BinaryOp::BitXor => x ^ y,
+                        BinaryOp::Shl => x.wrapping_shl(s),
+                        BinaryOp::Shr => x.wrapping_shr(s),
+                        BinaryOp::UShr => ((x as u64) >> s) as i64,
+                        BinaryOp::Div if y != 0 => {
+                            return num_expr(Num::Real(x as f64 / y as f64), span);
+                        }
+                        _ => return None,
+                    })
+                }
+                (op, a, b) => {
+                    let (x, y) = (real_of(a)?, real_of(b)?);
+                    Num::Real(match op {
+                        BinaryOp::Add => x + y,
+                        BinaryOp::Sub => x - y,
+                        BinaryOp::Mul => x * y,
+                        BinaryOp::Div => x / y,
+                        _ => return None,
+                    })
+                }
+            }
+        }
+        _ => return None,
+    };
+    num_expr(v, span)
 }
 
 impl VisitMut for Fold {
     fn visit_expr(&mut self, e: &mut Expr) {
         walk_expr(self, e);
         let span = e.span;
+        if self.arith
+            && let Some(f) = fold_value(e)
+        {
+            *e = f;
+            self.folded += 1;
+            return;
+        }
         let folded = match &mut e.kind {
             ExprKind::Unary {
                 op: UnaryOp::Not | UnaryOp::NotKeyword,
@@ -344,6 +483,7 @@ impl VisitMut for Fold {
         };
         if let Some(f) = folded {
             *e = f;
+            self.folded += 1;
         }
     }
 
@@ -363,7 +503,7 @@ impl VisitMut for Fold {
 /// Replaces each `if` on a literal condition by the branch it takes (spliced into the list
 /// when braced; scoping is kept by the target's block rules: v4 and v5 both scope a braced
 /// body, so a taken branch declaring variables stays an `if (true)` block).
-fn fold_statements(stmts: &mut Vec<Stmt>) {
+pub(crate) fn fold_statements(stmts: &mut Vec<Stmt>) {
     let mut out: Vec<Stmt> = Vec::with_capacity(stmts.len());
     for s in stmts.drain(..) {
         // A spliced branch ending the block: what follows is unreachable (and refused after

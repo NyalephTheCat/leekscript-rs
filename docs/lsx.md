@@ -71,6 +71,7 @@ conformance cases: same results, fewer operations).
 | copies | `clone(instance)` through the field initialisers |
 | caching | repeated reads (`this.f`, `o.f`, `count(a)`, `a[i]`) cached in locals out of loops and across runs of statements, when nothing in between can change them |
 | specialisation | a function or static method called with a literal argument gets a copy with it folded in, when that removes branches |
+| constants | locals initialised with a literal and never written, and `static final` scalars, replaced by their literal where an operator, condition or index reads them; arithmetic, bit operations and string concatenation on literals computed (`y * 2 + 1` costs 3, a literal 0) |
 
 ## Editors
 

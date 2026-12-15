@@ -51,12 +51,19 @@ struct Def {
     body: Block,
 }
 
+/// Whether annotations keep a function as one: `@memo` (copies would split its cache).
+fn single(annotations: &[Annotation]) -> bool {
+    annotations.iter().any(|a| a.name.name == "memo")
+}
+
 /// The functions and static methods that may be specialised.
 fn definitions(program: &Program) -> HashMap<Target, Def> {
     let mut out = HashMap::new();
     for s in &program.statements {
         match &s.kind {
-            StmtKind::Function(f) if f.type_params.is_empty() && eligible(&f.params) => {
+            StmtKind::Function(f)
+                if f.type_params.is_empty() && eligible(&f.params) && !single(&f.annotations) =>
+            {
                 out.insert(
                     Target::Top(f.name.name.clone()),
                     Def {
@@ -76,6 +83,7 @@ fn definitions(program: &Program) -> HashMap<Target, Def> {
                     } = &m.kind
                         && m.static_span.is_some()
                         && eligible(params)
+                        && !single(&m.annotations)
                     {
                         out.insert(
                             Target::Static(c.name.name.clone(), name.name.clone(), params.len()),

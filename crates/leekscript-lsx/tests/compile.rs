@@ -1140,3 +1140,58 @@ return [a, s, Array.count(a), String.length("abc"), Math.max(2, 9)]
         "{errors:?}"
     );
 }
+
+#[test]
+fn constants_propagated_and_folded() {
+    let src = r#"
+global n = 100
+class K {
+    static final W = 12
+    static final NAME = "k"
+    static final R = 0.5
+    private static final P = 3
+    static lin(x) { return x * W + R + P }
+    static shadow(W) { return W * 2 }
+}
+function f(a) {
+    var n2 = 7
+    var m = 3
+    m += a
+    real r = 2.0
+    var s = "x" + n2 + K.NAME
+    var out = [n2 * 2 + 1, m, r * 4, s, n, 1 << 8, ~0xFF00, 7 / 2, 7 \ 2, -7 % 3, K.W * K.W, K.lin(2), K.shadow(5)]
+    if (true) {
+        var inner = 5
+        push(out, inner * inner)
+    }
+    var l = (x) => x + n2
+    push(out, l(1))
+    var k = 1
+    var map = [k: 2]
+    push(out, map)
+    return out
+}
+return f(1)
+"#;
+    let expected =
+        "[15, 4, 8.0, \"x7k\", 100, 256, -65281, 3.5, 3, -1, 144, 27.5, 10, 25, 8, [1 : 2]]";
+    let c = runs_to(&[("main.lsx", src)], &CompileOptions::default(), expected);
+    for o in &c.outputs {
+        let t = &o.text;
+        assert!(o.stats.folded > 0, "{t}");
+        // Locals, statics (bare in their class, qualified elsewhere) and arithmetic.
+        for folded in [
+            "x * 12 + 0.5 + 3",
+            "'x7k'",
+            "[15, m, 8.0, s, n, 256, -65281, 3.5, 3, -1, 144",
+            "push(out, 25)",
+            "(x + 7)",
+        ] {
+            assert!(t.contains(folded), "{folded}\n{t}");
+        }
+        // Map keys and arguments keep the variable; the global and the parameter stay.
+        assert!(t.contains("[k : 2]") || t.contains("[k: 2]"), "{t}");
+        assert!(t.contains("return W * 2"), "{t}");
+        assert!(!t.contains("var inner") && !t.contains("var n2"), "{t}");
+    }
+}

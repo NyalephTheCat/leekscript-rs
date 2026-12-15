@@ -262,7 +262,7 @@ fn evaluate(program: &Program) -> Result<Vec<Value>, String> {
 
 // -- values to literals ----------------------------------------------------------------------------
 
-fn number(raw: String, negative: bool, value: NumberValue, span: Span) -> Expr {
+pub(crate) fn number(raw: String, negative: bool, value: NumberValue, span: Span) -> Expr {
     Expr {
         kind: ExprKind::Number(NumberLit {
             raw,
@@ -275,7 +275,7 @@ fn number(raw: String, negative: bool, value: NumberValue, span: Span) -> Expr {
 
 /// A string literal whose value is `s`: single quotes (no v5 interpolation) unless `s` holds a
 /// `'`; double quotes then, refused if `s` also holds `${`.
-fn string(s: &str, span: Span) -> Result<Expr, String> {
+pub(crate) fn string(s: &str, span: Span) -> Result<Expr, String> {
     let single = !s.contains('\'');
     if !single && s.contains("${") {
         return Err("a string holding both ' and ${".into());

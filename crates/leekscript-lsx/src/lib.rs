@@ -19,6 +19,7 @@
 //! | constructor field assignments as field initialisers | [`ctor`] |
 //! | `clone(instance)` through the class's field initialisers | [`copy`] |
 //! | repeated reads (fields, `count`, indexes) cached out of loops and across statements | [`hoist`] |
+//! | constant locals and `static final` scalars propagated, arithmetic folded | [`fold`] |
 //!
 //! Design: leekwars-dev `docs/design/bloom.md` §3.
 
@@ -29,6 +30,7 @@ pub mod ctor;
 pub mod define;
 pub mod derive;
 pub mod enums;
+pub mod fold;
 pub mod hoist;
 pub mod inline;
 pub mod lower;
