@@ -213,3 +213,59 @@ fn comptime_errors() {
         c.errors
     );
 }
+
+#[test]
+fn inline_functions() {
+    let src = r#"
+@define global W = 35
+@inline function x(c) { return c % W }
+@inline function y(c) { return c \ W }
+@inline function dist(a, b) { return abs(x(a) - x(b)) + abs(y(a) - y(b)) }
+@inline function twice(v) { return v + v }
+function f() { return 3 }
+var n = 0
+var t = twice(f())
+var u = dist(36, 72)
+var keep = twice
+return [u, t, keep(2)]
+"#;
+    let c = runs_to(
+        &[("main.lsx", src)],
+        &CompileOptions::default(),
+        "[2, 6, 4]",
+    );
+    let v4 = &c.outputs[0].text;
+    // dist and x/y inlined and removed; twice kept (used as a value, and its call with a
+    // complex argument used twice stays a call).
+    assert!(
+        !v4.contains("function dist") && !v4.contains("function x"),
+        "{v4}"
+    );
+    assert!(
+        v4.contains("function twice") && v4.contains("var t = twice(f());"),
+        "{v4}"
+    );
+    assert!(
+        v4.contains("var u = abs(36 % 35 - 72 % 35) + abs(36 \\ 35 - 72 \\ 35);"),
+        "{v4}"
+    );
+}
+
+#[test]
+fn inline_saves_operations() {
+    let body = "var s = 0\nfor (var i = 0; i < 1000; i++) { s += sq(i) }\nreturn s";
+    let plain = format!("function sq(v) {{ return v * v }}\n{body}");
+    let inlined = format!("@inline function sq(v) {{ return v * v }}\n{body}");
+    let ops = |src: &str| {
+        let c = runs_to(
+            &[("main.lsx", src)],
+            &CompileOptions {
+                targets: vec![Version::V4],
+                ..CompileOptions::default()
+            },
+            "332833500",
+        );
+        run(&c.outputs[0].text, &RunOptions::default()).ops
+    };
+    assert_eq!(ops(&plain) - ops(&inlined), 1000);
+}

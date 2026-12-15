@@ -14,7 +14,7 @@ use leekscript_syntax::{IncludeResolver, ParseOptions, SourceMap, Version, parse
 
 use crate::print::{PrintOptions, print_program};
 use crate::visit::{VisitMut, walk_block, walk_member, walk_program, walk_stmt};
-use crate::{comptime, define, lower};
+use crate::{comptime, define, inline, lower};
 
 /// Options of [`compile`].
 #[derive(Debug, Clone)]
@@ -166,6 +166,9 @@ pub fn compile(
     errors.extend(define::run(&mut program, options));
     if errors.is_empty() {
         errors.extend(comptime::run(&mut program));
+    }
+    if errors.is_empty() {
+        errors.extend(inline::run(&mut program));
     }
     walk_program(&mut StripLsxAnnotations, &mut program);
     let mut outputs = Vec::new();

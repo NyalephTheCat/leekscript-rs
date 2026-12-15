@@ -9,6 +9,7 @@
 //! | `include` bundled into one file | [`compile`] |
 //! | `@define` constants, `@cfg` declarations, dead branches folded | [`define`] |
 //! | `@comptime` functions and globals evaluated at build time, tables as `static final` | [`comptime`] |
+//! | `@inline` functions expanded at their calls | [`inline`] |
 //! | v5-only syntax lowered for a v4 output | [`lower`] |
 //!
 //! Design: leekwars-dev `docs/design/bloom.md` §3.
@@ -16,6 +17,7 @@
 pub mod compile;
 pub mod comptime;
 pub mod define;
+pub mod inline;
 pub mod lower;
 pub mod normalize;
 pub mod print;
