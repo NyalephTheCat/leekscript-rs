@@ -27,8 +27,11 @@
 //!   assignment of the field, `f = e` / `f op= e`, becomes `return e` / `return f op e`, so it
 //!   inlines too.
 //! - Static members stay in the class (`C.EMPTY`); the class goes when only instance members
-//!   remain. No parent, subclass, interface, type parameter or constructor; values compare by
-//!   value (`==` is the field's), and two variables never share one.
+//!   remain. No interface, type parameter or constructor; values compare by value (`==` is the
+//!   field's), and two variables never share one.
+//! - `@value class D extends C` (C a value class): D is C's field with C's methods it does not
+//!   redefine; a D stands where a C is expected. Calls resolve by static type, so a redefined
+//!   method must agree with C's on D's values (a specialisation, not dynamic dispatch).
 
 use std::collections::{HashMap, HashSet};
 
@@ -93,9 +96,118 @@ fn is_value(c: &ClassDecl) -> bool {
     c.annotations.iter().any(|a| a.name.name == "value")
 }
 
+/// `@value class D extends C` (C a `@value` class of one field): D is C's field and the
+/// methods of C that D does not define, copied into D. The parent stays named for the
+/// analysis (a D stands where a C is expected); calls resolve by static type, so a method D
+/// redefines must agree with C's on D's values (a specialisation).
+fn inherit(program: &mut Program, errors: &mut Vec<Error>) {
+    let one_field = |c: &ClassDecl| {
+        c.members
+            .iter()
+            .filter(|m| m.static_span.is_none() && matches!(m.kind, MemberKind::Field { .. }))
+            .count()
+    };
+    let classes: HashMap<String, usize> = program
+        .statements
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| match &s.kind {
+            StmtKind::Class(c) if is_value(c) => Some((c.name.name.clone(), i)),
+            _ => None,
+        })
+        .collect();
+    let mut done: HashSet<String> = HashSet::new();
+    let names: Vec<String> = classes.keys().cloned().collect();
+    for name in names {
+        // The chain from `name` up to its first value ancestor already done (or the root).
+        let mut chain = Vec::new();
+        let mut at = name.clone();
+        loop {
+            if done.contains(&at) || chain.contains(&at) {
+                break;
+            }
+            chain.push(at.clone());
+            let StmtKind::Class(c) = &program.statements[classes[&at]].kind else {
+                unreachable!()
+            };
+            match &c.extends {
+                Some(p) if classes.contains_key(&p.name) => at = p.name.clone(),
+                _ => break,
+            }
+        }
+        // Parents first.
+        for child in chain.into_iter().rev() {
+            done.insert(child.clone());
+            let StmtKind::Class(c) = &program.statements[classes[&child]].kind else {
+                unreachable!()
+            };
+            let Some(parent) = c.extends.clone() else {
+                continue;
+            };
+            let Some(&pi) = classes.get(&parent.name) else {
+                continue;
+            };
+            let StmtKind::Class(pc) = &program.statements[pi].kind else {
+                unreachable!()
+            };
+            if one_field(pc) != 1 || !pc.type_params.is_empty() {
+                errors.push(Error::new(
+                    format!(
+                        "@value class {child}: its parent {} must be a @value class of one field",
+                        parent.name
+                    ),
+                    parent.span,
+                ));
+                continue;
+            }
+            if one_field(c) != 0 {
+                errors.push(Error::new(
+                    format!(
+                        "@value class {child}: no field of its own (it is its parent {}'s)",
+                        parent.name
+                    ),
+                    c.name.span,
+                ));
+                continue;
+            }
+            let own: HashSet<String> = c
+                .members
+                .iter()
+                .filter_map(|m| match &m.kind {
+                    MemberKind::Method { name, .. } if m.static_span.is_none() => {
+                        Some(name.name.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            let inherited: Vec<ClassMember> = pc
+                .members
+                .iter()
+                .filter(|m| {
+                    m.static_span.is_none()
+                        && match &m.kind {
+                            MemberKind::Field { .. } => true,
+                            MemberKind::Method { name, .. } => !own.contains(&name.name),
+                            MemberKind::Constructor { .. } => false,
+                        }
+                })
+                .cloned()
+                .collect();
+            let StmtKind::Class(c) = &mut program.statements[classes[&child]].kind else {
+                unreachable!()
+            };
+            c.members.splice(0..0, inherited);
+        }
+    }
+}
+
 /// Lowers the value classes of `program` (spans in `source`).
 pub fn run(program: &mut Program, source: &str) -> Vec<Error> {
     let mut errors = Vec::new();
+    inherit(program, &mut errors);
+    if !errors.is_empty() {
+        return errors;
+    }
     let mut values: Vec<Value> = Vec::new();
     let mut by_name: HashMap<String, usize> = HashMap::new();
     for s in &program.statements {
@@ -112,15 +224,20 @@ pub fn run(program: &mut Program, source: &str) -> Vec<Error> {
             continue;
         }
         let span = c.name.span;
+        let value_parent = c.extends.as_ref().is_some_and(|p| {
+            program.statements.iter().any(
+                |s| matches!(&s.kind, StmtKind::Class(pc) if pc.name.name == p.name && is_value(pc)),
+            )
+        });
         if !c.type_params.is_empty()
-            || c.extends.is_some()
+            || (c.extends.is_some() && !value_parent)
             || !c.implements.is_empty()
             || c.interface
             || c.enum_constants.is_some()
         {
             errors.push(Error::new(
                 format!(
-                    "@value class {}: no type parameters, parent class or interfaces",
+                    "@value class {}: no type parameters, interfaces or parent but a @value class",
                     c.name.name
                 ),
                 span,
@@ -169,6 +286,7 @@ pub fn run(program: &mut Program, source: &str) -> Vec<Error> {
         if let StmtKind::Class(c) = &s.kind
             && let Some(p) = &c.extends
             && by_name.contains_key(&p.name)
+            && !by_name.contains_key(&c.name.name)
         {
             errors.push(Error::new(
                 format!("{} cannot extend the @value class {}", c.name.name, p.name),

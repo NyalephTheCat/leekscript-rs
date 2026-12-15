@@ -4125,3 +4125,54 @@ return [f(), run()]
         "[7, 2]",
     );
 }
+
+#[test]
+fn value_classes_extend_value_classes() {
+    // A @value subclass is its parent's field with the parent's methods it does not redefine;
+    // it stands where the parent is expected. Calls resolve by static type: a redefinition
+    // specialises the parent's method (same result on the subclass's values).
+    let src = r#"
+@value class Item {
+	integer id
+	get weapon() { return id < 100 }
+	get cost() { return weapon ? id \ 10 : id % 10 }
+	integer twice() { return 2 * cost }
+}
+@value class Weapon extends Item {
+	get cost() { return id \ 10 }
+	get hand() { return id + 1000 }
+}
+@value class Chip extends Item {
+	get cost() { return id % 10 }
+}
+function total(Item i) { return i.twice() }
+Weapon w = new Weapon(37)
+Chip c = new Chip(123)
+Array<Item> items = [w, c]
+var s = 0
+for (Item i in items) s += i.cost
+return [w.cost, w.twice(), w.hand, c.cost, total(w), total(c), s, w.weapon]
+"#;
+    let c = runs_to(
+        &[("main.lsx", src)],
+        &CompileOptions::default(),
+        "[3, 6, 1037, 3, 6, 6, 6, true]",
+    );
+    let t = &c.outputs[0].text;
+    assert!(!t.contains("class "), "{t}");
+    let errors = [
+        (
+            "@value class A { integer x }\n@value class B extends A { integer y }\nreturn 1",
+            "no field of its own",
+        ),
+        (
+            "@value class A { integer x }\nclass B extends A { }\nreturn 1",
+            "cannot extend the @value class",
+        ),
+    ];
+    for (src, want) in errors {
+        let c = build(&[("main.lsx", src)], &CompileOptions::default());
+        let msgs: Vec<String> = c.errors.iter().map(|e| c.render(e)).collect();
+        assert!(msgs.iter().any(|m| m.contains(want)), "{src}: {msgs:?}");
+    }
+}
