@@ -755,7 +755,11 @@ Instances are generated Java classes, one per user class, extending their parent
 1. Charge 1 op; allocate the instance: parent classes first, each class initialises its own
    declared fields in declaration order — evaluating the initialiser expression **anew for every
    instance** (with typed conversion), or the default: untyped → null; integer/real/boolean → 0 /
-   0.0 / false; other typed fields → null in v1–4 (v5: the local default).
+   0.0 / false; other typed fields → null in v1–4 (v5: the local default). An instance field's
+   initialiser is compiled outside the class's scope: `this` and the class's members by bare
+   name — fields, statics, methods — are UNKNOWN_VARIABLE_OR_FUNCTION; globals and qualified
+   statics (`C.S`) are fine. A static field's initialiser sees the statics by bare name (checked
+   on the Java generator, v4 and v5, 2026-12-15).
 2. Select the constructor: try arity `n = len(args)`, then `n−1`, … down to 0, using the first
    arity that exists (constructors are inherited; extra arguments are dropped). Every class has an
    implicit public 0-ary constructor if it declares none of arity 0.

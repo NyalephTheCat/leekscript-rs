@@ -1546,6 +1546,13 @@ impl<'s> Analyzer<'s> {
                         self.out.classes[id].init_func
                     };
                     self.enter_class_func(id, func, is_static, false);
+                    // An instance field's initialiser sees no class scope: `this` and the
+                    // class's members, static ones included, are unknown there (Java
+                    // generator, 2026-12-15: `integer w = d * 3`, `this.d`, `S`, `m()` are
+                    // UNKNOWN_VARIABLE_OR_FUNCTION; `A.S` and globals work).
+                    if !is_static {
+                        self.class_ctx = None;
+                    }
                     if let Some(init) = init {
                         let t = self.expr(init);
                         if let Some(ty) = ty {
