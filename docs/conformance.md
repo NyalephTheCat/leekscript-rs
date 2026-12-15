@@ -50,3 +50,13 @@ printed by the reference from its syntax tree rather than the source text, a few
 analyses not modelled, e.g. the warning-silencing of present map entries); a handful of operation
 counts on big-integer fields and `toFixed`, the depth (hence the count) of a stack overflow, and the `OUT_OF_MEMORY` point of RAM stress tests
 (garbage-collector timing in the reference, semantics §9 item 4).
+
+v5 content checks of typed container fields (open, measured on the Java generator 2026-12-15):
+the reference checks an instance field *initialiser* when the value's static type is exactly
+`any`, but a plain *assignment* to an instance field does not check an `any` value (no cost,
+`[1, "b"]` accepted into `Array<integer>`), while it raises `IMPOSSIBLE_CAST` for a value typed
+`Array<integer|string>`; `a += x` with `x` null raises it too; a static field assigned an `any`
+variable is checked (charged by size). We check a plain field assignment from a statically
+fitting or `any` value, sometimes twice (`o.arr = xs` with `xs` typed `Array<integer>`: 2 more
+than the reference for 2 elements). Probes: leekwars-tmp `lsx-ctor/p2.leek`–`p5.leek`.
+
