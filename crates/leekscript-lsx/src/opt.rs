@@ -152,6 +152,8 @@ struct Template {
     non_public: bool,
     /// Static type of the expression.
     body_type: Type,
+    /// A statement body (`{ this.f = e; }`): inlined only where the call is a statement.
+    statement: bool,
 }
 
 enum Rewrite {
@@ -222,21 +224,27 @@ fn template(
     {
         return None;
     }
-    let [
-        Stmt {
-            kind:
-                StmtKind::Return(ReturnStmt {
-                    optional: false,
-                    value: Some(e),
-                }),
-            ..
-        },
-    ] = body.statements.as_slice()
-    else {
-        return None;
+    let (e, statement) = match body.statements.as_slice() {
+        [
+            Stmt {
+                kind:
+                    StmtKind::Return(ReturnStmt {
+                        optional: false,
+                        value: Some(e),
+                    }),
+                ..
+            },
+        ] => (e, false),
+        [
+            Stmt {
+                kind: StmtKind::Expr(e),
+                ..
+            },
+        ] => (e, true),
+        _ => return None,
     };
     let info = &a.funcs[fid];
-    if info.ret_declared && a.types.get(&NodeId::of(e)) != Some(&info.ret) {
+    if !statement && info.ret_declared && a.types.get(&NodeId::of(e)) != Some(&info.ret) {
         return None;
     }
     let param_vars: Vec<usize> = info.params.clone();
@@ -251,7 +259,11 @@ fn template(
         nodes: 0,
         own_name: info.name.clone(),
     };
-    let body = b.rewrite(e);
+    let body = if statement {
+        b.rewrite_statement(e)
+    } else {
+        b.rewrite(e)
+    };
     if !b.ok || b.nodes > MAX_INLINE_NODES {
         return None;
     }
@@ -269,6 +281,7 @@ fn template(
         owner,
         non_public: b.non_public,
         body_type: a.types.get(&NodeId::of(e)).cloned().unwrap_or(Type::Any),
+        statement,
     })
 }
 
@@ -288,6 +301,42 @@ impl TemplateBuilder<'_> {
     fn rewrite(&mut self, e: &Expr) -> Expr {
         let mut out = e.clone();
         self.fix(e, &mut out);
+        out
+    }
+
+    /// A statement body's expression: as [`Self::rewrite`], with one assignment allowed at
+    /// the root, into a field (`this.f = …`, `f op= …`, `C.s = …`): not into a local, which
+    /// inlined would be the caller's variable.
+    fn rewrite_statement(&mut self, e: &Expr) -> Expr {
+        let mut out = e.clone();
+        match (&e.kind, &mut out.kind) {
+            (
+                ExprKind::Binary {
+                    op, left, right, ..
+                },
+                ExprKind::Binary {
+                    left: dl,
+                    right: dr,
+                    ..
+                },
+            ) if is_assign(*op) => {
+                let field = match &left.kind {
+                    ExprKind::Member { .. } => true,
+                    ExprKind::Ident(_) => matches!(
+                        self.a.bindings.get(&NodeId::of(&**left)),
+                        Some(Binding::Field(..) | Binding::StaticField(..))
+                    ),
+                    _ => false,
+                };
+                if !field {
+                    self.ok = false;
+                }
+                self.nodes += 1;
+                self.fix(left, dl);
+                self.fix(right, dr);
+            }
+            _ => self.fix(e, &mut out),
+        }
         out
     }
 
@@ -648,6 +697,8 @@ struct Planner<'a> {
     /// Inside a `global` initialiser (strict mode types globals before functions' results:
     /// a call is `any` there, its inlined body would not be).
     in_global: bool,
+    /// Calls that are expression statements (their value unused).
+    statement_calls: HashSet<NodeId>,
 }
 
 impl<'a> Planner<'a> {
@@ -688,6 +739,7 @@ impl<'a> Planner<'a> {
             in_cond: false,
             strict: false,
             in_global: false,
+            statement_calls: HashSet::new(),
         }
     }
 
@@ -849,6 +901,9 @@ impl<'a> Planner<'a> {
         if t.non_public && self.class.last().copied() != t.owner {
             return;
         }
+        if t.statement && (self.strict || !self.statement_calls.contains(&NodeId::of(e))) {
+            return;
+        }
         if self.strict && (self.in_global || self.ty(e) != Some(&t.body_type)) {
             return;
         }
@@ -861,6 +916,11 @@ impl<'a> Planner<'a> {
             if let Some(pt) = &t.param_types[i]
                 && self.ty(arg) != Some(pt)
             {
+                return;
+            }
+            // A statement body may store a parameter into a typed field or container: the
+            // conversion depends on the value's static type, `any` for an untyped parameter.
+            if t.statement && t.param_types[i].is_none() && self.ty(arg) != Some(&Type::Any) {
                 return;
             }
             if !simple(arg) {
@@ -1020,6 +1080,9 @@ fn frexp(x: f64) -> (f64, i32) {
 
 impl VisitMut for Planner<'_> {
     fn visit_stmt(&mut self, s: &mut Stmt) {
+        if let StmtKind::Expr(e) = &s.kind {
+            self.statement_calls.insert(NodeId::of(e));
+        }
         match &s.kind {
             StmtKind::Function(f) => {
                 let fid = self.a.func_nodes.get(&NodeId::of(&**f)).copied();

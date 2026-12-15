@@ -2793,8 +2793,9 @@ return [a, b, c, Unit.LIMIT, u.cell, u.mp, u.pos, p.x, p.y, p.sum(), p]
     let v4 = &c.outputs[0].text;
     // Packed: one storage field, pre-negated masks; the @value class is an integer.
     assert!(v4.contains("integer pos = 3378;"), "{v4}");
+    // The setters are statements: inlined where called as one.
     assert!(
-        v4.contains("this.pos = (this.pos & -64513) | (v << 10);"),
+        v4.contains("u.pos = (u.pos & -64513) | (4096);") && !v4.contains("u.set_pos"),
         "{v4}"
     );
     assert!(

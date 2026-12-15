@@ -92,6 +92,7 @@ conformance cases: same results, fewer operations).
 | copies | `clone(instance)` through the field initialisers |
 | caching | repeated reads (`this.f`, `o.f`, `count(a)`, `a[i]`) cached in locals out of loops and across runs of statements, when nothing in between can change them |
 | specialisation | a function or static method called with a literal argument gets a copy with it folded in, when that removes branches |
+| statement inlining | a function or method whose body is one expression statement (a setter: `this.f = …`, one assignment into a field) is inlined where its call is a statement; arguments of untyped parameters must be `any` statically (a typed field converts by static type) |
 | push loops | `var a = []` then `for (var i = 0; i < N; i++) push(a, v)` (`a.push(v)`, `a += v`) with literal `N` and scalar literal `v` becomes `fill(a, v, N)` (`Array.fill` in v5): ~1 operation an element instead of ~5 |
 | inferred types | an untyped local only ever holding instances of one class is declared `C` (`C?` if a value may be null), and one only holding big integers `big_integer`: methods called on it inline, and v4 big-integer bit operators see a typed operand (other scalars stay `var`; differs from the source only after an AI error, which a typed call lets end the turn) |
 | switches | `return`/`x =`/`var x =` a `match` with integer or string literal patterns → `switch` (constant-time dispatch: 2-3 operations against 1 per pattern) |
