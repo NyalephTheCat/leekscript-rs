@@ -15,8 +15,8 @@ use leekscript_syntax::{IncludeResolver, ParseOptions, SourceMap, Version, parse
 use crate::print::{PrintOptions, print_program};
 use crate::visit::{VisitMut, walk_block, walk_member, walk_program, walk_stmt};
 use crate::{
-    comptime, define, derive, dispatch, enums, extensions, inline, lower, memo, modules, opt,
-    specialise, unroll,
+    comptime, define, derive, dispatch, enums, extensions, inline, lower, memo, modules, operators,
+    opt, specialise, unroll,
 };
 
 /// Options of [`compile`].
@@ -206,6 +206,9 @@ pub fn front(
         errors.extend(extensions::run(&mut program));
     }
     if errors.is_empty() {
+        errors.extend(operators::run(&mut program, sources.text()));
+    }
+    if errors.is_empty() {
         errors.extend(unroll::run(&mut program));
     }
     if errors.is_empty() {
@@ -367,6 +370,7 @@ const LSX_ANNOTATIONS: &[&str] = &[
     "debug",
     "flags",
     "extension",
+    "operator",
 ];
 
 /// Removes the lsx annotations from the tree (the output is plain LeekScript).

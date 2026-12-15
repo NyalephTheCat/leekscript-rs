@@ -44,6 +44,7 @@ pub mod lower;
 pub mod memo;
 pub mod modules;
 pub mod normalize;
+pub mod operators;
 pub mod opt;
 pub mod print;
 pub mod scalars;

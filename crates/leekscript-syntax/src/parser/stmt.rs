@@ -42,6 +42,7 @@ pub(crate) const LSX_ANNOTATIONS: &[&str] = &[
     "debug",
     "flags",
     "extension",
+    "operator",
 ];
 /// v5 test-framework annotations.
 const TEST_ANNOTATIONS: &[&str] = &["test", "skip", "fails", "before", "after", "bench"];

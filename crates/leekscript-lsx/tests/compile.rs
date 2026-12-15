@@ -2045,3 +2045,46 @@ return [xs.sum(), xs.where((x) => x % 2 == 0).sum(), (7).twice(), xs.where((x) =
         c.errors
     );
 }
+
+#[test]
+fn operator_overloading() {
+    let src = r#"
+class Vec {
+	integer x
+	integer y
+	constructor(integer x, integer y) { this.x = x; this.y = y }
+	@operator("+") Vec plus(Vec o) { return new Vec(x + o.x, y + o.y) }
+	@operator("*") Vec times(integer k) { return new Vec(x * k, y * k) }
+	@operator("-") Vec negate() { return new Vec(-x, -y) }
+	@operator("==") boolean same(o) { return o != null && o instanceof Vec && x == o.x && y == o.y }
+	string string() { return "(" + x + ", " + y + ")" }
+}
+class Vec3 extends Vec {
+	constructor(integer x, integer y) { super(x, y) }
+}
+var a = new Vec(1, 2)
+var b = new Vec(10, 20)
+Vec c = a + b + a * 3
+var d = -c
+var e = new Vec3(1, 1) + a
+a += b
+return [string(c), string(d), string(e), string(a), a == new Vec(11, 22), [1, 2] + [3]]
+"#;
+    for optimize in [false, true] {
+        let c = runs_to(
+            &[("main.lsx", src)],
+            &CompileOptions {
+                optimize,
+                ..CompileOptions::default()
+            },
+            r#"["(14, 28)", "(-14, -28)", "(2, 3)", "(11, 22)", true, [1, 2, 3]]"#,
+        );
+        let t = &c.outputs[0].text;
+        assert!(
+            t.contains("a.plus(b).plus(a.times(3))")
+                && t.contains("a = a.plus(b);")
+                && t.contains("[1, 2] + [3]"),
+            "{t}"
+        );
+    }
+}
