@@ -3998,3 +3998,101 @@ return main(count([1, 2, 3]))
         "{t}"
     );
 }
+
+#[test]
+fn split_output_includes_one_file_per_module() {
+    // v4 split: each module's statements in its own file, the main file including them where
+    // their code ran in the bundle; the v5 output stays one bundle.
+    let files = [
+        (
+            "main.lsx",
+            r#"import { area, UNIT } from "lib/shapes.lsx"
+import { twice } from "lib/math.lsx"
+var log = [UNIT]
+return [area(count(log) + 2), twice(UNIT), log]
+"#,
+        ),
+        (
+            "lib/shapes.lsx",
+            r#"import { twice } from "math.lsx"
+export global UNIT = twice(count([1, 2]) + 1)
+export function area(s) { return s * s + UNIT }
+"#,
+        ),
+        (
+            "lib/math.lsx",
+            r#"export function twice(x) { return x + x }
+"#,
+        ),
+    ];
+    let options = CompileOptions {
+        split: true,
+        ..CompileOptions::default()
+    };
+    let c = build(&files, &options);
+    let errors: Vec<String> = c.errors.iter().map(|e| c.render(e)).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let v4 = &c.outputs[0];
+    let v5 = &c.outputs[1];
+    assert!(v5.parts.is_empty());
+    let r5 = run(
+        &v5.text,
+        &RunOptions {
+            version: Version::V5,
+            ..RunOptions::default()
+        },
+    );
+    assert_eq!(r5.result.as_deref(), Some("[15, 12, [6]]"), "{}", v5.text);
+    let paths: Vec<&str> = v4.parts.iter().map(|p| p.path.as_str()).collect();
+    assert_eq!(paths, ["lib/shapes.v4.leek"], "{}", v4.text);
+    assert!(
+        v4.text.contains("include(\"lib/shapes.v4.leek\")")
+            && v4.text.contains("class Lsx")
+            && !v4.text.contains("function area")
+            && v4.parts[0].text.contains("function area"),
+        "{}",
+        v4.text
+    );
+    // `include` is textual: the files spliced at their includes run as the bundle does.
+    let mut spliced = String::new();
+    for line in v4.text.lines() {
+        match v4
+            .parts
+            .iter()
+            .find(|p| line.trim() == format!("include(\"{}\")", p.path))
+        {
+            Some(p) => spliced.push_str(&p.text),
+            None => spliced.push_str(line),
+        }
+        spliced.push('\n');
+    }
+    let r = run(
+        &spliced,
+        &RunOptions {
+            version: Version::V4,
+            ..RunOptions::default()
+        },
+    );
+    assert_eq!(r.result.as_deref(), Some("[15, 12, [6]]"), "{spliced}");
+    // And the game's check of the main file, its includes resolved to the parts.
+    let check = leekscript_vm::compile_with_includes(
+        &v4.text,
+        &leekscript_vm::CompileOptions {
+            version: Version::V4,
+            strict: false,
+            manifest: None,
+            name: "main.v4.leek",
+        },
+        &mut |_: &str, path: &str| {
+            v4.parts
+                .iter()
+                .find(|p| p.path == path)
+                .map(|p| (p.path.clone(), p.text.clone()))
+        },
+    );
+    assert!(
+        !check.diagnostics.iter().any(|d| d.is_error()),
+        "{:?}",
+        check.diagnostics
+    );
+}

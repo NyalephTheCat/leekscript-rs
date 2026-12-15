@@ -38,6 +38,7 @@ lsc lsx build main.lsx --target 4 -o out -D DEBUG=true -F boss
 | `--profile` | profiling build: calls, inclusive and exclusive operations per function (`main` for the top level), and per statement of the `@profile` functions, as `debug` lines `prof …` / `prof-line …` at the end of each turn. The instrumentation's cost is calibrated each turn and taken out (exact up to the call itself) |
 | `--no-comments` | leave the source comments out (by default, comments standing on their own lines are printed before the statement, function or member they precede; a blank line between them and the code is kept) |
 | `--strict` | the AI runs in strict mode: the optimiser keeps every static type (and can do more) |
+| `--split` | v4 output as one file per source module (`perceive/reach.v4.leek`, with its `.map.json`), the main file including each (`include("perceive/reach.v4.leek")`) where its code ran in the bundle: the same program, readable next to the sources. Functions move to their module's file; globals, classes and top-level code keep their order (a module's that interleave with another file's stay in the main file); the build-time table classes (`Lsx`, `Lsx2`) and the prelude stay in the main file; a module left with nothing (all inlined or tabulated) has no file. v5 output stays one bundle |
 | `--no-opt` | the program as written, without the optimiser |
 | `--manifest FILE` | host manifest (fight functions) for checking the outputs |
 

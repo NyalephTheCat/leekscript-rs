@@ -24,6 +24,7 @@ pub struct BuildArgs {
     pub source: Option<u32>,
     pub profile: bool,
     pub no_comments: bool,
+    pub split: bool,
 }
 
 /// Compiles, writes `<stem>.v<N>.leek` and `<stem>.v<N>.map.json` per target, then checks
@@ -64,6 +65,7 @@ pub fn build(args: &BuildArgs) -> Result<ExitCode, String> {
         strict: args.strict,
         profile: args.profile,
         comments: !args.no_comments,
+        split: args.split,
     };
     let compiled = compile(
         &name,
@@ -95,7 +97,19 @@ pub fn build(args: &BuildArgs) -> Result<ExitCode, String> {
         std::fs::write(&path, &out.text).map_err(|e| format!("{}: {e}", path.display()))?;
         std::fs::write(&map, compiled.source_map_json(out))
             .map_err(|e| format!("{}: {e}", map.display()))?;
-        // The game's check: the output alone, at its version, with the host's functions.
+        // A split output's modules, next to the main file.
+        for part in &out.parts {
+            let p = out_dir.join(&part.path);
+            if let Some(dir) = p.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            }
+            std::fs::write(&p, &part.text).map_err(|e| format!("{}: {e}", p.display()))?;
+            let m = p.with_extension("map.json");
+            std::fs::write(&m, compiled.source_map_of(out.version, &part.lines))
+                .map_err(|e| format!("{}: {e}", m.display()))?;
+        }
+        // The game's check: the output alone (with its modules' files), at its version, with
+        // the host's functions.
         let file_name = format!("{stem}.v{n}.leek");
         let check = compile_with_includes(
             &out.text,
@@ -105,7 +119,12 @@ pub fn build(args: &BuildArgs) -> Result<ExitCode, String> {
                 manifest: project.manifest.as_ref(),
                 name: &file_name,
             },
-            &mut |_: &str, _: &str| None,
+            &mut |_: &str, path: &str| {
+                out.parts
+                    .iter()
+                    .find(|p| p.path == path)
+                    .map(|p| (p.path.clone(), p.text.clone()))
+            },
         );
         let (mut errors, mut warnings) = (0, 0);
         for d in &check.diagnostics {
@@ -169,7 +188,8 @@ pub fn build(args: &BuildArgs) -> Result<ExitCode, String> {
         println!(
             "{} ({} lines, {errors} errors, {warnings} warnings; optimised: {} calls inlined, {} null tests, {} compound assignments, {} divisions, {} constructors, {} copies, {} cached reads, {} specialised functions, {} types declared, {} patterns, {} constants folded, {} shifts, {} switches, {} unused declarations removed, {} singletons, {} arrays split, {} tuple returns, {} temporaries forwarded, {} locals sunk or forwarded)",
             path.display(),
-            out.text.lines().count(),
+            out.text.lines().count()
+                + out.parts.iter().map(|p| p.text.lines().count()).sum::<usize>(),
             s.inlined,
             s.null_tests,
             s.compound,

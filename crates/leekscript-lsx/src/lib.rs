@@ -69,6 +69,7 @@ pub mod shake;
 pub mod singleton;
 pub mod size;
 pub mod specialise;
+pub mod split;
 pub mod structs;
 pub mod tabulate;
 pub mod tidy;
@@ -78,5 +79,5 @@ pub mod unroll;
 pub mod values;
 pub mod visit;
 
-pub use compile::{CompileOptions, Compiled, Error, Output, compile};
+pub use compile::{CompileOptions, Compiled, Error, Output, OutputPart, compile};
 pub use print::{LineMapping, PrintError, PrintOptions, Printed, print_expr, print_program};

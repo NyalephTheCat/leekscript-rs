@@ -46,6 +46,9 @@ pub struct CompileOptions {
     /// Source comments standing on their own lines are printed before the statements they
     /// precede.
     pub comments: bool,
+    /// v4 outputs as one file per source module, the main file including the others
+    /// ([`crate::split`]); v5 outputs stay one bundle.
+    pub split: bool,
 }
 
 impl Default for CompileOptions {
@@ -59,6 +62,7 @@ impl Default for CompileOptions {
             strict: false,
             profile: false,
             comments: true,
+            split: false,
         }
     }
 }
@@ -96,6 +100,19 @@ pub struct Output {
     /// The Java methods Leek Wars makes of it, estimated sizes, largest first
     /// ([`crate::size`]).
     pub methods: Vec<crate::size::Method>,
+    /// With [`CompileOptions::split`]: the modules' files, which `text` includes.
+    pub parts: Vec<OutputPart>,
+}
+
+/// One module's file of a split output.
+#[derive(Debug, Clone)]
+pub struct OutputPart {
+    /// Its path relative to the main file's folder (`perceive/reach.v4.leek`).
+    pub path: String,
+    /// The LeekScript text.
+    pub text: String,
+    /// As [`Output::lines`].
+    pub lines: Vec<(u32, u32, u32)>,
 }
 
 /// The result of [`compile`].
@@ -125,20 +142,24 @@ impl Compiled {
     /// The source map of an output as JSON: `{"version":1,"target":4,"files":[…],
     /// "lines":[[out_line, file, src_line], …]}` (0-based lines).
     pub fn source_map_json(&self, out: &Output) -> String {
+        self.source_map_of(out.version, &out.lines)
+    }
+
+    /// The source map of a file of an output (its version, its lines).
+    pub fn source_map_of(&self, version: Version, lines: &[(u32, u32, u32)]) -> String {
         let files: Vec<String> = self
             .sources
             .files()
             .iter()
             .map(|f| json_string(&f.name))
             .collect();
-        let lines: Vec<String> = out
-            .lines
+        let lines: Vec<String> = lines
             .iter()
             .map(|(o, f, l)| format!("[{o},{f},{l}]"))
             .collect();
         format!(
             "{{\"version\":1,\"target\":{},\"files\":[{}],\"lines\":[{}]}}",
-            out.version.number(),
+            version.number(),
             files.join(","),
             lines.join(",")
         )
@@ -473,8 +494,13 @@ pub fn compile(
             } else {
                 Comments::default()
             };
-            match print_program_with(&tree, &PrintOptions { version }, &comments) {
-                Ok(p) => {
+            let (main, split) = if options.split && version == Version::V4 {
+                crate::split::split(&tree, &f.sources, version.number())
+            } else {
+                (tree, Vec::new())
+            };
+            let print = |p: &Program| {
+                print_program_with(p, &PrintOptions { version }, &comments).map(|p| {
                     let lines = p
                         .lines
                         .iter()
@@ -482,13 +508,30 @@ pub fn compile(
                             let loc = f.sources.locate(m.span.start as usize);
                             (m.line, loc.file as u32, loc.pos.line - 1)
                         })
-                        .collect();
+                        .collect::<Vec<_>>();
+                    (p.text, lines)
+                })
+            };
+            let mut parts = Vec::new();
+            for part in &split {
+                match print(&part.program) {
+                    Ok((text, lines)) => parts.push(OutputPart {
+                        path: part.path.clone(),
+                        text,
+                        lines,
+                    }),
+                    Err(e) => errors.push(Error::new(e.to_string(), Span::default())),
+                }
+            }
+            match print(&main) {
+                Ok((text, lines)) => {
                     outputs.push(Output {
                         version,
-                        text: p.text,
+                        text,
                         lines,
                         stats,
                         methods,
+                        parts,
                     });
                 }
                 Err(e) => errors.push(Error::new(e.to_string(), Span::default())),
