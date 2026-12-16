@@ -15,14 +15,14 @@ name = "lsc"
 path = "src/main.rs"
 
 [dependencies]
-leekscript-syntax = { version = "0.27.0", path = "../leekscript-syntax" }
-leekscript-runtime = { version = "0.27.0", path = "../leekscript-runtime" }
-leekscript-host = { version = "0.27.0", path = "../leekscript-host" }
-leekscript-vm = { version = "0.27.0", path = "../leekscript-vm" }
-leekscript-fmt = { version = "0.27.0", path = "../leekscript-fmt" }
-leekscript-ls = { version = "0.27.0", path = "../leekscript-ls" }
-leekscript-aot = { version = "0.27.0", path = "../leekscript-aot" }
-leekscript-lsx = { version = "0.27.0", path = "../leekscript-lsx" }
+leekscript-syntax = { version = "0.28.0", path = "../leekscript-syntax" }
+leekscript-runtime = { version = "0.28.0", path = "../leekscript-runtime" }
+leekscript-host = { version = "0.28.0", path = "../leekscript-host" }
+leekscript-vm = { version = "0.28.0", path = "../leekscript-vm" }
+leekscript-fmt = { version = "0.28.0", path = "../leekscript-fmt" }
+leekscript-ls = { version = "0.28.0", path = "../leekscript-ls" }
+leekscript-aot = { version = "0.28.0", path = "../leekscript-aot" }
+leekscript-lsx = { version = "0.28.0", path = "../leekscript-lsx" }
 clap.workspace = true
 
 [lints]

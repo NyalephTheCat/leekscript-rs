@@ -24,7 +24,7 @@ doctest = false
 extension-module = ["pyo3/extension-module"]
 
 [dependencies]
-leekscript-json = { version = "0.27.0", path = "../leekscript-json" }
+leekscript-json = { version = "0.28.0", path = "../leekscript-json" }
 pyo3 = { version = "0.30", features = ["abi3-py39"] }
 
 [lints]

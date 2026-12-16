@@ -14,7 +14,7 @@ categories = ["development-tools", "wasm", "api-bindings"]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-leekscript-json = { version = "0.27.0", path = "../leekscript-json" }
+leekscript-json = { version = "0.28.0", path = "../leekscript-json" }
 # Pinned: the generated JS glue must match the `wasm-bindgen` CLI version exactly.
 wasm-bindgen = "=0.2.130"
 js-sys = "0.3"

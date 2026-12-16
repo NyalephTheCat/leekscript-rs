@@ -11,9 +11,9 @@ keywords = ["leekscript", "leekwars", "analysis"]
 categories = ["compilers"]
 
 [dependencies]
-leekscript-syntax = { version = "0.27.0", path = "../leekscript-syntax" }
-leekscript-runtime = { version = "0.27.0", path = "../leekscript-runtime" }
-leekscript-host = { version = "0.27.0", path = "../leekscript-host" }
+leekscript-syntax = { version = "0.28.0", path = "../leekscript-syntax" }
+leekscript-runtime = { version = "0.28.0", path = "../leekscript-runtime" }
+leekscript-host = { version = "0.28.0", path = "../leekscript-host" }
 
 [lints]
 workspace = true

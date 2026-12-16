@@ -549,7 +549,7 @@ dependencies = [
 
 [[package]]
 name = "leekscript-analysis"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "leekscript-host",
  "leekscript-runtime",
@@ -558,7 +558,7 @@ dependencies = [
 
 [[package]]
 name = "leekscript-aot"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "leekscript-host",
  "leekscript-jit",
@@ -574,7 +574,7 @@ dependencies = [
 
 [[package]]
 name = "leekscript-capi"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "cbindgen",
  "leekscript-json",
@@ -583,7 +583,7 @@ dependencies = [
 
 [[package]]
 name = "leekscript-cli"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "clap",
  "leekscript-aot",
@@ -598,7 +598,7 @@ dependencies = [
 
 [[package]]
 name = "leekscript-fmt"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "leekscript-host",
  "leekscript-runtime",
@@ -610,7 +610,7 @@ dependencies = [
 
 [[package]]
 name = "leekscript-host"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -618,7 +618,7 @@ dependencies = [
 
 [[package]]
 name = "leekscript-jit"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -636,7 +636,7 @@ dependencies = [
 
 [[package]]
 name = "leekscript-json"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "leekscript-fmt",
  "leekscript-host",
@@ -649,7 +649,7 @@ dependencies = [
 
 [[package]]
 name = "leekscript-ls"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "leekscript-analysis",
  "leekscript-fmt",
@@ -666,7 +666,7 @@ dependencies = [
 
 [[package]]
 name = "leekscript-lsx"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "leekscript-analysis",
  "leekscript-runtime",
@@ -677,7 +677,7 @@ dependencies = [
 
 [[package]]
 name = "leekscript-py"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "leekscript-json",
  "pyo3",
@@ -685,7 +685,7 @@ dependencies = [
 
 [[package]]
 name = "leekscript-runtime"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "indexmap",
  "libm",
@@ -696,7 +696,7 @@ dependencies = [
 
 [[package]]
 name = "leekscript-syntax"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -704,7 +704,7 @@ dependencies = [
 
 [[package]]
 name = "leekscript-vm"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "leekscript-analysis",
  "leekscript-host",
@@ -719,7 +719,7 @@ dependencies = [
 
 [[package]]
 name = "leekscript-wasm"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "js-sys",
  "leekscript-json",
@@ -1477,147 +1477,3 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[patch.unused]]
-name = "lab-arena"
-version = "0.3.4"
-
-[[patch.unused]]
-name = "lab-jobs"
-version = "0.3.4"
-
-[[patch.unused]]
-name = "lab-ledger"
-version = "0.3.4"
-
-[[patch.unused]]
-name = "lab-loadout"
-version = "0.3.4"
-
-[[patch.unused]]
-name = "lab-search"
-version = "0.3.4"
-
-[[patch.unused]]
-name = "lab-tune"
-version = "0.3.4"
-
-[[patch.unused]]
-name = "leekwars-api"
-version = "0.1.4"
-
-[[patch.unused]]
-name = "leekwars-data"
-version = "0.1.4"
-
-[[patch.unused]]
-name = "leekwars-fightlog"
-version = "0.1.4"
-
-[[patch.unused]]
-name = "leekwars-batch"
-version = "0.2.11"
-
-[[patch.unused]]
-name = "leekwars-boss"
-version = "0.2.11"
-
-[[patch.unused]]
-name = "leekwars-capi"
-version = "0.2.11"
-
-[[patch.unused]]
-name = "leekwars-controller"
-version = "0.2.11"
-
-[[patch.unused]]
-name = "leekwars-engine"
-version = "0.2.11"
-
-[[patch.unused]]
-name = "leekwars-ls"
-version = "0.2.11"
-
-[[patch.unused]]
-name = "leekwars-replay"
-version = "0.2.11"
-
-[[patch.unused]]
-name = "leekwars-scenario"
-version = "0.2.11"
-
-[[patch.unused]]
-name = "leekwars-wasm"
-version = "0.2.11"
-
-[[patch.unused]]
-name = "lab-arena"
-version = "0.3.4"
-
-[[patch.unused]]
-name = "lab-jobs"
-version = "0.3.4"
-
-[[patch.unused]]
-name = "lab-ledger"
-version = "0.3.4"
-
-[[patch.unused]]
-name = "lab-loadout"
-version = "0.3.4"
-
-[[patch.unused]]
-name = "lab-search"
-version = "0.3.4"
-
-[[patch.unused]]
-name = "lab-tune"
-version = "0.3.4"
-
-[[patch.unused]]
-name = "leekwars-api"
-version = "0.1.4"
-
-[[patch.unused]]
-name = "leekwars-batch"
-version = "0.2.11"
-
-[[patch.unused]]
-name = "leekwars-boss"
-version = "0.2.11"
-
-[[patch.unused]]
-name = "leekwars-capi"
-version = "0.2.11"
-
-[[patch.unused]]
-name = "leekwars-controller"
-version = "0.2.11"
-
-[[patch.unused]]
-name = "leekwars-data"
-version = "0.1.4"
-
-[[patch.unused]]
-name = "leekwars-engine"
-version = "0.2.11"
-
-[[patch.unused]]
-name = "leekwars-fightlog"
-version = "0.1.4"
-
-[[patch.unused]]
-name = "leekwars-ls"
-version = "0.2.11"
-
-[[patch.unused]]
-name = "leekwars-replay"
-version = "0.2.11"
-
-[[patch.unused]]
-name = "leekwars-scenario"
-version = "0.2.11"
-
-[[patch.unused]]
-name = "leekwars-wasm"
-version = "0.2.11"

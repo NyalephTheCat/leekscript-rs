@@ -11,11 +11,11 @@ keywords = ["leekscript", "leekwars", "aot", "cranelift", "plugin"]
 categories = ["compilers"]
 
 [dependencies]
-leekscript-syntax = { version = "0.27.0", path = "../leekscript-syntax" }
-leekscript-runtime = { version = "0.27.0", path = "../leekscript-runtime" }
-leekscript-host = { version = "0.27.0", path = "../leekscript-host" }
-leekscript-vm = { version = "0.27.0", path = "../leekscript-vm" }
-leekscript-jit = { version = "0.27.0", path = "../leekscript-jit" }
+leekscript-syntax = { version = "0.28.0", path = "../leekscript-syntax" }
+leekscript-runtime = { version = "0.28.0", path = "../leekscript-runtime" }
+leekscript-host = { version = "0.28.0", path = "../leekscript-host" }
+leekscript-vm = { version = "0.28.0", path = "../leekscript-vm" }
+leekscript-jit = { version = "0.28.0", path = "../leekscript-jit" }
 libloading = "0.9"
 num-bigint = "0.4"
 object = { version = "0.39", default-features = false, features = ["std", "read_core", "elf", "macho", "pe", "coff"] }
