@@ -362,7 +362,10 @@ pub(crate) fn declared_in(s: &mut Stmt) -> std::collections::HashSet<String> {
     d.0
 }
 
-pub(crate) fn locals_of(params: &mut [Param], body: &mut Block) -> std::collections::HashSet<String> {
+pub(crate) fn locals_of(
+    params: &mut [Param],
+    body: &mut Block,
+) -> std::collections::HashSet<String> {
     let mut d = Declared::default();
     for p in params.iter_mut() {
         d.visit_param(p);

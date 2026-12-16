@@ -191,7 +191,11 @@ pub fn build(args: &BuildArgs) -> Result<ExitCode, String> {
             "{} ({} lines, {errors} errors, {warnings} warnings; optimised: {} calls inlined, {} null tests, {} compound assignments, {} divisions, {} constructors, {} copies, {} cached reads, {} specialised functions, {} types declared, {} patterns, {} constants folded, {} shifts, {} switches, {} unused declarations removed, {} singletons, {} arrays split, {} tuple returns, {} temporaries forwarded, {} locals sunk or forwarded)",
             path.display(),
             out.text.lines().count()
-                + out.parts.iter().map(|p| p.text.lines().count()).sum::<usize>(),
+                + out
+                    .parts
+                    .iter()
+                    .map(|p| p.text.lines().count())
+                    .sum::<usize>(),
             s.inlined,
             s.null_tests,
             s.compound,
@@ -254,7 +258,9 @@ fn host_constants(
             ConstValue::Int(i) => i.to_string(),
             ConstValue::Real(r) if r.is_finite() => format!("{r:?}"),
             ConstValue::Real(_) => continue,
-            ConstValue::String(s) => format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")),
+            ConstValue::String(s) => {
+                format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+            }
         };
         out.insert(c.name.clone(), literal);
     }
