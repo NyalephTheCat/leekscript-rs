@@ -209,6 +209,34 @@ fn navigation_across_modules() {
             && r.contains(&(main.clone(), 6, 35)),
         "{r:?}"
     );
+    // Call hierarchy: `total`, called by the main block; highlights of a property.
+    let r = s.request::<req::CallHierarchyPrepare>(CallHierarchyPrepareParams {
+        text_document_position_params: tdp(&s.uri("proj/geo/sum.lsx"), pos(SUM, "total", 0, 0)),
+        work_done_progress_params: Default::default(),
+    });
+    let items: Vec<CallHierarchyItem> = serde_json::from_value(r).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].name, "total");
+    let r = s.request::<req::CallHierarchyIncomingCalls>(CallHierarchyIncomingCallsParams {
+        item: items[0].clone(),
+        work_done_progress_params: Default::default(),
+        partial_result_params: Default::default(),
+    });
+    let calls: Vec<CallHierarchyIncomingCall> = serde_json::from_value(r).unwrap();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(calls[0].from.uri.as_str().ends_with("main.lsx"));
+    let r = s.request::<req::DocumentHighlightRequest>(DocumentHighlightParams {
+        text_document_position_params: tdp(&s.uri("proj/geo/cell.lsx"), pos(CELL, "x - o.x", 0, 0)),
+        work_done_progress_params: Default::default(),
+        partial_result_params: Default::default(),
+    });
+    let h: Vec<DocumentHighlight> = serde_json::from_value(r).unwrap();
+    let mut lines: Vec<(u32, u32)> = h
+        .iter()
+        .map(|h| (h.range.start.line, h.range.start.character))
+        .collect();
+    lines.sort();
+    assert_eq!(lines, vec![(4, 5), (7, 11), (7, 17), (16, 13)], "{h:?}");
     s.shutdown();
 }
 
