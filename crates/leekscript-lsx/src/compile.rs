@@ -206,6 +206,10 @@ pub struct Front {
     pub links: Vec<(Span, Span)>,
     /// The functions marked `@profile` (`f`, `Class.m`).
     pub profiled: std::collections::HashSet<String>,
+    /// The `@define` constants and their reads (the editor's hover and navigation).
+    pub defines: Vec<define::Defined>,
+    /// What lsx makes of the declarations, by the span of their names (the editor's hover).
+    pub notes: Vec<crate::notes::Note>,
 }
 
 /// Parses the lsx program rooted at `root` (named `root_name`; includes loaded through
@@ -215,6 +219,17 @@ pub fn front(
     root: &str,
     resolver: &mut dyn IncludeResolver,
     options: &CompileOptions,
+) -> Front {
+    front_in(root_name, root, resolver, options, false)
+}
+
+/// [`front`]; `editor`: the tree an editor analyses ([`editor`]).
+fn front_in(
+    root_name: &str,
+    root: &str,
+    resolver: &mut dyn IncludeResolver,
+    options: &CompileOptions,
+    editor: bool,
 ) -> Front {
     let parse_options = ParseOptions {
         lsx: true,
@@ -250,17 +265,21 @@ pub fn front(
             dispatched: 0,
             links: Vec::new(),
             profiled: Default::default(),
+            defines: Vec::new(),
+            notes: Vec::new(),
         };
     }
     walk_program(&mut StripIncludes, &mut program);
     program
         .statements
         .retain(|s| !matches!(s.kind, StmtKind::Include(_)));
-    errors.extend(modules::run(&mut program, &sources));
+    errors.extend(modules::run(&mut program, &sources, &mut links));
+    let notes = crate::notes::collect(&program);
+    let mut defines = Vec::new();
     if errors.is_empty() {
         // Before anything adds top-level names: members by bare name stay members.
         crate::bare::run(&mut program);
-        errors.extend(define::run(&mut program, options));
+        errors.extend(define::run(&mut program, options, &mut defines));
     }
     if errors.is_empty() {
         errors.extend(adts::run(&mut program, sources.text(), &mut links));
@@ -303,22 +322,27 @@ pub fn front(
         errors.extend(e);
         tables = t;
     }
-    if errors.is_empty() {
+    // (an editor keeps value classes and structs as classes: their members stay members)
+    if errors.is_empty() && !editor {
         errors.extend(values::run(&mut program, sources.text()));
     }
-    if errors.is_empty() {
+    if errors.is_empty() && !editor {
         errors.extend(structs::run(&mut program));
     }
-    if errors.is_empty() {
+    if errors.is_empty() && !editor {
         errors.extend(blocks::run(&mut program));
     }
     if errors.is_empty() && options.optimize {
         autounroll::run(&mut program);
     }
     if errors.is_empty() {
-        errors.extend(unroll::run(&mut program));
+        if editor {
+            unroll::keep_loops(&mut program);
+        } else {
+            errors.extend(unroll::run(&mut program));
+        }
     }
-    if errors.is_empty() {
+    if errors.is_empty() && !editor {
         errors.extend(comptime::run(&mut program));
     }
     if errors.is_empty() && options.optimize && !options.strict {
@@ -330,7 +354,7 @@ pub fn front(
         );
         crate::tabulate::settle(&mut program, &tables);
     }
-    if errors.is_empty() {
+    if errors.is_empty() && !editor {
         errors.extend(inline::run(&mut program, &mut links));
     }
     let typed = if errors.is_empty() && options.optimize {
@@ -351,7 +375,7 @@ pub fn front(
     if errors.is_empty() {
         errors.extend(derive::run(&mut program, sources.text()));
     }
-    if errors.is_empty() {
+    if errors.is_empty() && !editor {
         errors.extend(memo::run(&mut program));
     }
     let profiled = profiled(&program);
@@ -366,6 +390,8 @@ pub fn front(
         dispatched,
         links,
         profiled,
+        defines,
+        notes,
     }
 }
 
@@ -441,6 +467,32 @@ pub fn check(
         ..options.clone()
     };
     let mut f = front(root_name, root, resolver, &options);
+    if f.diagnostics.iter().any(|d| d.is_error()) || !f.errors.is_empty() {
+        return (f, None);
+    }
+    let (tree, errors) = lower_to(&f, Version::V4, &options);
+    let ok = errors.is_empty();
+    f.errors.extend(errors);
+    (f, ok.then_some(tree))
+}
+
+/// The tree an editor analyses for its navigation (hover, definitions, references, …): the
+/// program closest to its sources that is still LeekScript 4. The passes that copy code or
+/// compute it away are left out: `@inline` functions (and the value classes' inlined
+/// methods) stay functions called where they are, `@comptime` and `@memo` functions plain
+/// functions, and an `unroll` loop is one loop over its bounds (`unroll(a, b)` → `[a, b]`).
+/// Not the program that runs: its errors are [`check`]'s.
+pub fn editor(
+    root_name: &str,
+    root: &str,
+    resolver: &mut dyn IncludeResolver,
+    options: &CompileOptions,
+) -> (Front, Option<Program>) {
+    let options = CompileOptions {
+        optimize: false,
+        ..options.clone()
+    };
+    let mut f = front_in(root_name, root, resolver, &options, true);
     if f.diagnostics.iter().any(|d| d.is_error()) || !f.errors.is_empty() {
         return (f, None);
     }

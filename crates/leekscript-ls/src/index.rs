@@ -33,14 +33,37 @@ pub enum Sym {
     System(String),
     /// A language or host constant.
     Constant(String),
+    /// An lsx build-time constant (`@define global NAME = literal`), by name in the bundle:
+    /// its reads are replaced by its value, so the analysis does not see it.
+    Define(String),
 }
 
 impl Sym {
+    /// The symbol's name in the analysed program.
+    pub fn name<'a>(&'a self, a: &'a Analysis) -> &'a str {
+        match self {
+            Sym::Local(v) => &a.vars[*v].name,
+            Sym::Global(g) => &a.globals[*g].name,
+            Sym::Class(c) => &a.classes[*c].name,
+            Sym::Function(n)
+            | Sym::Member(_, n)
+            | Sym::BuiltinClass(n)
+            | Sym::System(n)
+            | Sym::Constant(n)
+            | Sym::Define(n) => n,
+        }
+    }
+
     /// Whether the symbol is declared in the program (renamable, has a definition).
     pub fn is_user(&self) -> bool {
         matches!(
             self,
-            Sym::Local(_) | Sym::Global(_) | Sym::Function(_) | Sym::Class(_) | Sym::Member(..)
+            Sym::Local(_)
+                | Sym::Global(_)
+                | Sym::Function(_)
+                | Sym::Class(_)
+                | Sym::Member(..)
+                | Sym::Define(_)
         )
     }
 }

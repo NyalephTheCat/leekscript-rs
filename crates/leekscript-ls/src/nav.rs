@@ -261,23 +261,39 @@ pub fn document_links(ws: &mut Workspace, path: &Path) -> Vec<DocumentLink> {
     let lines = LineMap::new(&text);
     let lexed = leekscript_syntax::lexer::lex(&text, Version::V4);
     let mut out = Vec::new();
-    for w in lexed.tokens.windows(3) {
-        if w[0].kind == TokenKind::Keyword(Keyword::Include)
-            && w[1].kind == TokenKind::LParen
-            && w[2].kind == TokenKind::Str
-            && w[2].text.len() >= 2
-        {
-            let raw = &w[2].text[1..w[2].text.len() - 1];
-            let Some(target) = crate::workspace::resolve_include(&root, path, raw) else {
-                continue;
-            };
-            let (s, e) = (w[2].span.start as usize + 1, w[2].span.end as usize - 1);
-            out.push(DocumentLink {
-                range: lines.range(&text, s, e),
-                target: Some(path_to_uri(&target)),
-                tooltip: Some(crate::program::name_of(&root, &target)),
-                data: None,
-            });
+    for t in path_tokens(&lexed.tokens, crate::program::is_lsx(path)) {
+        let raw = &t.text[1..t.text.len() - 1];
+        let Some(target) = crate::workspace::resolve_include(&root, path, raw) else {
+            continue;
+        };
+        let (s, e) = (t.span.start as usize + 1, t.span.end as usize - 1);
+        out.push(DocumentLink {
+            range: lines.range(&text, s, e),
+            target: Some(path_to_uri(&target)),
+            tooltip: Some(crate::program::name_of(&root, &target)),
+            data: None,
+        });
+    }
+    out
+}
+
+/// The string tokens naming files: `include("…")`, and in lsx `from "…"` (imports and
+/// re-exports).
+pub fn path_tokens(
+    tokens: &[leekscript_syntax::token::Token],
+    lsx: bool,
+) -> Vec<&leekscript_syntax::token::Token> {
+    let mut out = Vec::new();
+    for (i, t) in tokens.iter().enumerate() {
+        if t.kind != TokenKind::Str || t.text.len() < 2 {
+            continue;
+        }
+        let include = i >= 2
+            && tokens[i - 2].kind == TokenKind::Keyword(Keyword::Include)
+            && tokens[i - 1].kind == TokenKind::LParen;
+        let from = lsx && i >= 1 && tokens[i - 1].text == "from";
+        if include || from {
+            out.push(t);
         }
     }
     out

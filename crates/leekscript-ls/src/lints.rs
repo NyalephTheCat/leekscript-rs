@@ -36,6 +36,10 @@ pub mod code {
     pub const CIRCULAR_INCLUDE: &str = "CIRCULAR_INCLUDE";
     /// A call of a costly host function in a loop.
     pub const COSTLY_CALL_IN_LOOP: &str = "COSTLY_CALL_IN_LOOP";
+    /// lsx: an imported name the file does not use.
+    pub const UNUSED_IMPORT: &str = "UNUSED_IMPORT";
+    /// lsx: a name another module declares, used without importing it.
+    pub const NOT_IMPORTED: &str = "NOT_IMPORTED";
 }
 
 /// Host functions from this fixed cost on are flagged in loops ([`code::COSTLY_CALL_IN_LOOP`]).
@@ -367,6 +371,10 @@ pub fn lints(e: &Entry) -> Vec<Lint> {
         }
     }
 
+    if p.lsx {
+        lsx_imports(e, &mut push);
+    }
+
     // Circular includes.
     let includes = crate::actions::include_edges(e);
     let n = p.files.len();
@@ -396,6 +404,128 @@ pub fn lints(e: &Entry) -> Vec<Lint> {
         }
     }
     out
+}
+
+/// lsx: imports nothing uses, and names of other modules used without an import.
+fn lsx_imports(
+    e: &Entry,
+    push: &mut impl FnMut(Span, DiagnosticSeverity, &'static str, String, bool, bool),
+) {
+    let p = &e.prog;
+    let outlines: Vec<Option<crate::graph::Outline>> = p
+        .files
+        .iter()
+        .map(|f| {
+            (crate::program::is_lsx(&f.path) && f.path.starts_with(&e.project.root))
+                .then(|| crate::graph::Outline::of(&f.text, leekscript_syntax::Version::V5, true))
+        })
+        .collect();
+    let module = |o: &Option<crate::graph::Outline>| {
+        o.as_ref()
+            .is_some_and(|o| !o.imports.is_empty() || !o.exports.is_empty())
+    };
+    for (fi, outline) in outlines.iter().enumerate() {
+        let Some(o) = outline else { continue };
+        let f = &p.files[fi];
+        let base = f.start as u32;
+        let (lo, hi) = (base, base + f.text.len() as u32);
+        let in_file: Vec<&crate::index::Occ> = p
+            .index
+            .occs
+            .iter()
+            .filter(|x| lo <= x.span.start && x.span.end <= hi)
+            .collect();
+        // Imports nothing uses.
+        for i in &o.imports {
+            let stmt = base + i.start as u32..base + i.end as u32;
+            for (name, alias, range) in &i.names {
+                let at = Span::new(
+                    base as usize + range.start,
+                    base as usize + range.start + name.len(),
+                );
+                let used = match alias {
+                    // (an alias's uses are not in the index: by their text)
+                    Some(a) => {
+                        let mut words = f.text.match_indices(a.as_str()).filter(|(k, _)| {
+                            let b = f.text.as_bytes();
+                            let before = k.checked_sub(1).map(|j| b[j] as char);
+                            let after = b.get(k + a.len()).map(|&c| c as char);
+                            !before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.')
+                                && !after.is_some_and(|c| c.is_alphanumeric() || c == '_')
+                        });
+                        words.any(|(k, _)| !stmt.contains(&(base + k as u32)))
+                    }
+                    None => {
+                        let Some(sym) = in_file
+                            .iter()
+                            .find(|x| x.span.start == at.start && !x.decl)
+                            .map(|x| &x.sym)
+                        else {
+                            continue;
+                        };
+                        in_file
+                            .iter()
+                            .any(|x| &x.sym == sym && !stmt.contains(&x.span.start))
+                    }
+                };
+                if !used {
+                    let local = alias.as_deref().unwrap_or(name);
+                    push(
+                        at,
+                        DiagnosticSeverity::HINT,
+                        code::UNUSED_IMPORT,
+                        format!("`{local}` is imported but not used"),
+                        true,
+                        false,
+                    );
+                }
+            }
+        }
+        // Names of other modules, not imported.
+        let mut visible: HashSet<&str> = o
+            .symbols
+            .iter()
+            .filter(|s| s.container.is_none())
+            .map(|s| s.name.as_str())
+            .collect();
+        for i in &o.imports {
+            for (n, alias, _) in &i.names {
+                visible.insert(alias.as_deref().unwrap_or(n));
+            }
+            if let Some(ns) = &i.namespace {
+                visible.insert(ns);
+            }
+        }
+        let mut reported = HashSet::new();
+        for x in in_file.iter().filter(|x| !x.decl) {
+            if !matches!(
+                x.sym,
+                Sym::Function(_) | Sym::Global(_) | Sym::Class(_) | Sym::Define(_)
+            ) {
+                continue;
+            }
+            let name = p.text_of(x.span);
+            if visible.contains(name) || !reported.insert(x.span.start) {
+                continue;
+            }
+            let Some(d) = p.index.decls(&x.sym).next() else {
+                continue;
+            };
+            let g = p.locate(d.span.start as usize).0;
+            if g == fi || !module(&outlines[g]) {
+                continue;
+            }
+            let path = crate::lsxmod::module_path(&e.project.root, &f.path, &p.files[g].path);
+            push(
+                x.span,
+                DiagnosticSeverity::WARNING,
+                code::NOT_IMPORTED,
+                format!("`{name}` is declared in the module \"{path}\": import it"),
+                false,
+                false,
+            );
+        }
+    }
 }
 
 /// The files from `from` to `to` (both included) through include edges, if `to` is reachable.

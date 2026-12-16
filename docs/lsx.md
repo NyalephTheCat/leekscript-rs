@@ -152,4 +152,7 @@ follows what the lowering removes: a variant built into an array leads to the va
 inlined prelude method to the prelude (written to `~/.cache/leekscript/lsx/prelude.lsx`). In VS Code, **Show
 Generated LeekScript (lsx)** (editor title button) opens the v4 output beside the source, with
 the usual operation lenses, and regenerates it on save. The outputs live in
-`~/.cache/leekscript/lsx/`.
+`~/.cache/leekscript/lsx/`. Each build also puts its Java method sizes (warnings near the
+limit) and the operation estimates of the generated functions on the lsx sources. Navigation
+follows imports, properties, `@inline` functions and `@define` constants. Completion offers
+other modules' exports with their import. The full list is in [lsx in the language server](lsx-lsp.md).

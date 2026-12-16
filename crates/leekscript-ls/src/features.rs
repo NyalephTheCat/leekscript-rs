@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use leekscript_analysis::{ClassId, Type, VarKind};
 use leekscript_runtime::stdlib::{FUNCTIONS, Lookup, lookup};
-use leekscript_syntax::Severity;
 use leekscript_syntax::ast::{MemberKind, StmtKind};
+use leekscript_syntax::{Severity, resolve_relative};
 use lsp_types as lsp;
 use lsp_types::{
     CompletionItem, CompletionItemKind, DocumentSymbol, Hover, HoverContents, InsertTextFormat,
@@ -51,6 +51,19 @@ pub const TOKEN_MODIFIERS: [SemanticTokenModifier; 6] = [
 
 /// Modifier bit of [`SemanticTokenModifier::DOCUMENTATION`].
 const DOC_MOD: u32 = 1 << 5;
+
+/// lsx's own keywords and build-time names, offered in lsx files.
+const LSX_KEYWORDS: &[&str] = &[
+    "import",
+    "export",
+    "from",
+    "enum",
+    "interface",
+    "implements",
+    "get",
+    "set",
+    "unroll",
+];
 
 /// Keywords offered by completion, with the first version where they exist.
 const KEYWORDS: &[(&str, u32)] = &[
@@ -181,6 +194,28 @@ pub fn diagnostics(ws: &Workspace, roots: &[PathBuf]) -> Vec<(PathBuf, Vec<lsp::
                 });
             }
         }
+        // lsx: the last build's warnings, while the file is as it was built.
+        if let Some(&(e, fi)) = entries.first() {
+            let text = &e.prog.files[fi].text;
+            for w in ws
+                .builds
+                .iter()
+                .flat_map(|b| &b.warnings)
+                .filter(|w| w.path == path && &w.text == text)
+            {
+                let f = &e.prog.files[fi];
+                diags.push(lsp::Diagnostic {
+                    range: f.lines.range(&f.text, w.start, w.end),
+                    severity: Some(lsp::DiagnosticSeverity::WARNING),
+                    code: Some(lsp::NumberOrString::String(
+                        crate::lsxview::JAVA_METHOD_SIZE.into(),
+                    )),
+                    source: Some("lsx".into()),
+                    message: w.message.clone(),
+                    ..Default::default()
+                });
+            }
+        }
         // The editor's own diagnostics: unused things only when every program containing
         // the file reports them.
         if ws.settings.extra_diagnostics {
@@ -268,6 +303,20 @@ pub fn hover(ws: &mut Workspace, path: &Path, pos: Position) -> Option<Hover> {
             continue;
         };
         let mut text = docs::hover(&e.prog, e.manifest.as_deref(), &o.sym, o.ty.as_ref())?;
+        if e.prog.lsx {
+            text = lsx_names(text, o.sym.name(&e.prog.analysis), e.prog.text_of(o.span));
+            // What the build makes of the declaration.
+            let notes: Vec<&str> = e
+                .prog
+                .index
+                .decls(&o.sym)
+                .filter_map(|d| e.prog.notes.iter().find(|(s, _)| *s == d.span))
+                .map(|(_, n)| n.as_str())
+                .collect();
+            if let Some(n) = notes.first() {
+                text = after_code(text, n);
+            }
+        }
         // Game constants: what they stand for.
         if let (Sym::Constant(name), Some(gd)) = (&o.sym, game.as_deref())
             && let Some(d) = gd.constant_doc(name)
@@ -286,6 +335,52 @@ pub fn hover(ws: &mut Workspace, path: &Path, pos: Position) -> Option<Hover> {
     None
 }
 
+/// lsx: a hover written with the generated code's name of a symbol (`get_x`, `grid_cells`)
+/// shows the source's (`x`, `cells`), and says what it is.
+fn lsx_names(text: String, name: &str, source: &str) -> String {
+    if name == source || source.is_empty() {
+        return text;
+    }
+    let what = if name.starts_with("get_") {
+        "property getter"
+    } else if name.starts_with("set_") {
+        "property setter"
+    } else {
+        "named"
+    };
+    // Only whole words: `get_x` but not `get_xy`.
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(i) = rest.find(name) {
+        let before = rest[..i].chars().next_back();
+        let after = rest[i + name.len()..].chars().next();
+        out.push_str(&rest[..i]);
+        if before.is_some_and(is_ident_char) || after.is_some_and(is_ident_char) {
+            out.push_str(name);
+        } else {
+            out.push_str(source);
+        }
+        rest = &rest[i + name.len()..];
+    }
+    out.push_str(rest);
+    // After the code block: what the generated code calls it.
+    after_code(out, &format!("lsx: {what} `{name}` in the generated code"))
+}
+
+/// A hover's text with a paragraph after its first code block.
+fn after_code(mut text: String, paragraph: &str) -> String {
+    let fence = "```leekscript\n";
+    let end = text.find(fence).and_then(|i| {
+        text[i + fence.len()..]
+            .find("\n```")
+            .map(|j| i + fence.len() + j + 4)
+    });
+    match end {
+        Some(end) => text.insert_str(end, &format!("\n\n{paragraph}")),
+        None => text.push_str(&format!("\n\n{paragraph}")),
+    }
+    text
+}
 /// Hover on a number given to a host function's `weapon` / `chip` / `item` parameter: the
 /// item it stands for.
 fn id_hover(e: &Entry, fi: usize, pos: Position, gd: &GameData) -> Option<Hover> {
@@ -805,6 +900,23 @@ fn member_items(e: &Entry, c: ClassId, statics: bool, out: &mut Vec<CompletionIt
             }
         }
         for m in methods {
+            // lsx: a property's accessors are its name, read like a field.
+            if p.lsx
+                && let Some(prop) = m
+                    .name
+                    .strip_prefix("get_")
+                    .or_else(|| m.name.strip_prefix("set_"))
+            {
+                if seen.insert(prop.to_string()) {
+                    let s = docs::user_signature(a, m.func, &m.name);
+                    let t = m.name.starts_with("get_").then(|| s.ret.clone());
+                    let doc = docs::sym_doc(p, &Sym::Member(k, m.name.clone()));
+                    let mut it = item(prop, CompletionItemKind::PROPERTY, t);
+                    it.sort_text = Some(format!("0{prop}"));
+                    out.push(with_doc(it, p, doc));
+                }
+                continue;
+            }
             if seen.insert(m.name.clone()) {
                 let s = docs::user_signature(a, m.func, &m.name);
                 let doc = docs::sym_doc(p, &Sym::Member(k, m.name.clone()));
@@ -818,12 +930,166 @@ fn member_items(e: &Entry, c: ClassId, statics: bool, out: &mut Vec<CompletionIt
     }
 }
 
+/// lsx: the top-level names a file sees (its declarations, its imports), then what the other
+/// modules export, imported on acceptance; and the prelude's names.
+fn lsx_items(
+    e: &Entry,
+    fi: usize,
+    m: &crate::lsxmod::Modules,
+    text: &str,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<CompletionItem>,
+) {
+    let p = &e.prog;
+    let a = &p.analysis;
+    let f = &p.files[fi];
+    let (lo, hi) = (f.start as u32, (f.start + f.text.len()) as u32);
+    let sym_of = |name: &str| -> Option<&Sym> {
+        p.index
+            .occs
+            .iter()
+            .filter(|o| lo <= o.span.start && o.span.end <= hi)
+            .filter(|o| {
+                matches!(
+                    o.sym,
+                    Sym::Function(_) | Sym::Global(_) | Sym::Class(_) | Sym::Define(_)
+                )
+            })
+            .find(|o| p.text_of(o.span) == name)
+            .map(|o| &o.sym)
+    };
+    for name in m.visible() {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        let it = match sym_of(&name) {
+            Some(Sym::Function(n)) => match a.function_names.get(n) {
+                Some(&id) => {
+                    let mut s = docs::user_signature(a, id, n);
+                    s.name = name.clone();
+                    let doc = p.index.func_doc(id).cloned();
+                    with_doc(fn_item(&s, CompletionItemKind::FUNCTION, "1"), p, doc)
+                }
+                None => item(&name, CompletionItemKind::FUNCTION, None),
+            },
+            Some(sym @ Sym::Global(g)) => {
+                let t = p.index.global_types.get(g).map(|t| t.display(a));
+                let doc = docs::sym_doc(p, sym);
+                with_doc(item(&name, CompletionItemKind::VARIABLE, t), p, doc)
+            }
+            Some(sym @ Sym::Class(_)) => {
+                let doc = docs::sym_doc(p, sym);
+                with_doc(item(&name, CompletionItemKind::CLASS, None), p, doc)
+            }
+            Some(Sym::Define(n)) => {
+                let value = p
+                    .defines
+                    .iter()
+                    .find(|d| &d.name == n)
+                    .map(|d| p.text_of(d.value).to_string());
+                item(&name, CompletionItemKind::CONSTANT, value)
+            }
+            _ => item(&name, CompletionItemKind::VARIABLE, None),
+        };
+        let mut it = it;
+        it.sort_text = Some(format!("1{name}"));
+        out.push(it);
+    }
+    // Not imported yet: imported on acceptance.
+    for x in &m.exported {
+        if seen.contains(&x.name) {
+            continue;
+        }
+        let mut it = item(
+            &x.name,
+            symbol_completion_kind(x.kind),
+            Some(format!("import from \"{}\"", x.path)),
+        );
+        it.sort_text = Some(format!("5{}", x.name));
+        it.additional_text_edits = Some(vec![m.import_edit(text, &x.path, &x.name)]);
+        out.push(it);
+    }
+    for x in &m.exported {
+        seen.insert(x.name.clone());
+    }
+    // The prelude (`Option`, `Result`), included when named.
+    for (name, kind) in [
+        ("Option", CompletionItemKind::CLASS),
+        ("Result", CompletionItemKind::CLASS),
+        ("Some", CompletionItemKind::FUNCTION),
+        ("None", CompletionItemKind::CONSTANT),
+        ("Ok", CompletionItemKind::FUNCTION),
+        ("Err", CompletionItemKind::FUNCTION),
+    ] {
+        if seen.insert(name.to_string()) {
+            let mut it = item(name, kind, Some("lsx prelude".into()));
+            it.sort_text = Some(format!("3{name}"));
+            out.push(it);
+        }
+    }
+}
+
+/// The completion kind of a declaration's symbol kind.
+fn symbol_completion_kind(k: lsp::SymbolKind) -> CompletionItemKind {
+    match k {
+        lsp::SymbolKind::FUNCTION => CompletionItemKind::FUNCTION,
+        lsp::SymbolKind::CLASS => CompletionItemKind::CLASS,
+        _ => CompletionItemKind::VARIABLE,
+    }
+}
+
+/// lsx: inside `import { … } from "m"` (on one line), the names `m` exports that the list
+/// does not hold yet.
+fn import_list_items(
+    ws: &mut Workspace,
+    path: &Path,
+    m: &crate::lsxmod::Modules,
+    text: &str,
+    cursor: usize,
+) -> Option<Vec<CompletionItem>> {
+    let start = text[..cursor].rfind('\n').map_or(0, |i| i + 1);
+    let end = text[cursor..].find('\n').map_or(text.len(), |i| cursor + i);
+    let (before, after) = (&text[start..cursor], &text[cursor..end]);
+    let open = before.trim_start().strip_prefix("import")?.trim_start();
+    let listed = open.strip_prefix('{')?;
+    if listed.contains('}') {
+        return None;
+    }
+    let close = after.find('}')?;
+    let tail = after[close + 1..]
+        .trim_start()
+        .strip_prefix("from")?
+        .trim_start();
+    let module = tail.strip_prefix('"')?.split('"').next()?;
+    let root = ws.project_of(path).root;
+    let file = root.join(format!("{}.lsx", resolve_relative(&m.name, module)));
+    let written: Vec<&str> = listed
+        .split(',')
+        .chain(after[..close].split(','))
+        .map(|n| n.split_whitespace().next().unwrap_or(""))
+        .collect();
+    Some(
+        m.exported
+            .iter()
+            .filter(|x| x.file == file && !written.contains(&x.name.as_str()))
+            .map(|x| item(&x.name, symbol_completion_kind(x.kind), None))
+            .collect(),
+    )
+}
+
 /// `textDocument/completion`.
 pub fn completion(ws: &mut Workspace, path: &Path, pos: Position) -> Vec<CompletionItem> {
     let game = ws.game_data();
     let text = ws.read(path).unwrap_or_default();
     let lines = crate::lines::LineMap::new(&text);
     let cursor = lines.offset(&text, pos);
+    let lsx = crate::program::is_lsx(path).then(|| crate::lsxmod::Modules::of(ws, path));
+    // lsx: inside `import { … } from "m"`, what `m` exports.
+    if let Some(m) = &lsx
+        && let Some(items) = import_list_items(ws, path, m, &text, cursor)
+    {
+        return items;
+    }
     let program = ws.completion_program(path);
     // `/**` above a declaration: its documentation skeleton.
     if let Some(item) = crate::docgen::skeleton(
@@ -854,7 +1120,9 @@ pub fn completion(ws: &mut Workspace, path: &Path, pos: Position) -> Vec<Complet
     if text[..prefix_start].ends_with('.') {
         match receiver(e, fi, &text, prefix_start - 1) {
             Some(Receiver::Class(c, statics)) => member_items(e, c, statics, &mut out),
-            Some(Receiver::Builtin(class, statics)) if v >= 5 => {
+            Some(Receiver::Builtin(class, statics)) if v >= 5 || p.lsx => {
+                // (lsx sources have the v5 grammar: `xs.push(x)` is written)
+                let v = v.max(5);
                 let mut seen = HashSet::new();
                 for d in FUNCTIONS.iter().filter(|d| {
                     d.class == Some(class)
@@ -895,7 +1163,10 @@ pub fn completion(ws: &mut Workspace, path: &Path, pos: Position) -> Vec<Complet
         member_items(e, c, false, &mut out);
         member_items(e, c, true, &mut out);
     }
-    for (gid, gl) in a.globals.iter().enumerate() {
+    if let Some(m) = &lsx {
+        lsx_items(e, fi, m, &text, &mut seen, &mut out);
+    }
+    for (gid, gl) in a.globals.iter().enumerate().filter(|_| lsx.is_none()) {
         if seen.insert(gl.name.clone()) {
             let t = p.index.global_types.get(&gid).map(|t| t.display(a));
             let mut it = item(&gl.name, CompletionItemKind::VARIABLE, t);
@@ -903,7 +1174,7 @@ pub fn completion(ws: &mut Workspace, path: &Path, pos: Position) -> Vec<Complet
             out.push(with_doc(it, p, docs::sym_doc(p, &Sym::Global(gid))));
         }
     }
-    for (name, &f) in &a.function_names {
+    for (name, &f) in a.function_names.iter().filter(|_| lsx.is_none()) {
         if seen.insert(name.clone()) {
             let it = fn_item(
                 &docs::user_signature(a, f, name),
@@ -918,7 +1189,7 @@ pub fn completion(ws: &mut Workspace, path: &Path, pos: Position) -> Vec<Complet
             out.push(with_doc(it, p, doc));
         }
     }
-    for (cid, c) in a.classes.iter().enumerate() {
+    for (cid, c) in a.classes.iter().enumerate().filter(|_| lsx.is_none()) {
         if seen.insert(c.name.clone()) {
             let mut it = item(&c.name, CompletionItemKind::CLASS, None);
             it.sort_text = Some(format!("1{}", c.name));
@@ -973,6 +1244,19 @@ pub fn completion(ws: &mut Workspace, path: &Path, pos: Position) -> Vec<Complet
             out.push(it);
         }
     }
+    // lsx: the v5 keywords and the module ones.
+    let (v, extra): (u32, &[&str]) = if lsx.is_some() {
+        (5, LSX_KEYWORDS)
+    } else {
+        (v, &[])
+    };
+    for k in extra {
+        if seen.insert(k.to_string()) {
+            let mut it = item(k, CompletionItemKind::KEYWORD, None);
+            it.sort_text = Some(format!("4{k}"));
+            out.push(it);
+        }
+    }
     for (k, since) in KEYWORDS {
         if *since <= v && seen.insert(k.to_string()) {
             let mut it = item(k, CompletionItemKind::KEYWORD, None);
@@ -987,6 +1271,9 @@ pub fn completion(ws: &mut Workspace, path: &Path, pos: Position) -> Vec<Complet
 /// top-level variables of a file.
 #[allow(deprecated)] // `DocumentSymbol::deprecated` must be written.
 pub fn document_symbols(ws: &mut Workspace, path: &Path) -> Vec<DocumentSymbol> {
+    if crate::program::is_lsx(path) {
+        return lsx_document_symbols(ws, path);
+    }
     let Some((e, fi)) = ws.programs_of(path).into_iter().next() else {
         return Vec::new();
     };
@@ -1102,6 +1389,203 @@ pub fn document_symbols(ws: &mut Workspace, path: &Path) -> Vec<DocumentSymbol> 
         }
     }
     // Selection ranges must lie inside ranges: clamp defensively.
+    for d in &mut out {
+        fix_ranges(d);
+    }
+    out
+}
+
+/// lsx: the symbols of the file as written (its own parse): functions, classes (value classes,
+/// enums with their variants, interfaces) with their fields, properties and methods, globals
+/// and `@define` constants; signatures from the program's analysis.
+#[allow(deprecated)] // `DocumentSymbol::deprecated` must be written.
+fn lsx_document_symbols(ws: &mut Workspace, path: &Path) -> Vec<DocumentSymbol> {
+    use leekscript_syntax::ast::{ExportDecl, Stmt};
+    let Some(text) = ws.read(path) else {
+        return Vec::new();
+    };
+    let parsed = leekscript_syntax::parse(
+        &text,
+        &leekscript_syntax::ParseOptions {
+            lsx: true,
+            ..leekscript_syntax::ParseOptions::new(leekscript_syntax::Version::V5)
+        },
+    );
+    let lines = crate::lines::LineMap::new(&text);
+    // The signature of a function from the analysis, when the program has the same text.
+    let program = ws
+        .programs_of(path)
+        .into_iter()
+        .next()
+        .filter(|(e, fi)| e.prog.files[*fi].text == text);
+    let signature = |name: leekscript_syntax::Span| -> Option<String> {
+        let (e, fi) = program.as_ref()?;
+        let p = &e.prog;
+        let at = p.files[*fi].start as u32 + name.start;
+        let o = p.index.occs.iter().find(|o| o.decl && o.span.start == at)?;
+        let (Sym::Function(n) | Sym::Member(_, n)) = &o.sym else {
+            return None;
+        };
+        let id = *p.analysis.function_names.get(n).or_else(|| match &o.sym {
+            Sym::Member(c, _) => p.analysis.classes[*c]
+                .methods
+                .iter()
+                .chain(&p.analysis.classes[*c].static_methods)
+                .find(|m| &m.name == n)
+                .map(|m| &m.func),
+            _ => None,
+        })?;
+        let mut sig = docs::user_signature(&p.analysis, id, n);
+        sig.name = p.text_of(o.span).to_string();
+        Some(sig.label())
+    };
+    let sym = |name: &str,
+               kind: SymbolKind,
+               span: leekscript_syntax::Span,
+               sel: leekscript_syntax::Span,
+               detail: Option<String>,
+               children: Option<Vec<DocumentSymbol>>| DocumentSymbol {
+        name: if name.is_empty() {
+            "?".into()
+        } else {
+            name.to_string()
+        },
+        detail,
+        kind,
+        tags: None,
+        deprecated: None,
+        range: lines.range(&text, span.start as usize, span.end as usize),
+        selection_range: lines.range(&text, sel.start as usize, sel.end as usize),
+        children,
+    };
+    let has =
+        |a: &[leekscript_syntax::ast::Annotation], n: &str| a.iter().any(|x| x.name.name == n);
+    let mut out = Vec::new();
+    for s in &parsed.program.statements {
+        let inner: &Stmt = match &s.kind {
+            StmtKind::Export(ExportDecl::Decl(d)) => d,
+            _ => s,
+        };
+        match &inner.kind {
+            StmtKind::Function(f) => out.push(sym(
+                &f.name.name,
+                SymbolKind::FUNCTION,
+                s.span,
+                f.name.span,
+                signature(f.name.span),
+                None,
+            )),
+            StmtKind::Class(c) => {
+                let mut children = Vec::new();
+                for k in c.enum_constants.iter().flatten() {
+                    children.push(sym(
+                        &k.name.name,
+                        SymbolKind::ENUM_MEMBER,
+                        k.span,
+                        k.name.span,
+                        None,
+                        None,
+                    ));
+                }
+                for m in &c.members {
+                    children.push(match &m.kind {
+                        MemberKind::Field { name, .. } => {
+                            let packed = has(&m.annotations, "packed").then(|| "packed".into());
+                            sym(
+                                &name.name,
+                                SymbolKind::FIELD,
+                                m.span,
+                                name.span,
+                                packed,
+                                None,
+                            )
+                        }
+                        MemberKind::Method { name, .. }
+                            if has(&m.annotations, "get") || has(&m.annotations, "set") =>
+                        {
+                            let side = if has(&m.annotations, "get") {
+                                "get"
+                            } else {
+                                "set"
+                            };
+                            let kind = SymbolKind::PROPERTY;
+                            sym(&name.name, kind, m.span, name.span, Some(side.into()), None)
+                        }
+                        MemberKind::Method { name, .. } => sym(
+                            &name.name,
+                            SymbolKind::METHOD,
+                            m.span,
+                            name.span,
+                            signature(name.span),
+                            None,
+                        ),
+                        MemberKind::Constructor { .. } => sym(
+                            "constructor",
+                            SymbolKind::CONSTRUCTOR,
+                            m.span,
+                            m.span,
+                            None,
+                            None,
+                        ),
+                    });
+                }
+                let (kind, detail) = if c.interface {
+                    (SymbolKind::INTERFACE, None)
+                } else if c.enum_constants.is_some() {
+                    (SymbolKind::ENUM, None)
+                } else if has(&c.annotations, "value") {
+                    (SymbolKind::STRUCT, Some("@value".to_string()))
+                } else if has(&c.annotations, "record") {
+                    (SymbolKind::STRUCT, Some("@record".to_string()))
+                } else {
+                    (SymbolKind::CLASS, None)
+                };
+                out.push(sym(
+                    &c.name.name,
+                    kind,
+                    s.span,
+                    c.name.span,
+                    detail,
+                    Some(children),
+                ));
+            }
+            StmtKind::Global(g) => {
+                let define = has(&g.annotations, "define");
+                for item in &g.items {
+                    let (kind, detail) = if define {
+                        let value = item.init.as_ref().map_or("", |e| {
+                            text.get(e.span.start as usize..e.span.end as usize)
+                                .unwrap_or("")
+                        });
+                        (SymbolKind::CONSTANT, Some(format!("@define {value}")))
+                    } else {
+                        (SymbolKind::VARIABLE, Some("global".into()))
+                    };
+                    out.push(sym(
+                        &item.name.name,
+                        kind,
+                        item.span,
+                        item.name.span,
+                        detail,
+                        None,
+                    ));
+                }
+            }
+            StmtKind::Var(v) => {
+                for item in &v.items {
+                    out.push(sym(
+                        &item.name.name,
+                        SymbolKind::VARIABLE,
+                        item.span,
+                        item.name.span,
+                        None,
+                        None,
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
     for d in &mut out {
         fix_ranges(d);
     }
@@ -1238,6 +1722,18 @@ pub fn semantic_tokens(ws: &mut Workspace, path: &Path) -> Vec<SemanticToken> {
                 (0, (1 << 3) | if dep { 1 << 4 } else { 0 })
             }
             Sym::Constant(_) => (3, (1 << 1) | (1 << 3)),
+            Sym::Define(_) => (3, (1 << 1) | (1 << 2)),
+        };
+        // lsx: a property's accessor is read like a field.
+        let ty = match &o.sym {
+            Sym::Member(_, n)
+                if p.lsx
+                    && (n.starts_with("get_") || n.starts_with("set_"))
+                    && p.text_of(o.span) != n =>
+            {
+                5
+            }
+            _ => ty,
         };
         if o.decl {
             mods |= 1;
@@ -1304,12 +1800,19 @@ pub fn include_completion(
     let before = &text[line_start..cursor];
     let quote = before.rfind(['"', '\''])?;
     let head = before[..quote].trim_end();
-    let head = head.strip_suffix('(')?.trim_end();
-    if !head.ends_with("include")
-        || head[..head.len() - "include".len()]
-            .chars()
-            .next_back()
-            .is_some_and(is_ident_char)
+    let word = |head: &str, w: &str| {
+        head.ends_with(w)
+            && !head[..head.len() - w.len()]
+                .chars()
+                .next_back()
+                .is_some_and(is_ident_char)
+    };
+    // lsx: `import … from "m"` / `export … from "m"`: modules, written without `.lsx`.
+    let module = crate::program::is_lsx(path) && word(head, "from");
+    if !module
+        && !head
+            .strip_suffix('(')
+            .is_some_and(|h| word(h.trim_end(), "include"))
     {
         return None;
     }
@@ -1338,8 +1841,16 @@ pub fn include_completion(
         if !is_dir && !crate::workspace::is_source(&p) {
             continue;
         }
+        if module && !is_dir && !crate::program::is_lsx(&p) {
+            continue;
+        }
         let (label, kind) = if is_dir {
             (format!("{name}/"), CompletionItemKind::FOLDER)
+        } else if module {
+            (
+                name.strip_suffix(".lsx").unwrap_or(&name).to_string(),
+                CompletionItemKind::MODULE,
+            )
         } else {
             (name, CompletionItemKind::FILE)
         };

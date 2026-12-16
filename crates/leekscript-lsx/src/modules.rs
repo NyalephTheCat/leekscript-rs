@@ -11,14 +11,19 @@
 
 use std::collections::{HashMap, HashSet};
 
-use leekscript_syntax::SourceMap;
 use leekscript_syntax::ast::*;
+use leekscript_syntax::{SourceMap, Span};
 
 use crate::compile::Error;
 use crate::visit::*;
 
-/// Bundles the modules of `program` (files of `sources`).
-pub fn run(program: &mut Program, sources: &SourceMap) -> Vec<Error> {
+/// Bundles the modules of `program` (files of `sources`). Each imported name goes to `links`
+/// with the declaration it names (for an editor).
+pub fn run(
+    program: &mut Program,
+    sources: &SourceMap,
+    links: &mut Vec<(Span, Span)>,
+) -> Vec<Error> {
     let mut errors = Vec::new();
     let modular = program
         .statements
@@ -71,8 +76,14 @@ pub fn run(program: &mut Program, sources: &SourceMap) -> Vec<Error> {
     program.statements = statements;
     // Top-level names by file, and their names in the bundle.
     let mut declared_in: Vec<Vec<String>> = vec![Vec::new(); nfiles];
+    // (file, name) → span of the declared name (payload enums' variants too).
+    let mut decl_spans: HashMap<(usize, String), Span> = HashMap::new();
     for s in &program.statements {
-        declared_in[file_of(s)].extend(declared(s));
+        let f = file_of(s);
+        declared_in[f].extend(declared(s));
+        for id in declared_idents(s) {
+            decl_spans.entry((f, id.name.clone())).or_insert(id.span);
+        }
     }
     let taken: HashSet<String> = crate::scalars::words(program);
     let mut owner: HashMap<String, usize> = HashMap::new();
@@ -101,6 +112,20 @@ pub fn run(program: &mut Program, sources: &SourceMap) -> Vec<Error> {
         for _ in 0..nfiles + 1 {
             if exports[m].contains(n) {
                 return bundle[m].get(n).cloned();
+            }
+            match reexports.iter().find(|(f, x, _)| *f == m && x.name == n) {
+                Some((_, _, next)) => m = *next,
+                None => return None,
+            }
+        }
+        None
+    };
+    // The declaration an exported name stands for, re-exports followed.
+    let exported_decl = |m: usize, n: &str| -> Option<Span> {
+        let mut m = m;
+        for _ in 0..nfiles + 1 {
+            if let Some(s) = decl_spans.get(&(m, n.to_string())) {
+                return Some(*s);
             }
             match reexports.iter().find(|(f, x, _)| *f == m && x.name == n) {
                 Some((_, _, next)) => m = *next,
@@ -141,6 +166,9 @@ pub fn run(program: &mut Program, sources: &SourceMap) -> Vec<Error> {
         match &i.kind {
             ImportKind::Named(names) => {
                 for (n, alias) in names {
+                    if let Some(d) = exported_decl(m, &n.name) {
+                        links.push((n.span, d));
+                    }
                     match exported(m, &n.name) {
                         Some(target) => {
                             let local = alias.as_ref().unwrap_or(n).name.clone();
@@ -198,6 +226,19 @@ fn stem(name: &str) -> String {
         .map(|c| if c.is_alphanumeric() { c } else { '_' })
         .collect();
     if s.is_empty() { "m".into() } else { s }
+}
+
+/// The names a top-level statement declares, as written (with a payload enum's variants).
+fn declared_idents(s: &Stmt) -> Vec<&Ident> {
+    match &s.kind {
+        StmtKind::Function(f) => vec![&f.name],
+        StmtKind::Class(c) => std::iter::once(&c.name)
+            .chain(c.enum_constants.iter().flatten().map(|k| &k.name))
+            .collect(),
+        StmtKind::Global(g) => g.items.iter().map(|i| &i.name).collect(),
+        StmtKind::Var(v) => v.items.iter().map(|i| &i.name).collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// The top-level names a statement declares.
@@ -379,7 +420,12 @@ impl VisitMut for Rename<'_> {
                     && let Some(members) = self.view.namespaces.get(ns)
                 {
                     match members.get(&name.name) {
-                        Some(t) => e.kind = ExprKind::Ident(t.clone()),
+                        Some(t) => {
+                            // (located at the member's name: what the editor shows)
+                            let at = name.span;
+                            e.kind = ExprKind::Ident(t.clone());
+                            e.span = at;
+                        }
                         None => self.errors.push(Error::new(
                             format!("`{}` is not exported by the module {ns}", name.name),
                             name.span,

@@ -80,10 +80,16 @@ fn member(object: Expr, name: &str, span: Span) -> Expr {
     }
 }
 
-fn call(object: Expr, method: &str, args: Vec<Expr>, span: Span) -> Expr {
+/// `object.method(args)`, the method's name located at `name` (the property's name in the
+/// source, for the editor).
+fn call_at(object: Expr, method: &str, name: Span, args: Vec<Expr>, span: Span) -> Expr {
+    let mut callee = member(object, method, span);
+    if let ExprKind::Member { name: n, .. } = &mut callee.kind {
+        n.span = name;
+    }
     Expr {
         kind: ExprKind::Call {
-            callee: Box::new(member(object, method, span)),
+            callee: Box::new(callee),
             args,
         },
         span,
@@ -800,9 +806,13 @@ impl VisitMut for Apply {
         let span = e.span;
         let kind = std::mem::replace(&mut e.kind, ExprKind::Null);
         *e = match (r, kind) {
-            (Rewrite::Get(g), ExprKind::Member { object, .. }) => call(*object, &g, vec![], span),
+            (Rewrite::Get(g), ExprKind::Member { object, name, .. }) => {
+                call_at(*object, &g, name.span, vec![], span)
+            }
             (Rewrite::Set(s), ExprKind::Binary { left, right, .. }) => match left.kind {
-                ExprKind::Member { object, .. } => call(*object, &s, vec![*right], span),
+                ExprKind::Member { object, name, .. } => {
+                    call_at(*object, &s, name.span, vec![*right], span)
+                }
                 other => Expr { kind: other, span },
             },
             (Rewrite::Update(s, op, g), kind) => {
@@ -821,7 +831,7 @@ impl VisitMut for Apply {
                     return;
                 };
                 let read = match g {
-                    Some(g) => call((*object).clone(), &g, vec![], span),
+                    Some(g) => call_at((*object).clone(), &g, name.span, vec![], span),
                     None => member((*object).clone(), &name.name, span),
                 };
                 let value = Expr {
@@ -836,7 +846,7 @@ impl VisitMut for Apply {
                     },
                     span,
                 };
-                call(*object, &s, vec![value], span)
+                call_at(*object, &s, name.span, vec![value], span)
             }
             (_, kind) => Expr { kind, span },
         };

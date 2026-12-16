@@ -128,6 +128,73 @@ impl VisitMut for Unroll {
     }
 }
 
+/// For an editor's tree ([`crate::compile::editor`]): each `unroll` loop stays one loop, over
+/// its bounds or values (`unroll(a, b)` → `for (var i = a; i < b; i++)`, `unroll(n)` from 0,
+/// `unroll(xs)` → `for (var x in xs)`): the loop variable gets their type, and the names in
+/// the bounds stay.
+pub fn keep_loops(program: &mut Program) {
+    struct Keep;
+    impl VisitMut for Keep {
+        fn visit_stmt(&mut self, s: &mut Stmt) {
+            if let StmtKind::ForIn(f) = &mut s.kind
+                && let ExprKind::Call { callee, args } = &mut f.iterable.kind
+                && matches!(&callee.kind, ExprKind::Ident(n) if n == NAME)
+            {
+                let span = f.iterable.span;
+                let mut args = std::mem::take(args);
+                let values = args.len() == 1
+                    && matches!(args[0].kind, ExprKind::Array(_) | ExprKind::Call { .. });
+                if values || f.key.is_some() || args.is_empty() || args.len() > 2 {
+                    f.iterable = match args.len() {
+                        1 if values => args.remove(0),
+                        _ => Expr {
+                            kind: ExprKind::Array(args),
+                            span,
+                        },
+                    };
+                } else {
+                    let bound = args.pop().expect("a bound");
+                    let start = args.pop().unwrap_or_else(|| int_expr(0, span));
+                    let name = f.value.name.clone();
+                    let var = || Expr {
+                        kind: ExprKind::Ident(name.name.clone()),
+                        span: name.span,
+                    };
+                    let body = std::mem::replace(&mut f.body, Body::Empty(span));
+                    s.kind = StmtKind::For(Box::new(ForStmt {
+                        binding: ForBinding {
+                            decl: f.value.decl.clone(),
+                            reference: None,
+                            name: name.clone(),
+                        },
+                        init: start,
+                        cond: Expr {
+                            kind: ExprKind::Binary {
+                                op: BinaryOp::Lt,
+                                op_span: span,
+                                left: Box::new(var()),
+                                right: Box::new(bound),
+                            },
+                            span,
+                        },
+                        incr: Expr {
+                            kind: ExprKind::Postfix {
+                                op: PostfixOp::Inc,
+                                op_span: span,
+                                operand: Box::new(var()),
+                            },
+                            span,
+                        },
+                        body,
+                    }));
+                }
+            }
+            walk_stmt(self, s);
+        }
+    }
+    walk_program(&mut Keep, program);
+}
+
 /// Whether `s` holds an `unroll` loop (not expanded yet: left out of build-time evaluation).
 fn mentions_unroll(s: &Stmt) -> bool {
     struct Find(bool);

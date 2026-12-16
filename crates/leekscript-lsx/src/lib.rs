@@ -58,6 +58,7 @@ pub mod lower;
 pub mod memo;
 pub mod modules;
 pub mod normalize;
+pub mod notes;
 pub mod operators;
 pub mod opt;
 pub mod patterns;

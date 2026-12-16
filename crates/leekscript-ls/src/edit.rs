@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 
 use leekscript_syntax::ast::StmtKind;
 use leekscript_syntax::lexer::lex;
-use leekscript_syntax::token::{Keyword, TokenKind};
 use lsp_types::{FileRename, LinkedEditingRanges, Position, Range, TextEdit, Uri, WorkspaceEdit};
 
 use crate::index::Sym;
@@ -58,15 +57,8 @@ pub fn will_rename(ws: &mut Workspace, files: &[FileRename]) -> Option<Workspace
             let new_file = moved(&renames, &file);
             let lexed = lex(&text, leekscript_syntax::Version::V4);
             let mut edits = Vec::new();
-            for w in lexed.tokens.windows(3) {
-                if w[0].kind != TokenKind::Keyword(Keyword::Include)
-                    || w[1].kind != TokenKind::LParen
-                    || w[2].kind != TokenKind::Str
-                    || w[2].text.len() < 2
-                {
-                    continue;
-                }
-                let raw = &w[2].text[1..w[2].text.len() - 1];
+            for t in crate::nav::path_tokens(&lexed.tokens, crate::program::is_lsx(&file)) {
+                let raw = &t.text[1..t.text.len() - 1];
                 let Some(target) = resolve_include(&root, &file, raw) else {
                     continue;
                 };
@@ -95,8 +87,8 @@ pub fn will_rename(ws: &mut Workspace, files: &[FileRename]) -> Option<Workspace
                     path = stem.to_string();
                 }
                 if path != raw {
-                    let s = w[2].span.start as usize + 1;
-                    let e = w[2].span.end as usize - 1;
+                    let s = t.span.start as usize + 1;
+                    let e = t.span.end as usize - 1;
                     edits.push(TextEdit {
                         range: lines.range(&text, s, e),
                         new_text: path,

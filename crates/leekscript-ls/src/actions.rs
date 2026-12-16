@@ -158,6 +158,8 @@ pub fn code_actions(
             (!found.is_empty()).then_some((i, name, found))
         })
         .collect();
+    // lsx: the modules a name can be imported from.
+    let modules = crate::program::is_lsx(path).then(|| crate::lsxmod::Modules::of(ws, path));
     let root = ws.project_of(path).root;
     let entry = ws
         .programs_of(path)
@@ -180,6 +182,27 @@ pub fn code_actions(
     let mut out = Vec::new();
     if wants(&CodeActionKind::QUICKFIX) {
         for (i, d) in diagnostics.iter().enumerate() {
+            if let Some(m) = &modules {
+                match code_of(d) {
+                    crate::lints::code::NOT_IMPORTED | "UNKNOWN_VARIABLE_OR_FUNCTION" => {
+                        out.extend(import_name(&cx, m, d));
+                    }
+                    crate::lints::code::UNUSED_IMPORT => {
+                        let name = &text[cx.offset(d.range.start)..cx.offset(d.range.end)];
+                        if let Some(edit) = m.unimport_edit(&text, name) {
+                            out.push(action(
+                                format!("Remove unused import `{name}`"),
+                                CodeActionKind::QUICKFIX,
+                                path,
+                                vec![edit],
+                                Some(d),
+                                true,
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
             match code_of(d) {
                 "END_OF_INSTRUCTION_EXPECTED" => out.extend(missing_semicolon(&cx, d)),
                 "UNUSED_VARIABLE" | "UNUSED_PARAMETER" => out.extend(unused_variable(&cx, d)),
@@ -584,6 +607,29 @@ fn unused_function(cx: &Ctx<'_>, d: &lsp::Diagnostic) -> Option<CodeActionOrComm
         Some(d),
         true,
     ))
+}
+
+/// lsx: imports of the name at a diagnostic, one per module exporting it.
+fn import_name(
+    cx: &Ctx<'_>,
+    m: &crate::lsxmod::Modules,
+    d: &lsp::Diagnostic,
+) -> Vec<CodeActionOrCommand> {
+    let name = &cx.text[cx.offset(d.range.start)..cx.offset(d.range.end)];
+    let from: Vec<&crate::lsxmod::Exported> =
+        m.exported.iter().filter(|x| x.name == name).collect();
+    from.iter()
+        .map(|x| {
+            action(
+                format!("Import `{name}` from \"{}\"", x.path),
+                CodeActionKind::QUICKFIX,
+                cx.path,
+                vec![m.import_edit(cx.text, &x.path, name)],
+                Some(d),
+                from.len() == 1,
+            )
+        })
+        .collect()
 }
 
 fn unused_include(cx: &Ctx<'_>, d: &lsp::Diagnostic) -> Option<CodeActionOrCommand> {

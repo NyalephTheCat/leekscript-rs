@@ -43,7 +43,7 @@ pub fn capabilities() -> lsp::ServerCapabilities {
                         lsp::FileOperationFilter {
                             scheme: Some("file".into()),
                             pattern: lsp::FileOperationPattern {
-                                glob: "**/*.{ls,leek,lks}".into(),
+                                glob: "**/*.{ls,leek,lks,lsx}".into(),
                                 matches: Some(lsp::FileOperationPatternKind::File),
                                 options: None,
                             },
@@ -741,7 +741,12 @@ impl Server<'_> {
                             .get(1)
                             .and_then(Value::as_str)
                             .map(PathBuf::from);
-                        return crate::lsxview::generate(ws, &file, out.as_deref());
+                        let r = crate::lsxview::generate(ws, &file, out.as_deref());
+                        // Its warnings, among the diagnostics.
+                        let roots: Vec<PathBuf> =
+                            ws.builds.iter().map(|b| b.root.clone()).collect();
+                        self.to_publish.extend(roots);
+                        return r;
                     }
                     SET_PROGRAM_ROOT => {
                         let uri = |i: usize| {

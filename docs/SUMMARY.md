@@ -18,6 +18,7 @@
 - [Language bindings](bindings.md)
 - [lsx: a LeekScript superset](lsx.md)
   - [lsx in practice](lsx-guide.md)
+  - [lsx in the language server](lsx-lsp.md)
 
 # Project
 
