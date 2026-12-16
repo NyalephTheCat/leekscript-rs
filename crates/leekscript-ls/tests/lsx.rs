@@ -81,3 +81,51 @@ fn lsx_programs_are_analysed() {
     assert_eq!(r["errors"], Value::Array(Vec::new()));
     s.shutdown();
 }
+
+#[test]
+fn a_build_warns_of_java_methods_near_the_limit() {
+    // A function of about 3 600 array elements of three nodes: near the JVM's method limit.
+    let elements: Vec<String> = (0..3600).map(|i| format!("x + {i}")).collect();
+    let big = format!(
+        "function big(x) {{\n\treturn [{}]\n}}\ndebug(big(1))\n",
+        elements.join(", ")
+    );
+    let files = vec![
+        ("proj/.git/HEAD", "ref: refs/heads/main\n"),
+        ("proj/big.lsx", big.as_str()),
+    ];
+    let mut s = Session::start_closed("lsx-size", &files, json!({}));
+    s.open("proj/big.lsx");
+    assert!(s.diagnostics("proj/big.lsx").is_empty());
+    let out = s.dir.join("out");
+    let r = s.raw_request(
+        "workspace/executeCommand",
+        json!({
+            "command": "leekscript.server.lsxGenerate",
+            "arguments": [s.uri("proj/big.lsx").as_str(), out.to_string_lossy()],
+        }),
+    );
+    assert_eq!(r["outputs"][0]["methods"][0]["name"], "big", "{r}");
+    // The warning, at the function's name.
+    let d = s.diagnostics("proj/big.lsx");
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert_eq!(
+        d[0].code,
+        Some(NumberOrString::String("JAVA_METHOD_SIZE".into()))
+    );
+    assert!(
+        d[0].message.contains("`big` makes a Java method of about"),
+        "{d:?}"
+    );
+    assert_eq!(
+        d[0].range,
+        Range::new(Position::new(0, 9), Position::new(0, 12))
+    );
+    // Gone once the file changes (until the next build).
+    s.change(
+        "proj/big.lsx",
+        &big.replace("debug(big(1))", "debug(big(2))"),
+    );
+    assert!(s.diagnostics("proj/big.lsx").is_empty());
+    s.shutdown();
+}

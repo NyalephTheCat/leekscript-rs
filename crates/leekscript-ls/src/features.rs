@@ -194,6 +194,28 @@ pub fn diagnostics(ws: &Workspace, roots: &[PathBuf]) -> Vec<(PathBuf, Vec<lsp::
                 });
             }
         }
+        // lsx: the last build's warnings, while the file is as it was built.
+        if let Some(&(e, fi)) = entries.first() {
+            let text = &e.prog.files[fi].text;
+            for w in ws
+                .builds
+                .iter()
+                .flat_map(|b| &b.warnings)
+                .filter(|w| w.path == path && &w.text == text)
+            {
+                let f = &e.prog.files[fi];
+                diags.push(lsp::Diagnostic {
+                    range: f.lines.range(&f.text, w.start, w.end),
+                    severity: Some(lsp::DiagnosticSeverity::WARNING),
+                    code: Some(lsp::NumberOrString::String(
+                        crate::lsxview::JAVA_METHOD_SIZE.into(),
+                    )),
+                    source: Some("lsx".into()),
+                    message: w.message.clone(),
+                    ..Default::default()
+                });
+            }
+        }
         // The editor's own diagnostics: unused things only when every program containing
         // the file reports them.
         if ws.settings.extra_diagnostics {

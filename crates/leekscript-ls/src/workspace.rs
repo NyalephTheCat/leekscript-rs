@@ -217,6 +217,8 @@ pub struct Workspace {
     manifests: ManifestCache,
     /// Operation profiles loaded by the editor (`lsc run --profile-out`), latest first.
     pub profiles: Vec<crate::cost::Profile>,
+    /// lsx: what the last generated build of each program said (its Java method sizes).
+    pub builds: Vec<crate::lsxview::Build>,
     /// Game data: its file, modification time and contents.
     game: Option<(PathBuf, Option<SystemTime>, Option<Rc<GameData>>)>,
     /// Messages to show to the user (manifest or configuration problems), drained by the
