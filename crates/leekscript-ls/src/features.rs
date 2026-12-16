@@ -283,6 +283,17 @@ pub fn hover(ws: &mut Workspace, path: &Path, pos: Position) -> Option<Hover> {
         let mut text = docs::hover(&e.prog, e.manifest.as_deref(), &o.sym, o.ty.as_ref())?;
         if e.prog.lsx {
             text = lsx_names(text, o.sym.name(&e.prog.analysis), e.prog.text_of(o.span));
+            // What the build makes of the declaration.
+            let notes: Vec<&str> = e
+                .prog
+                .index
+                .decls(&o.sym)
+                .filter_map(|d| e.prog.notes.iter().find(|(s, _)| *s == d.span))
+                .map(|(_, n)| n.as_str())
+                .collect();
+            if let Some(n) = notes.first() {
+                text = after_code(text, n);
+            }
         }
         // Game constants: what they stand for.
         if let (Sym::Constant(name), Some(gd)) = (&o.sym, game.as_deref())
@@ -331,19 +342,23 @@ fn lsx_names(text: String, name: &str, source: &str) -> String {
     }
     out.push_str(rest);
     // After the code block: what the generated code calls it.
-    let note = format!("lsx: {what} `{name}` in the generated code");
-    let fence = "```leekscript\n";
-    match out.find(fence).and_then(|i| {
-        out[i + fence.len()..]
-            .find("\n```")
-            .map(|j| i + fence.len() + j + 4)
-    }) {
-        Some(end) => out.insert_str(end, &format!("\n\n{note}")),
-        None => out.push_str(&format!("\n\n{note}")),
-    }
-    out
+    after_code(out, &format!("lsx: {what} `{name}` in the generated code"))
 }
 
+/// A hover's text with a paragraph after its first code block.
+fn after_code(mut text: String, paragraph: &str) -> String {
+    let fence = "```leekscript\n";
+    let end = text.find(fence).and_then(|i| {
+        text[i + fence.len()..]
+            .find("\n```")
+            .map(|j| i + fence.len() + j + 4)
+    });
+    match end {
+        Some(end) => text.insert_str(end, &format!("\n\n{paragraph}")),
+        None => text.push_str(&format!("\n\n{paragraph}")),
+    }
+    text
+}
 /// Hover on a number given to a host function's `weapon` / `chip` / `item` parameter: the
 /// item it stands for.
 fn id_hover(e: &Entry, fi: usize, pos: Position, gd: &GameData) -> Option<Hover> {

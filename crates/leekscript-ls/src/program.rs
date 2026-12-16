@@ -86,6 +86,8 @@ pub struct Analysed {
     pub links: Vec<(Span, Span)>,
     /// lsx: the `@define` constants (their reads are occurrences of [`Sym::Define`]).
     pub defines: Vec<leekscript_lsx::define::Defined>,
+    /// lsx: what the build makes of declarations, by the span of their names.
+    pub notes: Vec<leekscript_lsx::notes::Note>,
 }
 
 /// Analyses a parsed program (flow narrowing, else the reference compiler's).
@@ -159,6 +161,7 @@ impl Analysed {
         let mut lsx_errors = Vec::new();
         let mut links = Vec::new();
         let mut defines = Vec::new();
+        let mut notes = Vec::new();
         // lsx: the program did not lower (its tree is not LeekScript).
         let mut unlowered = false;
         // lsx: the analysis diagnostics of the program that runs (`check`), when the
@@ -202,11 +205,13 @@ impl Analysed {
                     run_diagnostics = Some(a.diagnostics);
                     links = ef.links;
                     defines = ef.defines;
+                    notes = ef.notes;
                     tree
                 }
                 (_, lowered) => {
                     links = front.links;
                     defines = front.defines;
+                    notes = front.notes;
                     lowered.unwrap_or(front.program)
                 }
             };
@@ -272,6 +277,7 @@ impl Analysed {
             lsx,
             links,
             defines,
+            notes,
             files,
             analysis: Analysis::default(),
             index,

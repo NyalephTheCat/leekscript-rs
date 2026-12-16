@@ -348,3 +348,36 @@ fn symbols_and_hints_show_the_sources() {
     );
     s.shutdown();
 }
+
+#[test]
+fn hover_says_what_the_build_makes() {
+    const UNIT: &str = r#"class Unit {
+	@packed("pos", 10) integer cell
+	@packed("pos", 6) integer mp
+}
+var u = new Unit()
+u.mp = 3
+debug(u.cell + u.mp)
+"#;
+    let mut files = files();
+    files.push(("proj/unit.lsx", UNIT));
+    let mut s = Session::start_closed("lsxed-notes", &files, json!({}));
+    s.open("proj/main.lsx");
+    s.open("proj/geo/cell.lsx");
+    s.open("proj/unit.lsx");
+    // A value class, at a use.
+    let h = s.hover("proj/main.lsx", pos(MAIN, "Cell c", 0, 0));
+    assert!(
+        h.contains("no object at run time: a value is its field `integer id`"),
+        "{h}"
+    );
+    // An `@inline` function, at a call.
+    let h = s.hover("proj/main.lsx", pos(MAIN, "near(c", 0, 0));
+    assert!(h.contains("`@inline`: its body is expanded"), "{h}");
+    // Packed fields: their bits.
+    let h = s.hover("proj/unit.lsx", pos(UNIT, "mp)", 0, 0));
+    assert!(h.contains("bits 10–15 of `pos`"), "{h}");
+    let h = s.hover("proj/unit.lsx", pos(UNIT, "cell\n", 0, 0));
+    assert!(h.contains("bits 0–9 of `pos`"), "{h}");
+    s.shutdown();
+}

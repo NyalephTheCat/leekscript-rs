@@ -208,6 +208,8 @@ pub struct Front {
     pub profiled: std::collections::HashSet<String>,
     /// The `@define` constants and their reads (the editor's hover and navigation).
     pub defines: Vec<define::Defined>,
+    /// What lsx makes of the declarations, by the span of their names (the editor's hover).
+    pub notes: Vec<crate::notes::Note>,
 }
 
 /// Parses the lsx program rooted at `root` (named `root_name`; includes loaded through
@@ -264,6 +266,7 @@ fn front_in(
             links: Vec::new(),
             profiled: Default::default(),
             defines: Vec::new(),
+            notes: Vec::new(),
         };
     }
     walk_program(&mut StripIncludes, &mut program);
@@ -271,6 +274,7 @@ fn front_in(
         .statements
         .retain(|s| !matches!(s.kind, StmtKind::Include(_)));
     errors.extend(modules::run(&mut program, &sources, &mut links));
+    let notes = crate::notes::collect(&program);
     let mut defines = Vec::new();
     if errors.is_empty() {
         // Before anything adds top-level names: members by bare name stay members.
@@ -387,6 +391,7 @@ fn front_in(
         links,
         profiled,
         defines,
+        notes,
     }
 }
 
