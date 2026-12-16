@@ -289,6 +289,30 @@ fn renames_touch_source_names_only() {
         "{}",
         out["main.lsx"]
     );
+    // A property, from a read: its getter and every read.
+    let out = rename(&mut s, "proj/main.lsx", pos(MAIN, "x * i", 0, 0), "col");
+    assert!(
+        out["geo/cell.lsx"].contains("get col()")
+            && out["geo/cell.lsx"].contains("var dx = col - o.col")
+            && out["geo/cell.lsx"].contains("var far = c.col + r"),
+        "{}",
+        out["geo/cell.lsx"]
+    );
+    assert!(
+        out["main.lsx"].contains("s += c.col * i"),
+        "{}",
+        out["main.lsx"]
+    );
+    // Signature help of an imported function.
+    let r = s.request::<req::SignatureHelpRequest>(SignatureHelpParams {
+        context: None,
+        text_document_position_params: tdp(&s.uri("proj/main.lsx"), pos(MAIN, "2, 3)", 0, 0)),
+        work_done_progress_params: Default::default(),
+    });
+    assert!(
+        r.to_string().contains("cellAt(x: integer, y: integer)"),
+        "{r}"
+    );
     s.shutdown();
 }
 
