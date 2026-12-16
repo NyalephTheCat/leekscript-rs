@@ -317,6 +317,16 @@ fn symbols_and_hints_show_the_sources() {
     assert_eq!(syms[0].name, "SIZE");
     assert_eq!(syms[0].kind, SymbolKind::CONSTANT);
     assert_eq!(syms[0].detail.as_deref(), Some("@define 0x1_0"));
+    // Workspace symbols: the names as written.
+    let r = s.request::<req::WorkspaceSymbolRequest>(WorkspaceSymbolParams {
+        query: "x".into(),
+        work_done_progress_params: Default::default(),
+        partial_result_params: Default::default(),
+    });
+    let found: Vec<SymbolInformation> = serde_json::from_value(r).unwrap();
+    let names: Vec<&str> = found.iter().map(|w| w.name.as_str()).collect();
+    assert!(names.contains(&"x"), "{names:?}");
+    assert!(!names.iter().any(|n| n.contains("get_")), "{names:?}");
     // Inlay hints: types and parameter names of what is written, none for the code the
     // passes made (a setter's call, a getter's).
     let r = s.request::<req::InlayHintRequest>(InlayHintParams {

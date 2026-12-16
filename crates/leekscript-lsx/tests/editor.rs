@@ -16,14 +16,15 @@ debug(s)
 "#;
 const LIB: &str = "export @define global N = 3\nexport function twice(x) { return x * 2 }\n";
 
-fn run(
-    f: fn(
-        &str,
-        &str,
-        &mut dyn leekscript_syntax::IncludeResolver,
-        &CompileOptions,
-    ) -> (Front, Option<Program>),
-) -> (Front, String) {
+/// `check` or `editor`.
+type Pipeline = fn(
+    &str,
+    &str,
+    &mut dyn leekscript_syntax::IncludeResolver,
+    &CompileOptions,
+) -> (Front, Option<Program>);
+
+fn run(f: Pipeline) -> (Front, String) {
     let map: HashMap<&str, &str> = [("main.lsx", MAIN), ("lib.lsx", LIB)].into();
     let (front, tree) = f(
         "main.lsx",
