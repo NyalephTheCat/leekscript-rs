@@ -34,10 +34,11 @@ via `BytecodeWriter`); its test harness requires identical operation counts from
 (`TEST/TestCommon.java:445-456`). This spec follows the Java-source generator; bytecode citations are
 given where they clarify.
 
-**Target version.** The behaviour described here is that of LeekScript `bcc97d9` (2026-12-12), the
-commit the official fight generator pins; the Java oracle of this repository is built from it. Rules
-introduced since the reading that produced the citations (`14f4d10`) are marked *(87f)* (commit
-`87f304f`) or *(bcc)* (commit `bcc97d9`) and were established with the oracle.
+**Target version.** The behaviour described here is that of LeekScript `0f6156d` (2026-12-15), the
+commit the official fight generator pins (generator `b53ce39`); the Java oracle of this repository is
+built from it. Rules introduced since the reading that produced the citations (`14f4d10`) are marked
+*(87f)* (commit `87f304f`), *(bcc)* (commit `bcc97d9`) or *(0f6)* (commit `0f6156d`: string costs
+recalibrated on measured time) and were established with the oracle.
 
 **Open (global): provenance.** The checkout is a fork that contains features absent from the historical
 public game (v5, compile-time constant folding §2.6, A* "searched cell" metering §4.4, typed content checks,
@@ -269,6 +270,7 @@ plus:
 | `super(…)` constructor call; `new Ns.C(…)` (module namespace) | +1 | | `:1445`, `:1487` |
 | `new C(…)` / `C(…)` on a user class | +0 | `C(1)` before instantiation (class run), then field defaults, then constructor body (no entry charge) | `ClassLeekValue.java:562-630` |
 | `new Array`, `new Map`, `new Object`, … (built-in classes) | +0 | none (no `C(1)`) | `ClassLeekValue.java:564-583` |
+| v5 `new Array(n[, v])` (LeekScript `7872cfc`) | +0 | as `fill`: `C(max(0, n))` once the array is built (`U(1)` more through a class value, `var C = Array; new C(3)`) | oracle |
 | dynamic static call through a class value | | `C(1)` | `ClassLeekValue.java:516-534` |
 | `obj["name"](…)` on objects | | `C(1)` | `LeekValueManager.java:178-183` |
 | `getSourceLine()`, `getSourceFile()` called by name | + declared 1; replaced by a literal at compile time | none; called through a value: `C(1)` wrapper + `C(100)` | `LeekFunctionCall.java:600-610`, `SystemClass.java:82-90`, `TEST/TestSystem.java:26-50` |
@@ -566,13 +568,14 @@ Source: `StringClass.java:36-140`. Let `L` = length of the subject string, `m` =
 | Function | Charge |
 |---|---|
 | `length` | `C(1)` (in addition to the fixed 1) |
-| `substring(s, i)` | `C(1 + ⌊max(0, L − i) / 10⌋)` |
-| `substring(s, i, len)` | `C(1 + ⌊max(0, len) / 10⌋)` |
+| `substring(s, i)` *(0f6)* | `C(4 + ⌊(L − i) / 4⌋)`; an invalid call (result null) `C(4)` |
+| `substring(s, i, len)` *(0f6)* | `C(4 + ⌊len / 4⌋)`; an invalid call (result null) `C(4)` |
 | `replace(s, a, b)` | `C(max(1, L · max(1, len(b))) + search(L, len(a)))` |
 | `indexOf(s, n)`, `contains(s, n)` | `C(search(L, m))` |
 | `indexOf(s, n, from)` | `C(search(L − clamp(from, 0, L), m))` |
-| `split(s, d[, limit])` (all versions) | `C(max(1 + L, search(L, len(d))))` (+ legacy element creation in v1-3) |
-| `toLower`, `toUpper`, `startsWith`, `endsWith` | `C(1 + L)` |
+| `split(s, d[, limit])` (all versions) | `C(max(1 + L, search(L, len(d))))`, then *(0f6)* `C(30 · parts)` once the parts are cut (+ legacy element creation in v1-3) |
+| `toLower`, `toUpper` *(0f6)* | `C(1 + L + 8 · wide)`, `wide` = code units above U+007F |
+| `startsWith(s, p)`, `endsWith(s, p)` *(0f6)* | `C(1 + min(L, len(p)))` |
 | `trim` *(87f)* | `C(⌊L / 64⌋)` |
 | `charAt`, `codePointAt`, `fromCodePoint` | fixed cost only |
 
@@ -644,10 +647,10 @@ type (`integer | null`) is not (oracle).
 | 3 | `number`, `cos`, `sin`, `acos`, `asin`, `atan`, `toRadians`, `toDegrees`, `sqrt`, `rand`, `randFloat`, `randReal`, `bitsToReal`, `mapReplace`, `mapPut`, `setPut`, `intervalAverage`, `intervalIntersection`, `intervalCombine` |
 | 4 | `tan`, `atan2`, `log`, `charAt` |
 | 5 | `cbrt`, `log2`, `log10`, `trim`, `getTimestamp` |
-| 6 | `string`, `hexString`, `fromCodePoint` |
+| 6 | `string`, `hexString` |
 | 7 | `pow`, `color`, `getColor` |
 | 9 | `binString` |
-| 10 | `isPermutation`, v5 test asserts (`assert`, `assertEquals`, …) |
+| 10 | `isPermutation`, `fromCodePoint` *(0f6, was 6)*, v5 test asserts (`assert`, `assertEquals`, …) |
 | 40 | `toFixed` |
 | 50 | `getDate`, `getTime` |
 | 100 | `unknown`, `debug`, `debugW`, `debugE`, `debugC` |

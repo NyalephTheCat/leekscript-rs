@@ -475,6 +475,58 @@ impl BigValue {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Release of deep value graphs
+
+thread_local! {
+    /// Containers waiting to be dropped by the outermost container drop.
+    static RELEASED: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
+    /// Whether a container drop is draining [`RELEASED`].
+    static DRAINING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether dropping `v` frees a container (and so may drop more values).
+fn last_container(v: &Value) -> bool {
+    match v {
+        Value::Array(r) => Rc::strong_count(r) == 1,
+        Value::Map(r) => Rc::strong_count(r) == 1,
+        Value::Legacy(r) => Rc::strong_count(r) == 1,
+        Value::Set(r) => Rc::strong_count(r) == 1,
+        Value::Object(r) => Rc::strong_count(r) == 1,
+        Value::Instance(r) => Rc::strong_count(r) == 1,
+        _ => false,
+    }
+}
+
+/// Drops the values of a container being dropped without recursing: the containers they
+/// free are queued and dropped one by one by the outermost container drop, so a linked
+/// list of a million instances does not overflow the stack.
+pub(crate) fn release(values: impl Iterator<Item = Value>) {
+    let mut owned = Vec::new();
+    for v in values {
+        if last_container(&v) {
+            owned.push(v);
+        }
+    }
+    if owned.is_empty() {
+        return;
+    }
+    RELEASED.with(|q| q.borrow_mut().append(&mut owned));
+    if DRAINING.with(|d| d.replace(true)) {
+        return;
+    }
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            DRAINING.with(|d| d.set(false));
+        }
+    }
+    let _done = Done;
+    while let Some(v) = RELEASED.with(|q| q.borrow_mut().pop()) {
+        drop(v);
+    }
+}
+
 impl Drop for BigValue {
     fn drop(&mut self) {
         self.ram.free(self.units);
@@ -646,6 +698,7 @@ impl Array {
 impl Drop for Array {
     fn drop(&mut self) {
         self.ram.free(self.units.get());
+        release(std::mem::take(self.items.get_mut()).into_iter());
     }
 }
 
@@ -844,6 +897,8 @@ impl Map {
 impl Drop for Map {
     fn drop(&mut self) {
         self.ram.free(self.units.get());
+        let entries = std::mem::take(self.entries.get_mut());
+        release(entries.into_iter().flat_map(|(k, v)| [k.0, v]));
     }
 }
 
@@ -989,6 +1044,11 @@ impl Set {
 impl Drop for Set {
     fn drop(&mut self) {
         self.ram.free(self.units.get());
+        release(
+            std::mem::take(self.items.get_mut())
+                .into_iter()
+                .map(|k| k.0),
+        );
     }
 }
 
@@ -1331,6 +1391,11 @@ impl Object {
 impl Drop for Object {
     fn drop(&mut self) {
         self.ram.free(self.units.get());
+        release(
+            std::mem::take(self.fields.get_mut())
+                .into_values()
+                .map(|f| f.value),
+        );
     }
 }
 
@@ -1642,6 +1707,7 @@ impl Instance {
 impl Drop for Instance {
     fn drop(&mut self) {
         self.ram.free(self.units.get());
+        release(std::mem::take(self.fields.get_mut()).into_iter());
     }
 }
 

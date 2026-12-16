@@ -1252,6 +1252,20 @@ v4 arrays → `Array`, functions → `Function`, classes → `Class`, objects �
   `Real`/`Number` → 0.0, `String` → `""`, `Array` → empty array (legacy in v1–3), `Map` → empty
   map, `Set` → empty set, `Object` → empty object; `Value`, `JSON`, `System`, `Function`,
   `Class`, `Interval` → logs `UNKNOWN_CONSTRUCTOR` and returns null.
+* v5 `new Array(n)` / `new Array(n, v)` (LeekScript `7872cfc`, `6b920ba`, `32ed440`, oracle): an
+  array of `n` copies of `v` (null without `v`), built as `fill` does (cost `n`, operations §2);
+  `n` is converted as `longint` (a real is truncated; booleans, strings and containers convert),
+  a null size is the fatal `IMPOSSIBLE_CAST` `[null, integer]`, a negative one gives `[]`, beyond
+  2³¹ − 1 it is `OUT_OF_MEMORY`. Typed `Array<T?>`-like: `Array<type of v>` (`Array<null>` without
+  `v`). Stored into a typed slot (declaration, assignment, argument, return, element of a typed
+  literal) the value `v` is converted to the element type (`integer`/`real` converted and null
+  refused, `big_integer` converted, other non-null types refuse null; nullable elements are kept);
+  the array's content is not checked otherwise. A size that cannot be an integer is
+  `WRONG_ARGUMENT_TYPE` `[1, text, type, integer]` (E strict / W); in strict mode a narrowing size
+  (`real`) warns `DANGEROUS_CONVERSION` `[(real), (integer)]`. The same through a class value
+  (`var C = Array; new C(3)`). In v1–4, with more than two arguments, and for every other built-in
+  class called with arguments: `UNKNOWN_CONSTRUCTOR` (E) plus `INCOMPATIBLE_TYPE` `[(argument
+  types), ()]` (E strict / W).
 * Reflection fields on any class value (`ClassLeekValue.java:320-343`): `name` (string),
   `super` (parent class or null), `fields`, `staticFields`, `methods`, `staticMethods` (arrays of
   names, legacy arrays in v1–3); then static fields, then generic/static method values, then the

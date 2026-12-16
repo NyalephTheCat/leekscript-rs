@@ -305,6 +305,8 @@ impl LegacyArray {
 impl Drop for LegacyArray {
     fn drop(&mut self) {
         self.ram.free(self.units.get());
+        let entries = std::mem::take(self.entries.get_mut());
+        crate::value::release(entries.into_iter().flat_map(|(k, v)| [k.0, v]));
     }
 }
 

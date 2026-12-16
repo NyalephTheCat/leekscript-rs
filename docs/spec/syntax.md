@@ -1561,7 +1561,12 @@ the same sequence. They are listed in each rule. **Open:** duplicate counts are 
     (E, name token, params `[declaring class, name]`).
 19. User function: argument count outside [min, max] → `INVALID_PARAMETER_COUNT` (E, name token).
     v5 overloads: best candidate by distance; ties below the incompatible threshold →
-    `AMBIGUOUS_OVERLOAD` (E, name token, param name).
+    `AMBIGUOUS_OVERLOAD` (E, name token, param name). Arguments typed as a union of numbers
+    without null (`integer | real`, `integer | big_integer`, e.g. `x \ 2` on `any`) are split
+    (LeekScript `6c8fa5b`, TestOverloading): each combination of their members (at most 9) picks its
+    overload; when they all pick one (no tie, none incompatible), the call dispatches at run time
+    on the arguments' actual kinds (first matching combination, else the first one), and is typed
+    the union of the picked overloads' return types; the static rule applies otherwise.
 20. System function (`:1700-1750`): version above its max → `REMOVED_FUNCTION_REPLACEMENT`
     `[maxVersion, version, replacement]` or `REMOVED_FUNCTION` `[maxVersion, version]` (E); below
     its min → `FUNCTION_NOT_AVAILABLE` `[minVersion, version]` (E); v3+ and arity out of range →

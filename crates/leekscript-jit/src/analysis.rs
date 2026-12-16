@@ -440,6 +440,7 @@ pub(crate) fn bool_op(op: BinOp) -> bool {
             | BinOp::In
             | BinOp::NotIn
             | BinOp::Instanceof
+            | BinOp::BoxedEq
     )
 }
 

@@ -304,6 +304,9 @@ pub enum BinOp {
     NotIn,
     /// `instanceof`.
     Instanceof,
+    /// v4 `==` of two calls of array elements typed `integer` (`t[0](x) == t[1](x)`): the
+    /// reference compares two boxed Java integers by identity (LeekScript 61c1f5f).
+    BoxedEq,
 }
 
 /// Compound assignment operators.
@@ -394,6 +397,52 @@ pub enum Callee {
     New(ClassIdx),
     /// `new Builtin(…)`.
     NewBuiltin(BuiltinClass),
+    /// v5 call of overloaded user functions chosen at run time by the classes of the
+    /// arguments typed by a union of numbers (LeekScript 6c8fa5b): the first case whose
+    /// tested arguments match is called (the first case when none does).
+    Overloads(Vec<OverloadCase>),
+}
+
+/// The class of a number tested by [`Callee::Overloads`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NumKind {
+    /// `integer`.
+    Int,
+    /// `real`.
+    Real,
+    /// `big_integer`.
+    Big,
+}
+
+/// A case of [`Callee::Overloads`]: the class tested for each argument (`None`: not
+/// tested) and the overload called.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverloadCase {
+    /// Per argument, the class its value must have.
+    pub kinds: Vec<Option<NumKind>>,
+    /// The overload.
+    pub func: FuncIdx,
+}
+
+impl OverloadCase {
+    /// Whether the argument values match this case.
+    pub fn matches(&self, args: &[Value]) -> bool {
+        self.kinds.iter().zip(args).all(|(k, v)| match k {
+            None => true,
+            Some(NumKind::Int) => matches!(v, Value::Int(_)),
+            Some(NumKind::Real) => matches!(v, Value::Real(_)),
+            Some(NumKind::Big) => matches!(v, Value::Big(_)),
+        })
+    }
+}
+
+/// The overload of [`Callee::Overloads`] called with `args`.
+pub fn pick_overload(cases: &[OverloadCase], args: &[Value]) -> FuncIdx {
+    cases
+        .iter()
+        .find(|c| c.matches(args))
+        .or(cases.first())
+        .map_or(0, |c| c.func)
 }
 
 /// An expression.

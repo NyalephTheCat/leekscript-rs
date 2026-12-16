@@ -14,7 +14,7 @@ method: `code` = all, `code_v4` = v4 only, `code_v4_` = v4 and later, `code_v1_4
 | `ops` | the exact operation count |
 | `almost` | a number within a tolerance |
 
-At commit `bcc97d9` (the one the official fight generator pins, decision L-002): 7,187 cases
+At commit `0f6156d` (the one the official fight generator pins, decision L-002): 7,625 cases
 (non-literal ones skipped). The output (`conformance/cases.json`) is local and never committed (decision D-004:
 upstream material is fetched, not redistributed).
 
@@ -37,18 +37,19 @@ agree / runs compared), at commit time:
 
 | version | outcome | diagnostic codes | + positions | + parameters | ops (successful runs) | log |
 |---|---|---|---|---|---|---|
-| v1 | 99.96% | 99.36% | 98.64% | 97.88% | 99.96% | 100% |
+| v1 | 99.96% | 99.36% | 98.65% | 97.88% | 99.91% | 100% |
 | v2 | 99.94% | 98.73% | 98.22% | 97.25% | 100% | 99.97% |
-| v3 | 99.94% | 98.76% | 98.29% | 97.39% | 100% | 99.97% |
-| v4 | 99.96% | 98.88% | 98.56% | 97.39% | 99.87% | 99.96% |
-| v5 | 99.98% | 98.71% | 98.17% | 96.49% | 99.86% | 99.98% |
+| v3 | 99.94% | 98.77% | 98.29% | 97.39% | 100% | 99.97% |
+| v4 | 99.96% | 98.89% | 98.57% | 97.13% | 99.87% | 99.95% |
+| v5 | 99.98% | 98.80% | 98.30% | 96.45% | 99.87% | 99.93% |
 
 Known differences: the last bit of `pow` (and the other functions HotSpot computes with CPU
 stubs, stdlib §3 "Precision"); the v1 element alias above; secondary diagnostics the official
 tests do not check (pragma positions use the reference's 1-based quirk, expression parameters are
 printed by the reference from its syntax tree rather than the source text, a few warnings of
 analyses not modelled, e.g. the warning-silencing of present map entries); a handful of operation
-counts on big-integer fields and `toFixed`, the depth (hence the count) of a stack overflow, and the `OUT_OF_MEMORY` point of RAM stress tests
+counts on big-integer fields and `toFixed`, a v1 default argument holding an array literal
+(`TestSharedFunctions.java:47`, 54 against 70), the depth (hence the count) of a stack overflow, and the `OUT_OF_MEMORY` point of RAM stress tests
 (garbage-collector timing in the reference, semantics §9 item 4).
 
 v5 content checks of typed container fields (measured on the Java generator 2026-12-15, probes

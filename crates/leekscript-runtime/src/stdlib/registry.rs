@@ -178,7 +178,7 @@ pub static FUNCTIONS: &[FnDef] = &[
     f("toUpper", 1, 1, 0, string::to_upper).strf(),
     f("trim", 1, 1, 5, string::trim).strf(),
     f("codePointAt", 1, 2, 1, string::code_point_at_fn).strf(),
-    f("fromCodePoint", 1, 1, 6, string::from_code_point).on("String", None, false),
+    f("fromCodePoint", 1, 1, 10, string::from_code_point).on("String", None, false),
     // Array (v4+ arrays)
     f("count", 1, 1, 1, array::count).arr().leg(lg::count),
     f("isEmpty", 1, 1, 2, array::is_empty)

@@ -389,8 +389,26 @@ fn extract(file: &Path) -> Result<(Vec<Case>, usize)> {
                     }
                 }
                 "ops" => {
-                    let n = s.number()?;
-                    Expect::Ops(n.trim_end_matches(['L', 'l']).parse().ok()?)
+                    // A literal, or a sum of products of literals (`ops(6 + 3 * 30)`).
+                    let literal = |s: &mut Scan| -> Option<u64> {
+                        s.number()?.trim_end_matches(['L', 'l']).parse().ok()
+                    };
+                    let mut total = 0u64;
+                    loop {
+                        let mut term = literal(&mut s)?;
+                        while s.eat(b"*") {
+                            term = term.checked_mul(literal(&mut s)?)?;
+                        }
+                        total = total.checked_add(term)?;
+                        if !s.eat(b"+") {
+                            break;
+                        }
+                    }
+                    s.skip_space();
+                    if s.src.get(s.pos) != Some(&b')') {
+                        return None;
+                    }
+                    Expect::Ops(total)
                 }
                 "almost" => {
                     // Plain number literals only (`almost(3 * Math.PI / 4)` is skipped).

@@ -290,6 +290,13 @@ convert the value with these rules (`JavaWriter.java:634-798`):
 | string, class, function, … | wrong kind | Java cast failure → fatal IMPOSSIBLE_CAST (e.g. `clone(<>) as Array`, `test:TestArray.java:735`) |
 | any | – | no conversion |
 
+Elements of a typed container (v5, oracle, a reference behaviour also present at `bcc97d9`): an
+element slot typed `real` (not `real?`) converts an integer only when the stored value is
+statically `integer` — `Array<real> a = [3]` and `a.push(3)` hold `3.0`, but `var x = 3`
+`Array<real> a = [x]` or `a.push(x)` keep `3` — and never in a map or set literal or `put`; a read
+`m[i]` of an element typed as a container fails with IMPOSSIBLE_CAST when the stored value is
+another kind (stored through an untyped alias), null passing.
+
 Untyped declarations without initialiser hold null; typed ones hold the type default: integer 0,
 real 0.0, boolean false, string `""`, Array/Map/Set an empty container, big_integer 0
 (`Type.java:24-31`, `ArrayType.java:32`, `MapType.java:31`, `SetType.java:69`,
@@ -423,7 +430,11 @@ strict equality (with a deprecation warning in v4). Special cases:
   result is the constant false and `x` is **not evaluated** (`LeekExpression.java:841-847`).
   `x == null` goes through the general path (same result, `x` evaluated).
 * Two statically-class-typed operands: reference identity.
-* Two statically `integer` operands: i64 equality.
+* Two statically `integer` operands: i64 equality. Exception (v4 strict, LeekScript `61c1f5f`,
+  oracle, TestFunction.java:274): when both operands of `==` are calls of array elements
+  (`t[0](x) == t[1](x)`) typed `integer`, the reference compares the boxed results by reference,
+  so the comparison is true only for equal values in −128…127 (the JVM's cache of small boxed
+  integers): `200 == 200` is false there. Non-strict code, `!=` and v5 compare the values.
 
 **Strict equality** `equals_equals(x, y)` (`AI.java:1252-1273`):
 1. If either is null → both null.

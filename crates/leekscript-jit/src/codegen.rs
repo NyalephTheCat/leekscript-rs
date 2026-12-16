@@ -1907,6 +1907,9 @@ impl<'a, 'b> Gen<'a, 'b> {
             Conv::Bool(_) => Some(LsValue::TAG_BOOL),
             Conv::Str(_) => Some(LsValue::TAG_STR),
             Conv::Big(_) => Some(LsValue::TAG_BIG),
+            Conv::Array(..) => Some(LsValue::TAG_ARRAY),
+            Conv::Map(..) => Some(LsValue::TAG_MAP),
+            Conv::Set(..) => Some(LsValue::TAG_SET),
             _ => None,
         };
         let static_non_int = matches!(key, IndexKey::Value(CV::F(_) | CV::B(_), _));

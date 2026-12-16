@@ -293,6 +293,10 @@ pub enum FileArg {
 /// (`FILE_NOT_FOUND`).
 pub type FileArgResolver<'a> = dyn FnMut(u32, &str) -> Option<FileArg> + 'a;
 
+/// One case of a v5 call dispatched at run time ([`Analysis::overload_dispatch`]): the types
+/// tested per argument (`None`: not tested) and the overload called.
+pub type OverloadChoice = (Vec<Option<Type>>, FuncId);
+
 /// The result of [`analyze`].
 #[derive(Debug, Clone, Default)]
 pub struct Analysis {
@@ -308,6 +312,10 @@ pub struct Analysis {
     pub classes: Vec<ClassInfo>,
     /// Identifier resolutions (keyed by the expression node).
     pub bindings: HashMap<NodeId, Binding>,
+    /// v5 calls of overloaded user functions chosen at run time (keyed by the callee node):
+    /// for each combination of the member types of the arguments whose type is a union of
+    /// numbers, the types tested (`None`: argument not tested) and the overload called.
+    pub overload_dispatch: HashMap<NodeId, Vec<OverloadChoice>>,
     /// Variables introduced by declarations (keyed by `VarItem`, `Param`, `LambdaParam` or
     /// `ForBinding` nodes).
     pub decls: HashMap<NodeId, VarId>,

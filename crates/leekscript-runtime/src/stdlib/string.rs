@@ -8,6 +8,26 @@ use crate::value::Value;
 
 use super::{int_param, str_param};
 
+/// Charge of a substring copying `copied` code units (operations §3.9, LeekScript 0f6156d):
+/// 4 to make the string, a quarter per copied unit. An invalid call (null) pays the 4 only.
+fn substring_cost(copied: i64) -> i64 {
+    4 + copied / 4
+}
+
+/// Charge of each part a `split` produces (LeekScript 0f6156d): the string and its array slot.
+const SPLIT_PART_COST: i64 = 30;
+
+/// `startsWith` / `endsWith` charge: only the prefix (suffix) is compared, `1 + min(L, m)`.
+fn prefix_cost(l: usize, m: usize) -> i64 {
+    1 + l.min(m) as i64
+}
+
+/// `toLower` / `toUpper` charge: `1 + L` plus 8 per unit above U+007F (Unicode case tables).
+fn case_cost(units: &[u16]) -> i64 {
+    let wide = units.iter().filter(|&&u| u > 0x7F).count() as i64;
+    1 + units.len() as i64 + 8 * wide
+}
+
 /// `search(L, m)` charge helper: 1 if `m = 0` or `m > L`, else `1 + ⌊(L − m + 1)·m / 10⌋`.
 pub fn search_cost(l: usize, m: usize) -> i64 {
     if m == 0 || m > l {
@@ -58,8 +78,10 @@ pub fn substring(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError
     };
     let l = s.len() as i64;
     if args.len() < 3 {
-        h.ctx().charge(1 + l.wrapping_sub(start).max(0) / 10)?;
-        if start < 0 || start >= l {
+        let valid = start >= 0 && start < l;
+        h.ctx()
+            .charge(substring_cost(if valid { l - start } else { 0 }))?;
+        if !valid {
             return Ok(Value::Null);
         }
         // Java `substring` answers the string itself when it keeps all of it.
@@ -73,8 +95,10 @@ pub fn substring(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError
     };
     // Oracle (bcc97d9): up to v4 the length is an int (32 bits).
     let len = if h.ctx().v(5) { len } else { len as i32 as i64 };
-    h.ctx().charge(1 + len.max(0) / 10)?;
-    if start < 0 || start >= l || len < 0 || start as i128 + len as i128 > l as i128 {
+    let valid = start >= 0 && start < l && len >= 0 && start as i128 + len as i128 <= l as i128;
+    h.ctx()
+        .charge(substring_cost(if valid { len } else { 0 }))?;
+    if !valid {
         return Ok(Value::Null);
     }
     if start == 0 && len == l {
@@ -146,19 +170,19 @@ pub fn contains(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError>
     Ok(Value::Bool(find(s.units(), n.units(), 0).is_some()))
 }
 
-/// `startsWith(s, prefix)`: `C(1 + L)`.
+/// `startsWith(s, prefix)`: `C(1 + min(L, m))`.
 pub fn starts_with(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
     let s = str_param(h, args, 0)?;
     let p = str_param(h, args, 1)?;
-    h.ctx().charge(1 + s.len() as i64)?;
+    h.ctx().charge(prefix_cost(s.len(), p.len()))?;
     Ok(Value::Bool(s.units().starts_with(p.units())))
 }
 
-/// `endsWith(s, suffix)`: `C(1 + L)`.
+/// `endsWith(s, suffix)`: `C(1 + min(L, m))`.
 pub fn ends_with(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
     let s = str_param(h, args, 0)?;
     let p = str_param(h, args, 1)?;
-    h.ctx().charge(1 + s.len() as i64)?;
+    h.ctx().charge(prefix_cost(s.len(), p.len()))?;
     Ok(Value::Bool(s.units().ends_with(p.units())))
 }
 
@@ -224,6 +248,7 @@ pub fn split(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
     h.ctx()
         .charge((1 + l as i64).max(search_cost(l, d.len())))?;
     let parts = java_split(s.units(), d.units(), limit);
+    h.ctx().charge(SPLIT_PART_COST * parts.len() as i64)?;
     let items: Vec<Value> = parts
         .into_iter()
         .map(|p| Value::Str(LStr::from_units(p)))
@@ -258,17 +283,17 @@ fn map_case(units: &[u16], upper: bool) -> Vec<u16> {
     out
 }
 
-/// `toLower(s)` (full Unicode root-locale mapping): `C(1 + L)`.
+/// `toLower(s)` (full Unicode root-locale mapping): `C(1 + L + 8·wide)`.
 pub fn to_lower(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
     let s = str_param(h, args, 0)?;
-    h.ctx().charge(1 + s.len() as i64)?;
+    h.ctx().charge(case_cost(s.units()))?;
     Ok(Value::Str(same_or(s, map_case_of(false))))
 }
 
-/// `toUpper(s)`: `C(1 + L)`.
+/// `toUpper(s)`: `C(1 + L + 8·wide)`.
 pub fn to_upper(h: &mut dyn Host, args: &[Value]) -> Result<Value, RuntimeError> {
     let s = str_param(h, args, 0)?;
-    h.ctx().charge(1 + s.len() as i64)?;
+    h.ctx().charge(case_cost(s.units()))?;
     Ok(Value::Str(same_or(s, map_case_of(true))))
 }
 

@@ -233,7 +233,8 @@ cd""#), Some(0), None, None, None),
     // ctor
     (4, false, r#"class C { x constructor(Array a) { this.x = a } } return new C(null).x"#, Some(r#"null"#), Some(4), None, None, Some(r#"INCOMPATIBLE_TYPE"#)),
     // strings
-    (1, false, r#"return split('a,b,,c', ',')"#, Some(r#"["a", "b", "", "c"]"#), Some(19), None, None, None),
+    // 19 at bcc97d9; LeekScript 0f6156d adds 30 per part.
+    (1, false, r#"return split('a,b,,c', ',')"#, Some(r#"["a", "b", "", "c"]"#), Some(139), None, None, None),
     // javafield2
     (2, false, r#"class A { u_x = 5 m() { var x = 2 this.u_x += 3 return [x, this.u_x] } } var a = new A() var r = a.m() return [r, a.u_x]"#, Some(r#"[[2, 2], 8]"#), Some(31), None, None, None),
     // javafield2

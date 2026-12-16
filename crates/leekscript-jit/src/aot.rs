@@ -350,7 +350,8 @@ impl NodeTable {
             | Callee::Namespace(_)
             | Callee::SuperCtor(_)
             | Callee::New(_)
-            | Callee::NewBuiltin(_) => {}
+            | Callee::NewBuiltin(_)
+            | Callee::Overloads(_) => {}
             Callee::Value(e) => self.expr(e),
             Callee::Method(o, n, ..) => {
                 self.expr(o);

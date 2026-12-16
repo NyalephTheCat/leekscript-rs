@@ -3500,7 +3500,14 @@ impl<'s> Analyzer<'s> {
             }
             UnaryOp::BitNot => {
                 let t = self.expr(operand);
-                if t == Type::Big { Type::Big } else { Type::Int }
+                if t == Type::Big {
+                    Type::Big
+                } else if self.v5() && t.is_any() {
+                    // Oracle: v5 promotes the bit operators on `any` to big integers.
+                    Type::union(vec![Type::Int, Type::Big])
+                } else {
+                    Type::Int
+                }
             }
             UnaryOp::PreInc | UnaryOp::PreDec => {
                 let t = self.expr(operand);
@@ -3802,9 +3809,22 @@ impl<'s> Analyzer<'s> {
                     Shl | Shr | UShr => ArithOp::Shift,
                     _ => ArithOp::IntLike,
                 };
+                // Oracle (LeekScript 7d80a61): v5 types `\` and the bit operators on `any`
+                // (the shifted value for a shift) `integer | big_integer`.
+                let promoted = match aop {
+                    ArithOp::IntLike => lt.is_any() || rt.is_any(),
+                    ArithOp::Shift => lt.is_any(),
+                    _ => false,
+                };
+                if self.v5() && promoted {
+                    return Type::union(vec![Type::Int, Type::Big]);
+                }
                 arith_result(aop, &lt, &rt)
             }
             Add => arith_result(ArithOp::Add, &lt, &rt),
+            IntDiv if self.v5() && (lt.is_any() || rt.is_any()) => {
+                Type::union(vec![Type::Int, Type::Big])
+            }
             IntDiv => arith_result(ArithOp::IntLike, &lt, &rt),
             And | Or | Xor | In | NotIn => Type::Bool,
             Instanceof => Type::Bool,
@@ -4358,6 +4378,11 @@ impl<'s> Analyzer<'s> {
                 {
                     return t;
                 }
+                // A call dispatched at run time has the return type of any of its overloads.
+                if let Some(table) = self.out.overload_dispatch.get(&NodeId::of(callee)) {
+                    let rets = table.iter().map(|(_, c)| self.out.funcs[*c].ret.clone());
+                    return Type::union(rets.collect());
+                }
                 info.ret
             }
             (ExprKind::Ident(name), Some(Binding::System(_))) => {
@@ -4373,18 +4398,29 @@ impl<'s> Analyzer<'s> {
                 if no_ctor && n > 0 && self.out.classes[c].builtin_parent.is_none() {
                     let cname = self.out.classes[c].name.clone();
                     self.err(ErrorCode::UnknownConstructor, callee.span, vec![cname]);
-                    self.arity_incompatible(e.span, &arg_ts, &[], false);
+                    // Oracle: an error in strict mode, else a warning.
+                    self.arity_incompatible(e.span, &arg_ts, &[], self.strict);
                 }
                 self.constructor_checks(c, n, callee.span);
                 self.check_ctor_args(c, e.span, &arg_ts);
                 Type::Instance(c)
             }
             (ExprKind::Ident(_), Some(Binding::BuiltinClass(b))) => {
-                if matches!(
+                // v5 `new Array(n[, value])` (LeekScript 7872cfc).
+                if self.v5() && b == "Array" && matches!(n, 1 | 2) {
+                    return self.sized_array(args, &arg_ts);
+                }
+                // Oracle: the built-in classes have no constructor taking arguments, and these
+                // none at all.
+                let none = matches!(
                     b.as_str(),
                     "Function" | "Class" | "JSON" | "System" | "Value"
-                ) {
+                );
+                if none || n > 0 {
                     self.err(ErrorCode::UnknownConstructor, callee.span, vec![b.clone()]);
+                }
+                if n > 0 {
+                    self.arity_incompatible(e.span, &arg_ts, &[], self.strict);
                 }
                 self.named_type(&b)
             }
@@ -4495,28 +4531,13 @@ impl<'s> Analyzer<'s> {
         if cands.len() < 2 {
             return f;
         }
-        let n = args.len();
-        let mut best: Vec<(usize, FuncId)> = Vec::new();
-        for c in cands {
-            let info = &self.out.funcs[c];
-            if n < info.min_args || n > info.max_args {
-                continue;
-            }
-            let ps = self.param_types(c);
-            let d: usize = args
-                .iter()
-                .zip(&ps)
-                .map(|(a, p)| match p.accepts(a, &self.out) {
-                    Cast::Equals => 0,
-                    Cast::Upcast => 1,
-                    Cast::SafeDowncast => 100,
-                    Cast::UnsafeDowncast => 1000,
-                    Cast::Incompatible => 10000,
-                })
-                .sum();
-            best.push((d, c));
+        self.out.overload_dispatch.remove(&NodeId::of(callee));
+        // v5 (LeekScript 6c8fa5b): an argument typed by a union of numbers chooses the
+        // overload at run time, by the class of its value.
+        if let Some(c) = self.overload_dispatch(&cands, args, callee) {
+            return c;
         }
-        best.sort_by_key(|x| x.0);
+        let best = self.overload_distances(&cands, args);
         let Some(&(d0, c0)) = best.first() else {
             return f;
         };
@@ -4536,6 +4557,101 @@ impl<'s> Analyzer<'s> {
         c0
     }
 
+    /// The candidates applicable to `args`, by increasing distance (spec syntax §9.5 rule 19).
+    fn overload_distances(&self, cands: &[FuncId], args: &[Type]) -> Vec<(usize, FuncId)> {
+        let n = args.len();
+        let mut best: Vec<(usize, FuncId)> = Vec::new();
+        for &c in cands {
+            let info = &self.out.funcs[c];
+            if n < info.min_args || n > info.max_args {
+                continue;
+            }
+            let ps = self.param_types(c);
+            let d: usize = args
+                .iter()
+                .zip(&ps)
+                .map(|(a, p)| match p.accepts(a, &self.out) {
+                    Cast::Equals => 0,
+                    Cast::Upcast => 1,
+                    Cast::SafeDowncast => 100,
+                    Cast::UnsafeDowncast => 1000,
+                    Cast::Incompatible => 10000,
+                })
+                .sum();
+            best.push((d, c));
+        }
+        best.sort_by_key(|x| x.0);
+        best
+    }
+
+    /// v5 run-time overload choice (LeekScript 6c8fa5b): when arguments are typed by a union
+    /// of numbers (`integer | real`, `integer | big_integer`…, without `null`), each
+    /// combination of their member types picks its overload; different picks make the call
+    /// dispatch on the values' classes (recorded in `overload_dispatch`). Not beyond 9
+    /// combinations, nor when a combination has no unambiguous overload: the choice is then
+    /// made statically. Returns the overload of the first combination when there is one
+    /// choice for all of them, or when the call dispatches.
+    fn overload_dispatch(
+        &mut self,
+        cands: &[FuncId],
+        args: &[Type],
+        callee: &Expr,
+    ) -> Option<FuncId> {
+        let unions: Vec<(usize, Vec<Type>)> = args
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| {
+                let ms = match a {
+                    Type::Union(ms) => ms.clone(),
+                    _ => return None,
+                };
+                ms.iter()
+                    .all(|m| matches!(m, Type::Int | Type::Real | Type::Big))
+                    .then_some((i, ms))
+            })
+            .collect();
+        if unions.is_empty() {
+            return None;
+        }
+        let combinations: usize = unions.iter().map(|(_, ms)| ms.len()).product();
+        if combinations > 9 {
+            return None;
+        }
+        let mut table: Vec<crate::OverloadChoice> = Vec::new();
+        for k in 0..combinations {
+            let mut concrete = args.to_vec();
+            let mut tested = vec![None; args.len()];
+            let mut rest = k;
+            for (i, ms) in &unions {
+                let m = ms[rest % ms.len()].clone();
+                rest /= ms.len();
+                concrete[*i] = m.clone();
+                tested[*i] = Some(m);
+            }
+            let best = self.overload_distances(cands, &concrete);
+            let &(d0, c0) = best.first()?;
+            if d0 >= 10000 || best.get(1).is_some_and(|b| b.0 == d0) {
+                return None;
+            }
+            table.push((tested, c0));
+        }
+        let first = table[0].1;
+        if table.iter().any(|(_, c)| *c != first) {
+            for (_, c) in &table {
+                if self.cur_func() != *c {
+                    self.out.funcs[*c].uses += 1;
+                }
+            }
+            self.out.overload_dispatch.insert(NodeId::of(callee), table);
+        } else if self.cur_func() != first {
+            self.out.funcs[first].uses += 1;
+        }
+        self.out
+            .bindings
+            .insert(NodeId::of(callee), Binding::Function(first));
+        Some(first)
+    }
+
     /// Declared parameter types of a function (`any` when untyped).
     fn param_types(&self, f: FuncId) -> Vec<Type> {
         self.out.funcs[f]
@@ -4551,6 +4667,31 @@ impl<'s> Analyzer<'s> {
         let params = vec![self.text(callee.span), self.ty(t)];
         self.warn(ErrorCode::NotCallable, callee.span, params);
         self.arity_incompatible(e.span, args, &[], false);
+    }
+
+    /// v5 `new Array(n[, value])`: the size must be an integer (`WRONG_ARGUMENT_TYPE`, in
+    /// strict mode `DANGEROUS_CONVERSION` for a narrowing); the array has the value's type as
+    /// element type (`null` without a value).
+    fn sized_array(&mut self, args: &[Expr], arg_ts: &[Type]) -> Type {
+        let (size, st) = (&args[0], &arg_ts[0]);
+        match Type::Int.accepts(st, &self.out) {
+            Cast::Incompatible => {
+                let ps = vec![
+                    "1".to_string(),
+                    self.text(size.span),
+                    self.ty(st),
+                    "integer".to_string(),
+                ];
+                self.diag(self.strict, ErrorCode::WrongArgumentType, size.span, ps);
+            }
+            Cast::SafeDowncast | Cast::UnsafeDowncast if self.strict => {
+                let ps = vec![format!("({})", self.ty(st)), "(integer)".to_string()];
+                self.warn(ErrorCode::DangerousConversion, size.span, ps);
+            }
+            _ => {}
+        }
+        let element = arg_ts.get(1).cloned().unwrap_or(Type::Null);
+        Type::Array(Box::new(element))
     }
 
     /// The call-level `INCOMPATIBLE_TYPE` of a call with the wrong number of arguments

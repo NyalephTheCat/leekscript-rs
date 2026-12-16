@@ -1444,7 +1444,42 @@ impl<'a> Lowerer<'a> {
     fn typed_value(&mut self, e: &ast::Expr, target: Option<&Type>) -> (Expr, i64) {
         let (x, c) = self.expr(e);
         let Some(target) = target else { return (x, c) };
-        (convert_literal(x, target, self.v5()), c)
+        (self.convert_literal_at(x, e, target), c)
+    }
+
+    /// [`convert_literal`] of the lowered `x` of `e`: in v5 an array literal's elements
+    /// stored as `real` (not `real?`) are converted only when statically `integer` (the
+    /// reference converts a primitive integer only: `var x = 3; Array<real> a = [x]` keeps 3).
+    fn convert_literal_at(&self, x: Expr, e: &ast::Expr, target: &Type) -> Expr {
+        let mut node = e;
+        while let ExprKind::Paren(inner) = &node.kind {
+            node = inner;
+        }
+        match (x, target.without_null(), &node.kind) {
+            (Expr::Array(items), Type::Array(el), ExprKind::Array(asts))
+                if self.v5() && items.len() == asts.len() =>
+            {
+                let items = items
+                    .into_iter()
+                    .zip(asts)
+                    .map(|(i, a)| match &*el {
+                        Type::Real if self.an.type_of(a) == Type::Int => {
+                            Expr::Cast(Box::new(i), Conv::Real(true))
+                        }
+                        t if t.without_null() == Type::Real => i,
+                        // As `convert_literal`: a literal `null` element stays null.
+                        _ if scalar_elem(&el) => {
+                            let mut c = conv_of(&el);
+                            set_nullable(&mut c);
+                            Expr::Cast(Box::new(i), c)
+                        }
+                        _ => self.convert_literal_at(i, a, &el),
+                    })
+                    .collect();
+                Expr::Array(items)
+            }
+            (x, _, _) => convert_literal(x, target, self.v5()),
+        }
     }
 
     /// [`Self::store_conv`] for an expression: literal containers are never checked.
@@ -1456,7 +1491,8 @@ impl<'a> Lowerer<'a> {
         if matches!(
             x.kind,
             ExprKind::Array(_) | ExprKind::Map(_) | ExprKind::Set(_)
-        ) {
+        ) || self.sized_array(x)
+        {
             return strip_content(conv_of(target));
         }
         let vt = self.an.type_of(e);
@@ -1467,6 +1503,45 @@ impl<'a> Lowerer<'a> {
             return strip_content(conv_of(target));
         }
         self.store_conv(target, &vt)
+    }
+
+    /// v4 strict `a == b` of two calls of array elements (`t[0](x) == t[1](x)`) typed
+    /// `integer`: the reference writes them as two boxed Java integers and compares their
+    /// identity (LeekScript 61c1f5f, oracle; non-strict code and v5 compare the values, and so
+    /// does `!=`).
+    fn boxed_calls(&self, a: &ast::Expr, b: &ast::Expr) -> bool {
+        fn element_call(e: &ast::Expr) -> bool {
+            match &e.kind {
+                ExprKind::Paren(inner) => element_call(inner),
+                ExprKind::Call { callee, .. } => matches!(callee.kind, ExprKind::Index { .. }),
+                _ => false,
+            }
+        }
+        self.version == 4
+            && self.strict
+            && element_call(a)
+            && element_call(b)
+            && self.an.type_of(a) == Type::Int
+            && self.an.type_of(b) == Type::Int
+    }
+
+    /// Whether `e` is a v5 `new Array(n[, value])`, whose value is converted for its target
+    /// like a literal's elements (no content check).
+    fn sized_array(&self, e: &ast::Expr) -> bool {
+        let ExprKind::Unary {
+            op: UnaryOp::New,
+            operand,
+            ..
+        } = &e.kind
+        else {
+            return false;
+        };
+        let ExprKind::Call { callee, args } = &operand.kind else {
+            return false;
+        };
+        self.v5()
+            && matches!(args.len(), 1 | 2)
+            && matches!(self.an.binding(&**callee), Some(Binding::BuiltinClass(b)) if b == "Array")
     }
 
     /// Whether the reference types `e` as exactly `any` (not a compound type containing it):
@@ -2147,7 +2222,7 @@ impl<'a> Lowerer<'a> {
                     return (Expr::ThisField(k.value.clone()), 0);
                 }
                 let tt = self.an.type_of(&**target);
-                let check = read_check(&self.elem_convs(&tt).1);
+                let check = read_check(&self.elem_convs(&tt).1, !self.legacy());
                 let (t, tc) = self.expr(target);
                 let (i, ic) = self.expr(index);
                 (
@@ -2591,6 +2666,7 @@ impl<'a> Lowerer<'a> {
                     Ge => BinOp::Ge,
                     Eq if self.legacy() => BinOp::LooseEq,
                     Ne if self.legacy() => BinOp::LooseNe,
+                    Eq if self.boxed_calls(left, right) => BinOp::BoxedEq,
                     Eq | StrictEq | Is => BinOp::Eq,
                     Ne | StrictNe | IsNot => BinOp::Ne,
 
@@ -2842,6 +2918,32 @@ impl<'a> Lowerer<'a> {
                 return (Expr::Call(Callee::SuperCtor(class), xs), ac + 1);
             }
             ExprKind::Ident(name) => match self.an.binding(callee).cloned() {
+                Some(Binding::Function(_))
+                    if self
+                        .an
+                        .overload_dispatch
+                        .contains_key(&leekscript_analysis::NodeId::of(callee)) =>
+                {
+                    let table =
+                        &self.an.overload_dispatch[&leekscript_analysis::NodeId::of(callee)];
+                    let cases = table
+                        .iter()
+                        .map(|(types, func)| OverloadCase {
+                            kinds: types
+                                .iter()
+                                .map(|t| match t {
+                                    Some(Type::Int) => Some(NumKind::Int),
+                                    Some(Type::Real) => Some(NumKind::Real),
+                                    Some(Type::Big) => Some(NumKind::Big),
+                                    _ => None,
+                                })
+                                .collect(),
+                            func: *func,
+                        })
+                        .collect();
+                    let (xs, ac) = self.args(args);
+                    return (Expr::Call(Callee::Overloads(cases), xs), ac);
+                }
                 Some(Binding::Function(f)) => {
                     if let Some(v) = self.eliminate(f, args) {
                         return (Expr::Const(v), 0);
@@ -3046,7 +3148,18 @@ impl<'a> Lowerer<'a> {
                             let c = if key { kc.clone() } else { vc.clone() };
                             if i < xs.len() && !c.is_none() {
                                 let x = std::mem::replace(&mut xs[i], Expr::Const(Value::Null));
-                                xs[i] = Expr::CheckElem(Box::new(x), c);
+                                // Oracle: a `real` element (not `real?`) converts a value
+                                // statically `integer`, in an array only; else `null` alone
+                                // is refused.
+                                let converts = matches!(ot, Type::Array(_))
+                                    && args.get(i).is_some_and(|a| self.an.type_of(a) == Type::Int);
+                                xs[i] = match c {
+                                    Conv::Real(true) => x,
+                                    Conv::Real(false) if !converts => {
+                                        Expr::NonNull(Box::new(x), Conv::Real(false))
+                                    }
+                                    c => Expr::CheckElem(Box::new(x), c),
+                                };
                             }
                         }
                     }
@@ -3358,13 +3471,18 @@ fn nullable_container(c: Conv) -> Conv {
 }
 
 /// The cast applied when reading an element of a typed container (scalars only).
-fn read_check(elem: &Conv) -> Conv {
+fn read_check(elem: &Conv, containers: bool) -> Conv {
     match elem {
         Conv::Int(_) | Conv::Real(_) | Conv::Bool(_) | Conv::Str(_) | Conv::Big(_) => {
             let mut c = elem.clone();
             set_nullable(&mut c);
             c
         }
+        // Oracle: a container element must still be one of the declared kind (`null` passes,
+        // the contents are not checked).
+        Conv::Array(..) if containers => Conv::Array(true, Box::new(Conv::None)),
+        Conv::Map(..) if containers => Conv::Map(true, Box::new(Conv::None), Box::new(Conv::None)),
+        Conv::Set(..) if containers => Conv::Set(true, Box::new(Conv::None)),
         _ => Conv::None,
     }
 }
@@ -3408,10 +3526,35 @@ fn convert_literal(x: Expr, target: &Type, v5: bool) -> Expr {
         (Expr::Array(items), Type::Array(e)) => {
             Expr::Array(items.into_iter().map(|i| item(i, e)).collect())
         }
+        // v5 `new Array(n, value)` stored into a typed array (LeekScript 6b920ba): the value is
+        // converted (`integer`, `real`, `big_integer`) or refused when null, as in a literal.
+        (Expr::Call(Callee::NewBuiltin(BuiltinClass::Array), mut xs), Type::Array(e))
+            if v5 && xs.len() == 2 =>
+        {
+            let value = xs.pop().unwrap_or(Expr::Const(Value::Null));
+            xs.push(sized_array_element(value, e));
+            Expr::Call(Callee::NewBuiltin(BuiltinClass::Array), xs)
+        }
+        // Oracle: v5 map literals keep the integers of `real` values (`[1: 3]` stays 3).
+        (Expr::Map(entries), Type::Map(_, v)) if v5 && v.without_null() == Type::Real => {
+            Expr::Map(entries)
+        }
         (Expr::Map(entries), Type::Map(_, v)) => {
             Expr::Map(entries.into_iter().map(|(k, i)| (k, item(i, v))).collect())
         }
         (x, _) => x,
+    }
+}
+
+/// The value of a v5 `new Array(n, value)` stored as an element of type `e`: an `integer`
+/// or `real` element converts it (null refused), a `big_integer` element converts it (null
+/// kept), another non-nullable element type refuses null.
+fn sized_array_element(value: Expr, e: &Type) -> Expr {
+    match e {
+        Type::Int | Type::Real => Expr::Cast(Box::new(value), conv_of(e)),
+        t if t.without_null() == Type::Big => Expr::Cast(Box::new(value), Conv::Big(true)),
+        t if t.is_any() || t.can_be_null() || matches!(t, Type::Empty) => value,
+        t => Expr::NonNull(Box::new(value), strip_content(conv_of(t))),
     }
 }
 

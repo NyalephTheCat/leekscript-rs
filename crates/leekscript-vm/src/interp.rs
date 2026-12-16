@@ -1052,6 +1052,12 @@ impl<'p, 'h> Vm<'p, 'h> {
             (Conv::Real(_), Value::Int(_)) | (Conv::Int(_), Value::Real(_)) => {
                 self.convert(v, check)
             }
+            (Conv::Array(..), Value::Array(_) | Value::Null)
+            | (Conv::Map(..), Value::Map(_) | Value::Null)
+            | (Conv::Set(..), Value::Set(_) | Value::Null) => Ok(v),
+            (Conv::Array(..), _) => Err(fatal_cast(&v, "Array")),
+            (Conv::Map(..), _) => Err(fatal_cast(&v, "Map")),
+            (Conv::Set(..), _) => Err(fatal_cast(&v, "Set")),
             _ => {
                 check_kind(&v, check)?;
                 Ok(v)
@@ -2943,7 +2949,17 @@ impl<'p, 'h> Vm<'p, 'h> {
                 if v.is_null() && !conv.is_none() {
                     let t = match conv {
                         Conv::Int(_) => "integer",
-                        _ => "real",
+                        Conv::Real(_) => "real",
+                        Conv::Bool(_) => "boolean",
+                        Conv::Str(_) => "string",
+                        Conv::Big(_) => "big_integer",
+                        Conv::Array(..) => "Array",
+                        Conv::Map(..) => "Map",
+                        Conv::Set(..) => "Set",
+                        Conv::Interval(_) => "Interval",
+                        Conv::Function(_) => "Function",
+                        Conv::ClassValue(_) => "Class",
+                        _ => "Object",
                     };
                     return Err(RuntimeError::with_params(
                         ErrorCode::ImpossibleCast,
@@ -3160,6 +3176,7 @@ impl<'p, 'h> Vm<'p, 'h> {
             BinOp::In => Value::Bool(operators::contains(self, a, b)?),
             BinOp::NotIn => Value::Bool(!operators::contains(self, a, b)?),
             BinOp::Instanceof => Value::Bool(operators::instance_of(self, a, b)?),
+            BinOp::BoxedEq => Value::Bool(boxed_identity(a, b)),
         })
     }
 
@@ -4022,6 +4039,14 @@ impl<'p, 'h> Vm<'p, 'h> {
                 discard(pre2);
                 r
             }
+            Callee::Overloads(cases) => {
+                let func = pick_overload(cases, &args);
+                let env = self.s.no_env.clone();
+                let r = self.invoke(func, args, Value::Null, None, env, true);
+                discard(pre);
+                discard(pre2);
+                r
+            }
             Callee::System(def) | Callee::Namespace(def) => {
                 let r = self.call_system(def, &args);
                 self.recycle_args(args);
@@ -4103,10 +4128,7 @@ impl<'p, 'h> Vm<'p, 'h> {
                 Ok(Value::Null)
             }
             Callee::New(c) => self.construct(*c, args),
-            Callee::NewBuiltin(b) => {
-                let _ = args;
-                self.construct_builtin(*b)
-            }
+            Callee::NewBuiltin(b) => self.construct_builtin(*b, args),
         }
     }
 
@@ -4791,7 +4813,7 @@ impl<'p, 'h> Vm<'p, 'h> {
             Value::Class(c) => match Self::class_idx(c) {
                 Some(ci) => self.construct(ci, args),
                 None => match c.builtin {
-                    Some(b) => self.construct_builtin(b),
+                    Some(b) => self.construct_builtin(b, args),
                     None => Ok(Value::Null),
                 },
             },
@@ -5320,9 +5342,13 @@ impl<'p, 'h> Vm<'p, 'h> {
     // -----------------------------------------------------------------------------------------
     // Construction
 
-    fn construct_builtin(&mut self, b: BuiltinClass) -> R<Value> {
+    fn construct_builtin(&mut self, b: BuiltinClass, args: Vec<Value>) -> R<Value> {
         let ram = self.s.ctx.ram.clone();
         Ok(match b {
+            // v5 `new Array(n[, value])` (LeekScript 7872cfc): n cells of `value` (null).
+            BuiltinClass::Array if self.s.ctx.v(5) && matches!(args.len(), 1 | 2) => {
+                return self.sized_array(args);
+            }
             BuiltinClass::Null => Value::Null,
             BuiltinClass::Boolean => Value::Bool(false),
             BuiltinClass::Integer => Value::Int(0),
@@ -5346,6 +5372,25 @@ impl<'p, 'h> Vm<'p, 'h> {
                 Value::Null
             }
         })
+    }
+
+    /// v5 `new Array(n[, value])`: an empty array filled like `fill(a, value, n)` (same
+    /// charge, RAM and errors: a negative `n` gives `[]`, beyond the int range
+    /// `OUT_OF_MEMORY`); `n` is converted like an `integer` slot, `null` refused.
+    fn sized_array(&mut self, args: Vec<Value>) -> R<Value> {
+        let mut args = args.into_iter();
+        let size = args.next().unwrap_or(Value::Null);
+        let value = args.next().unwrap_or(Value::Null);
+        if size.is_null() {
+            return Err(RuntimeError::with_params(
+                ErrorCode::ImpossibleCast,
+                vec!["null".into(), "integer".into()],
+            ));
+        }
+        let n = longint(&mut self.s.ctx, &size)?;
+        let array = Value::Array(Array::new(&self.s.ctx.ram.clone())?);
+        stdlib::array::fill(self, &[array.clone(), value, Value::Int(n)])?;
+        Ok(array)
     }
 
     /// `new C(args)` (semantics §6.8).
@@ -5616,6 +5661,18 @@ impl ForIter {
             }
             ForIter::Done => None,
         })
+    }
+}
+
+/// Java `==` of two boxed values (`BinOp::BoxedEq`): the same object. Integers in
+/// [-128, 127] and booleans are shared boxes (`Long.valueOf`, `Boolean.valueOf`); any other
+/// value made by two calls is a distinct object.
+fn boxed_identity(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Null, Value::Null) => true,
+        (Value::Int(x), Value::Int(y)) => x == y && (-128..=127).contains(x),
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        _ => false,
     }
 }
 

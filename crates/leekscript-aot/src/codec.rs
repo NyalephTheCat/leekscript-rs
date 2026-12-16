@@ -24,7 +24,8 @@ use leekscript_runtime::value::{BigValue, BuiltinClass};
 use leekscript_runtime::{LStr, Ram, Value, Visibility};
 use leekscript_vm::ir::{
     AssignOp, BinOp, Callee, CapSrc, Class, Conv, Expr, FieldDef, Func, FuncKind, HostFn,
-    IntervalKind, MethodDef, Param, Place, Program, SetElem, Stmt, SwitchClause, SwitchShape, UnOp,
+    IntervalKind, MethodDef, NumKind, OverloadCase, Param, Place, Program, SetElem, Stmt,
+    SwitchClause, SwitchShape, UnOp,
 };
 
 /// A program or payload that cannot be encoded or decoded.
@@ -47,7 +48,7 @@ fn bad<T>(what: &str) -> R<T> {
 
 const UN_OPS: [UnOp; 3] = [UnOp::Neg, UnOp::Not, UnOp::BitNot];
 
-const BIN_OPS: [BinOp; 27] = [
+const BIN_OPS: [BinOp; 28] = [
     BinOp::Add,
     BinOp::Sub,
     BinOp::Mul,
@@ -75,6 +76,7 @@ const BIN_OPS: [BinOp; 27] = [
     BinOp::In,
     BinOp::NotIn,
     BinOp::Instanceof,
+    BinOp::BoxedEq,
 ];
 
 const ASSIGN_OPS: [AssignOp; 15] = [
@@ -698,6 +700,22 @@ impl Writer {
             Callee::NewBuiltin(b) => {
                 self.u8(13);
                 self.builtin(*b)?;
+            }
+            Callee::Overloads(cases) => {
+                self.u8(14);
+                self.us(cases.len());
+                for case in cases {
+                    self.us(case.kinds.len());
+                    for k in &case.kinds {
+                        self.u8(match k {
+                            None => 0,
+                            Some(NumKind::Int) => 1,
+                            Some(NumKind::Real) => 2,
+                            Some(NumKind::Big) => 3,
+                        });
+                    }
+                    self.us(case.func);
+                }
             }
         }
         Ok(())
@@ -1469,6 +1487,29 @@ impl<'a> Reader<'a> {
             11 => Callee::SuperCtor(self.us()?),
             12 => Callee::New(self.us()?),
             13 => Callee::NewBuiltin(self.builtin()?),
+            14 => {
+                let n = self.len()?;
+                let mut cases = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let k = self.len()?;
+                    let kinds = (0..k)
+                        .map(|_| {
+                            Ok(match self.u8()? {
+                                0 => None,
+                                1 => Some(NumKind::Int),
+                                2 => Some(NumKind::Real),
+                                3 => Some(NumKind::Big),
+                                _ => return bad("overload kind"),
+                            })
+                        })
+                        .collect::<R<Vec<_>>>()?;
+                    cases.push(OverloadCase {
+                        kinds,
+                        func: self.us()?,
+                    });
+                }
+                Callee::Overloads(cases)
+            }
             _ => return bad("callee"),
         })
     }
