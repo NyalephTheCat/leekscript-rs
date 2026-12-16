@@ -164,3 +164,46 @@ fn imports_are_fixed_and_checked() {
     assert_eq!(unused[0].range.start, pos(&text, "SIZE", 0, 0));
     s.shutdown();
 }
+
+#[test]
+#[allow(clippy::mutable_key_type)]
+fn module_paths_are_links_and_follow_renames() {
+    let mut s = start("lsxmod-paths");
+    // Links: the module paths of the imports.
+    let r = s.request::<req::DocumentLinkRequest>(DocumentLinkParams {
+        text_document: doc(&s.uri("proj/main.lsx")),
+        work_done_progress_params: Default::default(),
+        partial_result_params: Default::default(),
+    });
+    let links: Vec<DocumentLink> = serde_json::from_value(r).unwrap();
+    let targets: Vec<String> = links
+        .iter()
+        .map(|l| {
+            l.target
+                .as_ref()
+                .unwrap()
+                .as_str()
+                .rsplit("/proj/")
+                .next()
+                .unwrap()
+                .into()
+        })
+        .collect();
+    assert_eq!(targets, vec!["geo/cell.lsx", "geo/sum.lsx"]);
+    assert_eq!(links[0].range.start, pos(MAIN, "geo/cell", 0, 0));
+    // Moving a module rewrites the paths that import it, without the extension.
+    let r = s.request::<req::WillRenameFiles>(RenameFilesParams {
+        files: vec![FileRename {
+            old_uri: s.uri("proj/geo/cell.lsx").as_str().into(),
+            new_uri: s.uri("proj/map/cell.lsx").as_str().into(),
+        }],
+    });
+    let edit: WorkspaceEdit = serde_json::from_value(r.clone()).unwrap_or_else(|_| panic!("{r}"));
+    let changes = edit.changes.unwrap();
+    let main = &changes[&s.uri("proj/main.lsx")];
+    assert!(
+        apply(MAIN, main).starts_with("import { Cell } from \"map/cell\"\n"),
+        "{main:?}"
+    );
+    s.shutdown();
+}

@@ -263,3 +263,88 @@ fn renames_touch_source_names_only() {
     );
     s.shutdown();
 }
+
+#[test]
+fn symbols_and_hints_show_the_sources() {
+    let mut s = start("lsxed-symbols");
+    // Document symbols: the value class with its field and property, the inline function,
+    // the define.
+    let r = s.request::<req::DocumentSymbolRequest>(DocumentSymbolParams {
+        text_document: common::doc(&s.uri("proj/geo/cell.lsx")),
+        work_done_progress_params: Default::default(),
+        partial_result_params: Default::default(),
+    });
+    let syms: Vec<DocumentSymbol> = serde_json::from_value(r).unwrap();
+    let names: Vec<(&str, SymbolKind)> = syms.iter().map(|d| (d.name.as_str(), d.kind)).collect();
+    assert_eq!(
+        names,
+        vec![
+            ("Cell", SymbolKind::STRUCT),
+            ("cellAt", SymbolKind::FUNCTION),
+            ("near", SymbolKind::FUNCTION)
+        ]
+    );
+    let members: Vec<(&str, SymbolKind)> = syms[0]
+        .children
+        .iter()
+        .flatten()
+        .map(|d| (d.name.as_str(), d.kind))
+        .collect();
+    assert_eq!(
+        members,
+        vec![
+            ("id", SymbolKind::FIELD),
+            ("x", SymbolKind::PROPERTY),
+            ("y", SymbolKind::PROPERTY),
+            ("distance", SymbolKind::METHOD)
+        ]
+    );
+    assert!(
+        syms[1]
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("cellAt(x: integer"),
+        "{:?}",
+        syms[1].detail
+    );
+    let r = s.request::<req::DocumentSymbolRequest>(DocumentSymbolParams {
+        text_document: common::doc(&s.uri("proj/geo/sum.lsx")),
+        work_done_progress_params: Default::default(),
+        partial_result_params: Default::default(),
+    });
+    let syms: Vec<DocumentSymbol> = serde_json::from_value(r).unwrap();
+    assert_eq!(syms[0].name, "SIZE");
+    assert_eq!(syms[0].kind, SymbolKind::CONSTANT);
+    assert_eq!(syms[0].detail.as_deref(), Some("@define 0x1_0"));
+    // Inlay hints: types and parameter names of what is written, none for the code the
+    // passes made (a setter's call, a getter's).
+    let r = s.request::<req::InlayHintRequest>(InlayHintParams {
+        text_document: common::doc(&s.uri("proj/main.lsx")),
+        range: Range::new(Position::new(0, 0), Position::new(20, 0)),
+        work_done_progress_params: Default::default(),
+    });
+    let hints: Vec<InlayHint> = serde_json::from_value(r).unwrap();
+    let labels: Vec<(u32, u32, String)> = hints
+        .iter()
+        .map(|h| {
+            let InlayHintLabel::String(l) = &h.label else {
+                panic!()
+            };
+            (h.position.line, h.position.character, l.clone())
+        })
+        .collect();
+    assert!(labels.contains(&(3, 16, "x:".into())), "{labels:?}");
+    assert_eq!(
+        labels,
+        vec![
+            (3, 16, "x:".into()),
+            (3, 19, "y:".into()),
+            (4, 16, "r:".into()),
+            (5, 5, ": integer".into()),
+            (6, 10, ": integer".into()),
+            (7, 19, "xs:".into())
+        ]
+    );
+    s.shutdown();
+}

@@ -1234,6 +1234,9 @@ pub fn completion(ws: &mut Workspace, path: &Path, pos: Position) -> Vec<Complet
 /// top-level variables of a file.
 #[allow(deprecated)] // `DocumentSymbol::deprecated` must be written.
 pub fn document_symbols(ws: &mut Workspace, path: &Path) -> Vec<DocumentSymbol> {
+    if crate::program::is_lsx(path) {
+        return lsx_document_symbols(ws, path);
+    }
     let Some((e, fi)) = ws.programs_of(path).into_iter().next() else {
         return Vec::new();
     };
@@ -1349,6 +1352,203 @@ pub fn document_symbols(ws: &mut Workspace, path: &Path) -> Vec<DocumentSymbol> 
         }
     }
     // Selection ranges must lie inside ranges: clamp defensively.
+    for d in &mut out {
+        fix_ranges(d);
+    }
+    out
+}
+
+/// lsx: the symbols of the file as written (its own parse): functions, classes (value classes,
+/// enums with their variants, interfaces) with their fields, properties and methods, globals
+/// and `@define` constants; signatures from the program's analysis.
+#[allow(deprecated)] // `DocumentSymbol::deprecated` must be written.
+fn lsx_document_symbols(ws: &mut Workspace, path: &Path) -> Vec<DocumentSymbol> {
+    use leekscript_syntax::ast::{ExportDecl, Stmt};
+    let Some(text) = ws.read(path) else {
+        return Vec::new();
+    };
+    let parsed = leekscript_syntax::parse(
+        &text,
+        &leekscript_syntax::ParseOptions {
+            lsx: true,
+            ..leekscript_syntax::ParseOptions::new(leekscript_syntax::Version::V5)
+        },
+    );
+    let lines = crate::lines::LineMap::new(&text);
+    // The signature of a function from the analysis, when the program has the same text.
+    let program = ws
+        .programs_of(path)
+        .into_iter()
+        .next()
+        .filter(|(e, fi)| e.prog.files[*fi].text == text);
+    let signature = |name: leekscript_syntax::Span| -> Option<String> {
+        let (e, fi) = program.as_ref()?;
+        let p = &e.prog;
+        let at = p.files[*fi].start as u32 + name.start;
+        let o = p.index.occs.iter().find(|o| o.decl && o.span.start == at)?;
+        let (Sym::Function(n) | Sym::Member(_, n)) = &o.sym else {
+            return None;
+        };
+        let id = *p.analysis.function_names.get(n).or_else(|| match &o.sym {
+            Sym::Member(c, _) => p.analysis.classes[*c]
+                .methods
+                .iter()
+                .chain(&p.analysis.classes[*c].static_methods)
+                .find(|m| &m.name == n)
+                .map(|m| &m.func),
+            _ => None,
+        })?;
+        let mut sig = docs::user_signature(&p.analysis, id, n);
+        sig.name = p.text_of(o.span).to_string();
+        Some(sig.label())
+    };
+    let sym = |name: &str,
+               kind: SymbolKind,
+               span: leekscript_syntax::Span,
+               sel: leekscript_syntax::Span,
+               detail: Option<String>,
+               children: Option<Vec<DocumentSymbol>>| DocumentSymbol {
+        name: if name.is_empty() {
+            "?".into()
+        } else {
+            name.to_string()
+        },
+        detail,
+        kind,
+        tags: None,
+        deprecated: None,
+        range: lines.range(&text, span.start as usize, span.end as usize),
+        selection_range: lines.range(&text, sel.start as usize, sel.end as usize),
+        children,
+    };
+    let has =
+        |a: &[leekscript_syntax::ast::Annotation], n: &str| a.iter().any(|x| x.name.name == n);
+    let mut out = Vec::new();
+    for s in &parsed.program.statements {
+        let inner: &Stmt = match &s.kind {
+            StmtKind::Export(ExportDecl::Decl(d)) => d,
+            _ => s,
+        };
+        match &inner.kind {
+            StmtKind::Function(f) => out.push(sym(
+                &f.name.name,
+                SymbolKind::FUNCTION,
+                s.span,
+                f.name.span,
+                signature(f.name.span),
+                None,
+            )),
+            StmtKind::Class(c) => {
+                let mut children = Vec::new();
+                for k in c.enum_constants.iter().flatten() {
+                    children.push(sym(
+                        &k.name.name,
+                        SymbolKind::ENUM_MEMBER,
+                        k.span,
+                        k.name.span,
+                        None,
+                        None,
+                    ));
+                }
+                for m in &c.members {
+                    children.push(match &m.kind {
+                        MemberKind::Field { name, .. } => {
+                            let packed = has(&m.annotations, "packed").then(|| "packed".into());
+                            sym(
+                                &name.name,
+                                SymbolKind::FIELD,
+                                m.span,
+                                name.span,
+                                packed,
+                                None,
+                            )
+                        }
+                        MemberKind::Method { name, .. }
+                            if has(&m.annotations, "get") || has(&m.annotations, "set") =>
+                        {
+                            let side = if has(&m.annotations, "get") {
+                                "get"
+                            } else {
+                                "set"
+                            };
+                            let kind = SymbolKind::PROPERTY;
+                            sym(&name.name, kind, m.span, name.span, Some(side.into()), None)
+                        }
+                        MemberKind::Method { name, .. } => sym(
+                            &name.name,
+                            SymbolKind::METHOD,
+                            m.span,
+                            name.span,
+                            signature(name.span),
+                            None,
+                        ),
+                        MemberKind::Constructor { .. } => sym(
+                            "constructor",
+                            SymbolKind::CONSTRUCTOR,
+                            m.span,
+                            m.span,
+                            None,
+                            None,
+                        ),
+                    });
+                }
+                let (kind, detail) = if c.interface {
+                    (SymbolKind::INTERFACE, None)
+                } else if c.enum_constants.is_some() {
+                    (SymbolKind::ENUM, None)
+                } else if has(&c.annotations, "value") {
+                    (SymbolKind::STRUCT, Some("@value".to_string()))
+                } else if has(&c.annotations, "record") {
+                    (SymbolKind::STRUCT, Some("@record".to_string()))
+                } else {
+                    (SymbolKind::CLASS, None)
+                };
+                out.push(sym(
+                    &c.name.name,
+                    kind,
+                    s.span,
+                    c.name.span,
+                    detail,
+                    Some(children),
+                ));
+            }
+            StmtKind::Global(g) => {
+                let define = has(&g.annotations, "define");
+                for item in &g.items {
+                    let (kind, detail) = if define {
+                        let value = item.init.as_ref().map_or("", |e| {
+                            text.get(e.span.start as usize..e.span.end as usize)
+                                .unwrap_or("")
+                        });
+                        (SymbolKind::CONSTANT, Some(format!("@define {value}")))
+                    } else {
+                        (SymbolKind::VARIABLE, Some("global".into()))
+                    };
+                    out.push(sym(
+                        &item.name.name,
+                        kind,
+                        item.span,
+                        item.name.span,
+                        detail,
+                        None,
+                    ));
+                }
+            }
+            StmtKind::Var(v) => {
+                for item in &v.items {
+                    out.push(sym(
+                        &item.name.name,
+                        SymbolKind::VARIABLE,
+                        item.span,
+                        item.name.span,
+                        None,
+                        None,
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
     for d in &mut out {
         fix_ranges(d);
     }

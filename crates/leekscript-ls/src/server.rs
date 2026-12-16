@@ -43,7 +43,7 @@ pub fn capabilities() -> lsp::ServerCapabilities {
                         lsp::FileOperationFilter {
                             scheme: Some("file".into()),
                             pattern: lsp::FileOperationPattern {
-                                glob: "**/*.{ls,leek,lks}".into(),
+                                glob: "**/*.{ls,leek,lks,lsx}".into(),
                                 matches: Some(lsp::FileOperationPatternKind::File),
                                 options: None,
                             },

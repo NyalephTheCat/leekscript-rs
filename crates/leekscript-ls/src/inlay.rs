@@ -77,6 +77,7 @@ pub fn inlay_hints(ws: &mut Workspace, path: &Path, range: Range) -> Vec<InlayHi
                     if settings.return_types
                         && let StmtKind::Function(f) = &s.kind
                         && f.ret.is_none()
+                        && written(p, &f.name)
                         && let Some(id) = a.func_of(&**f)
                     {
                         let ty = inferred_return(p, id, Returns::Block(&f.body));
@@ -98,7 +99,9 @@ pub fn inlay_hints(ws: &mut Workspace, path: &Path, range: Range) -> Vec<InlayHi
                     }
                 }
                 Node::Expr(x) => match &x.kind {
-                    ExprKind::Call { callee, args } if settings.parameter_names => {
+                    ExprKind::Call { callee, args }
+                        if settings.parameter_names && written_callee(p, callee) =>
+                    {
                         let names = callee_params(p, callee, args.len(), &|n| manifest_names(e, n));
                         for (arg, name) in args.iter().zip(names) {
                             if useful_name(&name)
@@ -145,6 +148,27 @@ pub fn inlay_hints(ws: &mut Workspace, path: &Path, range: Range) -> Vec<InlayHi
     out.into_iter().map(|(_, h)| h).collect()
 }
 
+/// Whether a name is written in the sources where it is located (lsx: not a name the passes
+/// made).
+fn written(p: &Analysed, name: &Ident) -> bool {
+    !p.lsx || crate::program::source_name(&name.name, p.text_of(name.span))
+}
+
+/// lsx: whether a call's function is named in the sources (not a call the passes made).
+fn written_callee(p: &Analysed, callee: &Expr) -> bool {
+    match &callee.kind {
+        ExprKind::Ident(n) => !p.lsx || crate::program::source_name(n, p.text_of(callee.span)),
+        // (a property's accessor: `o.p = v` is no call in the sources)
+        ExprKind::Member { name, .. } => {
+            written(p, name)
+                && !(p.lsx
+                    && (name.name.starts_with("get_") || name.name.starts_with("set_"))
+                    && p.text_of(name.span) != name.name)
+        }
+        _ => true,
+    }
+}
+
 /// A type worth showing, as text.
 fn shown(a: &Analysis, t: &Type) -> Option<String> {
     if matches!(
@@ -170,6 +194,9 @@ fn variable_types(p: &Analysed, s: &Stmt, hint: &mut Hint<'_>) {
     let a = &p.analysis;
     let ix = &p.index;
     let var_hint = |name: &Ident, ty: Option<Type>, hint: &mut Hint<'_>| {
+        if !written(p, name) {
+            return;
+        }
         if let Some(t) = ty.as_ref().and_then(|t| shown(a, t)) {
             hint(
                 name.span.end,
