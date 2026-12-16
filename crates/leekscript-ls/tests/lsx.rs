@@ -129,3 +129,48 @@ fn a_build_warns_of_java_methods_near_the_limit() {
     assert!(s.diagnostics("proj/big.lsx").is_empty());
     s.shutdown();
 }
+
+#[test]
+fn a_build_gives_the_generated_code_s_costs() {
+    const SUM: &str = "@inline function twice(x) { return x * 2 }\nfunction sum(a) {\n\tvar t = 0\n\tfor (var v in a) { t += twice(v) }\n\treturn t\n}\nvar xs = [1, 2]\ndebug(sum(xs) + sum(xs))\n";
+    let files = vec![
+        ("proj/.git/HEAD", "ref: refs/heads/main\n"),
+        ("proj/sum.lsx", SUM),
+    ];
+    let mut s = Session::start_closed("lsx-costs", &files, json!({}));
+    s.open("proj/sum.lsx");
+    assert!(s.diagnostics("proj/sum.lsx").is_empty());
+    let costs = |s: &mut Session| -> Vec<(u32, String)> {
+        let r = s.request::<req::CodeLensRequest>(CodeLensParams {
+            text_document: TextDocumentIdentifier {
+                uri: s.uri("proj/sum.lsx"),
+            },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+        });
+        let lenses: Vec<CodeLens> = serde_json::from_value(r).unwrap();
+        lenses
+            .into_iter()
+            .filter_map(|l| {
+                let t = l.command?.title;
+                t.starts_with("built").then_some((l.range.start.line, t))
+            })
+            .collect()
+    };
+    assert!(costs(&mut s).is_empty());
+    let out = s.dir.join("out");
+    s.raw_request(
+        "workspace/executeCommand",
+        json!({
+            "command": "leekscript.server.lsxGenerate",
+            "arguments": [s.uri("proj/sum.lsx").as_str(), out.to_string_lossy()],
+        }),
+    );
+    // `sum`'s, `twice` inlined in it (no function of its own).
+    let c = costs(&mut s);
+    assert_eq!(c.len(), 1, "{c:?}");
+    assert_eq!(c[0].0, 1);
+    assert!(c[0].1.starts_with("built: ≈ "), "{c:?}");
+    assert!(c[0].1.contains("per loop iteration"), "{c:?}");
+    s.shutdown();
+}

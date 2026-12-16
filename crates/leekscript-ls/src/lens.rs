@@ -55,6 +55,14 @@ pub fn code_lenses(ws: &mut Workspace, path: &Path) -> Vec<CodeLens> {
     let profiles = ws.profiles.clone();
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let profile = profiles.iter().find(|pr| canonical.starts_with(&pr.root));
+    // lsx: the last build's estimates of this file's functions, while it is unchanged.
+    let built: Vec<crate::lsxview::BuildCost> = ws
+        .builds
+        .iter()
+        .flat_map(|b| &b.costs)
+        .filter(|b| b.path == path)
+        .cloned()
+        .collect();
     for (e, fi) in ws.programs_of(path) {
         let p = &e.prog;
         let a = &p.analysis;
@@ -102,8 +110,16 @@ pub fn code_lenses(ws: &mut Workspace, path: &Path) -> Vec<CodeLens> {
                 && item.cost.is_none()
                 && let Some(q) = qualified
             {
+                let at = item.range.start.line;
+                let text = &p.files[fi].text;
                 item.cost = profile
                     .and_then(|pr| pr.function(&q, &canonical).map(|m| pr.label(&m)))
+                    .or_else(|| {
+                        built
+                            .iter()
+                            .find(|b| b.line == at && &b.text == text)
+                            .map(|b| b.label.clone())
+                    })
                     .or_else(|| {
                         bodies
                             .get(&o.span.start)

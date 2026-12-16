@@ -52,6 +52,98 @@ pub struct Build {
     pub root: PathBuf,
     /// The warnings: file, its text when built, range in it, message.
     pub warnings: Vec<BuildWarning>,
+    /// The estimated operations of the generated functions and methods, at the lines of
+    /// their lsx declarations.
+    pub costs: Vec<BuildCost>,
+}
+
+/// The operation estimate of a generated function, at its lsx declaration.
+#[derive(Debug, Clone)]
+pub struct BuildCost {
+    /// The lsx file.
+    pub path: PathBuf,
+    /// Its text when built (shown while the file is unchanged).
+    pub text: String,
+    /// The line of the declaration (0-based).
+    pub line: u32,
+    /// The estimate, as a lens's text.
+    pub label: String,
+}
+
+/// The operation estimates of the functions and methods of a generated output (its main file
+/// at `file`, its modules beside it), at the lines of their lsx declarations.
+fn built_costs(
+    c: &leekscript_lsx::Compiled,
+    o: &leekscript_lsx::Output,
+    file: &Path,
+    project: &Path,
+    root: &Path,
+    manifest: Option<&leekscript_host::HostManifest>,
+) -> Vec<BuildCost> {
+    let dir = file.parent().unwrap_or(Path::new(""));
+    let options = crate::program::Options {
+        version: o.version,
+        strict: false,
+        manifest,
+        narrowing: false,
+    };
+    let mut read = |p: &Path| -> Option<String> {
+        if p == file {
+            return Some(o.text.clone());
+        }
+        o.parts
+            .iter()
+            .find(|part| dir.join(&part.path) == p)
+            .map(|part| part.text.clone())
+    };
+    let Some(prog) = crate::program::Analysed::new(file, dir, &options, &mut read) else {
+        return Vec::new();
+    };
+    let mut estimator = crate::cost::Estimator::new(&prog, manifest);
+    let bodies = estimator.bodies();
+    let sources = c.sources.files();
+    let mut out: Vec<BuildCost> = Vec::new();
+    for occ in prog.index.occs.iter().filter(|x| x.decl) {
+        let Some(body) = bodies.get(&occ.span.start) else {
+            continue;
+        };
+        let (fi, at) = prog.locate(occ.span.start as usize);
+        let f = &prog.files[fi];
+        let lines = if f.path == file {
+            &o.lines
+        } else {
+            match o.parts.iter().find(|part| dir.join(&part.path) == f.path) {
+                Some(part) => &part.lines,
+                None => continue,
+            }
+        };
+        let line = f.lines.position(&f.text, at).line;
+        let Some(&(_, src, src_line)) = lines.iter().find(|l| l.0 == line) else {
+            continue;
+        };
+        let src = src as usize;
+        if src >= sources.len() {
+            continue;
+        }
+        let path = if src == 0 {
+            root.to_path_buf()
+        } else {
+            project.join(&sources[src].name)
+        };
+        if out.iter().any(|b| b.path == path && b.line == src_line) {
+            continue;
+        }
+        let e = estimator.block(body);
+        if e.fixed > 0 || e.per_iteration > 0 {
+            out.push(BuildCost {
+                text: c.sources.file_text(src).to_string(),
+                path,
+                line: src_line,
+                label: format!("built: {}", e.label()),
+            });
+        }
+    }
+    out
 }
 
 /// A warning of a build, in an lsx source.
@@ -148,11 +240,10 @@ pub fn generate(ws: &mut Workspace, path: &Path, out: Option<&Path>) -> Result<V
     };
     let c = leekscript_lsx::compile(&root_name, &text, &mut resolver, &options);
     let errors: Vec<String> = c.errors.iter().map(|e| c.render(e)).collect();
-    ws.builds.retain(|b| b.root != root);
-    ws.builds.push(Build {
-        root: root.clone(),
-        warnings: size_warnings(&c, &project, &root),
-    });
+    let manifest = ws
+        .programs_of(path)
+        .first()
+        .and_then(|(e, _)| e.manifest.clone());
     let dir = match out {
         Some(d) => d.to_path_buf(),
         None => out_dir(&project, &root).ok_or("no cache folder")?,
@@ -162,10 +253,15 @@ pub fn generate(ws: &mut Workspace, path: &Path, out: Option<&Path>) -> Result<V
         .file_stem()
         .map_or_else(|| "out".into(), |s| s.to_string_lossy().to_string());
     let mut outputs = Vec::new();
+    let mut costs = Vec::new();
     for o in &c.outputs {
         let v = o.version.number();
         let file = dir.join(format!("{stem}.v{v}.leek"));
         std::fs::write(&file, &o.text).map_err(|e| format!("{}: {e}", file.display()))?;
+        // The costs of the LeekScript 4 output (what the deployed build runs).
+        if costs.is_empty() {
+            costs = built_costs(&c, o, &file, &project, &root, manifest.as_deref());
+        }
         let map = dir.join(format!("{stem}.v{v}.map.json"));
         std::fs::write(&map, c.source_map_json(o))
             .map_err(|e| format!("{}: {e}", map.display()))?;
@@ -187,5 +283,11 @@ pub fn generate(ws: &mut Workspace, path: &Path, out: Option<&Path>) -> Result<V
             ),
         }));
     }
+    ws.builds.retain(|b| b.root != root);
+    ws.builds.push(Build {
+        warnings: size_warnings(&c, &project, &root),
+        root,
+        costs,
+    });
     Ok(json!({ "outputs": outputs, "errors": errors }))
 }
