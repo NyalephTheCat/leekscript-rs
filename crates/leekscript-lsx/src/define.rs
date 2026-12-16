@@ -117,7 +117,7 @@ pub fn run(program: &mut Program, options: &CompileOptions) -> Vec<Error> {
 }
 
 /// Parses a literal given on the command line.
-fn literal(text: &str) -> Option<Expr> {
+pub(crate) fn literal(text: &str) -> Option<Expr> {
     let parsed = parse(&format!("return {text}"), &ParseOptions::new(Version::V4));
     if !parsed.is_ok() {
         return None;

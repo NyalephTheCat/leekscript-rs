@@ -49,6 +49,9 @@ pub struct CompileOptions {
     /// v4 outputs as one file per source module, the main file including the others
     /// ([`crate::split`]); v5 outputs stay one bundle.
     pub split: bool,
+    /// The host's constants (game constants: name → LeekScript literal), known to the
+    /// build-time evaluation ([`crate::autocomptime`]); the outputs keep their names.
+    pub host_constants: BTreeMap<String, String>,
 }
 
 impl Default for CompileOptions {
@@ -63,6 +66,7 @@ impl Default for CompileOptions {
             profile: false,
             comments: true,
             split: false,
+            host_constants: BTreeMap::new(),
         }
     }
 }
@@ -318,7 +322,12 @@ pub fn front(
         errors.extend(comptime::run(&mut program));
     }
     if errors.is_empty() && options.optimize && !options.strict {
-        autocomptime::run(&mut program, sources.text(), &options.targets);
+        autocomptime::run(
+            &mut program,
+            sources.text(),
+            &options.targets,
+            &options.host_constants,
+        );
         crate::tabulate::settle(&mut program, &tables);
     }
     if errors.is_empty() {

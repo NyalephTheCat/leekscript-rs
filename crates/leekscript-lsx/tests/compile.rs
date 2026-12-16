@@ -4220,6 +4220,38 @@ return [w.cost, w.twice(), w.hand, c.cost, total(w), total(c), s, w.weapon]
 }
 
 #[test]
+fn host_constants_are_known_at_build_time() {
+    // A global computed by functions reading host (game) constants is computed at build time
+    // when the compile options give their values; the code keeps their names.
+    let src = r#"
+function shape(integer area) {
+	var out = []
+	for (var d = 0; d <= 2; d++) if (area == AREA_POINT ? d == 0 : d <= 1) push(out, d)
+	return out
+}
+global T = [shape(a) for a in [1..2]]
+return [T, rand() > 2 || AREA_POINT == 1]
+"#;
+    let mut options = CompileOptions {
+        targets: vec![Version::V4],
+        ..CompileOptions::default()
+    };
+    let c = build(&[("main.lsx", src)], &options);
+    assert!(c.errors.is_empty());
+    let t = &c.outputs[0].text;
+    assert!(t.contains("global T"), "{t}");
+    options
+        .host_constants
+        .insert("AREA_POINT".to_string(), "1".to_string());
+    let c = build(&[("main.lsx", src)], &options);
+    assert!(c.errors.is_empty());
+    let t = &c.outputs[0].text;
+    assert!(!t.contains("global T"), "{t}");
+    assert!(t.contains("[[0], [0, 1]]"), "{t}");
+    assert!(t.contains("AREA_POINT == 1"), "{t}");
+}
+
+#[test]
 fn run_time_globals_stop_build_time_ones_only_when_they_can_read_them() {
     // A global computed at run time (it is written later) whose initialiser calls functions
     // reading no later global does not keep later globals from being computed at build time;

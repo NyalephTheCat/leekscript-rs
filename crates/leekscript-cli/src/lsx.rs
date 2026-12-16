@@ -56,6 +56,7 @@ pub fn build(args: &BuildArgs) -> Result<ExitCode, String> {
         .or(if lsx_file { None } else { Some(4) })
         .and_then(Version::from_number)
         .unwrap_or(Version::V5);
+    let host_constants = host_constants(project.manifest.as_ref(), &targets);
     let options = CompileOptions {
         source,
         targets,
@@ -66,6 +67,7 @@ pub fn build(args: &BuildArgs) -> Result<ExitCode, String> {
         profile: args.profile,
         comments: !args.no_comments,
         split: args.split,
+        host_constants,
     };
     let compiled = compile(
         &name,
@@ -228,4 +230,33 @@ fn source_line(
     let (_, file, src) = out.lines.iter().rev().find(|(o, _, _)| *o <= line)?;
     let name = &compiled.sources.files().get(*file as usize)?.name;
     Some(format!("{name}:{}", src + 1))
+}
+
+/// The manifest's constants available in every target version, as LeekScript literals.
+fn host_constants(
+    manifest: Option<&leekscript_host::HostManifest>,
+    targets: &[Version],
+) -> std::collections::BTreeMap<String, String> {
+    use leekscript_host::ConstValue;
+    let mut out = std::collections::BTreeMap::new();
+    let Some(m) = manifest else {
+        return out;
+    };
+    let numbers: Vec<u32> = targets.iter().map(|v| v.number()).collect();
+    let (Some(&lo), Some(&hi)) = (numbers.iter().min(), numbers.iter().max()) else {
+        return out;
+    };
+    for c in &m.constants {
+        if u32::from(c.since) > lo || c.until.is_some_and(|u| u32::from(u) < hi) {
+            continue;
+        }
+        let literal = match &c.value {
+            ConstValue::Int(i) => i.to_string(),
+            ConstValue::Real(r) if r.is_finite() => format!("{r:?}"),
+            ConstValue::Real(_) => continue,
+            ConstValue::String(s) => format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")),
+        };
+        out.insert(c.name.clone(), literal);
+    }
+    out
 }

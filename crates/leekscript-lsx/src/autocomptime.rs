@@ -84,6 +84,8 @@ struct Uses {
 
 struct Scan<'a> {
     a: &'a Analysis,
+    /// The host's constants: pure (their values are known).
+    host: &'a HashMap<String, Expr>,
     uses: Uses,
 }
 
@@ -110,6 +112,7 @@ impl VisitMut for Scan<'_> {
                     }
                 }
                 Some(Binding::Local(_)) | Some(Binding::Constant(_)) => {}
+                Some(Binding::Unknown) if self.host.contains_key(n) => {}
                 // `Lsx` (the @comptime tables): its members are read below.
                 Some(Binding::Class(_)) if n == CLASS => {}
                 None => {}
@@ -172,9 +175,46 @@ impl VisitMut for Scan<'_> {
     }
 }
 
-fn uses_of(a: &Analysis, f: impl FnOnce(&mut Scan)) -> Uses {
+/// The top-level names a program declares.
+fn top_names(program: &Program) -> HashSet<String> {
+    let mut top = HashSet::new();
+    for s in &program.statements {
+        match &s.kind {
+            StmtKind::Function(f) => {
+                top.insert(f.name.name.clone());
+            }
+            StmtKind::Class(c) => {
+                top.insert(c.name.name.clone());
+            }
+            StmtKind::Global(g) => top.extend(g.items.iter().map(|i| i.name.name.clone())),
+            StmtKind::Var(v) => top.extend(v.items.iter().map(|i| i.name.name.clone())),
+            _ => {}
+        }
+    }
+    top
+}
+
+/// Replaces the host's constants by their values.
+struct Hosted<'a>(&'a HashMap<String, Expr>);
+
+impl VisitMut for Hosted<'_> {
+    fn visit_expr(&mut self, e: &mut Expr) {
+        if let ExprKind::Ident(n) = &e.kind
+            && let Some(v) = self.0.get(n)
+        {
+            let span = e.span;
+            *e = v.clone();
+            e.span = span;
+            return;
+        }
+        walk_expr(self, e);
+    }
+}
+
+fn uses_of(a: &Analysis, host: &HashMap<String, Expr>, f: impl FnOnce(&mut Scan)) -> Uses {
     let mut s = Scan {
         a,
+        host,
         uses: Uses::default(),
     };
     f(&mut s);
@@ -274,15 +314,27 @@ fn scalar_literal(e: &Expr) -> bool {
 }
 
 /// Evaluates what qualifies in `program` for `versions`; returns (globals, calls) replaced.
-pub fn run(program: &mut Program, source: &str, versions: &[Version]) -> (usize, usize) {
+pub fn run(
+    program: &mut Program,
+    source: &str,
+    versions: &[Version],
+    host_constants: &std::collections::BTreeMap<String, String>,
+) -> (usize, usize) {
     let a = analyze_program(program, source, 5, false);
+    // The host's constants the program does not declare itself, as literals.
+    let top = top_names(program);
+    let host: HashMap<String, Expr> = host_constants
+        .iter()
+        .filter(|(n, _)| !top.contains(*n))
+        .filter_map(|(n, v)| Some((n.clone(), crate::define::literal(v)?)))
+        .collect();
     // Functions and what they use.
     let mut funcs: HashMap<String, Uses> = HashMap::new();
     let mut returns: HashMap<String, Option<TypeExpr>> = HashMap::new();
     for s in &mut program.statements {
         if let StmtKind::Function(f) = &mut s.kind {
             let name = f.name.name.clone();
-            let mut uses = uses_of(&a, |sc| sc.visit_block(&mut f.body));
+            let mut uses = uses_of(&a, &host, |sc| sc.visit_block(&mut f.body));
             // An annotated function (`@profile`, …) is the author's: left as it is (`@inline`
             // changes nothing it computes). A generic one's return type is not a type outside
             // it.
@@ -317,9 +369,20 @@ pub fn run(program: &mut Program, source: &str, versions: &[Version]) -> (usize,
         }
     }
     let evaluate = |decls: &Program, e: &Expr| -> Option<Expr> {
+        // The host's constants by their values (the evaluation has no host).
+        let (decls, e) = if host.is_empty() {
+            (decls.clone(), e.clone())
+        } else {
+            let mut d = decls.clone();
+            let mut x = e.clone();
+            let mut h = Hosted(&host);
+            walk_program(&mut h, &mut d);
+            h.visit_expr(&mut x);
+            (d, x)
+        };
         let mut out: Option<Expr> = None;
         for v in versions {
-            let lit = evaluate_expr_in(decls, e, *v, source).ok()?;
+            let lit = evaluate_expr_in(&decls, &e, *v, source).ok()?;
             match &out {
                 None => out = Some(lit),
                 Some(o) if *o == lit => {}
@@ -363,7 +426,7 @@ pub fn run(program: &mut Program, source: &str, versions: &[Version]) -> (usize,
                 continue;
             };
             let name = item.name.name.clone();
-            let uses = uses_of(&a, |sc| sc.visit_expr(init));
+            let uses = uses_of(&a, &host, |sc| sc.visit_expr(init));
             let reads_tables = uses.tables || !uses.globals.is_empty();
             let ok = !uses.impure
                 && uses.globals.is_subset(&evaluated)
