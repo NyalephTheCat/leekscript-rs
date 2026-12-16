@@ -764,6 +764,20 @@ are not deterministic in the reference. A reimplementation must choose a policy 
 unreachability); bit-exact parity is impossible. The code-RAM term depends on JVM bytecode size and cannot
 be reproduced either.
 
+Policy of this implementation (`leekscript-runtime`, `Ram`): containers are reference counted; a container's
+units are released as soon as its last reference is dropped. Containers that only a **reference cycle**
+keeps alive (two arrays holding each other, an instance whose field holds itself, a closure that captures
+itself, an instance in a static field of its own class) are not collected during the AI's life: they keep
+their units until the AI ends, where everything the AI allocated is released, cycles included: when the `Ai`
+is dropped, its static fields and its closures' captures are emptied, its variables dropped, then the
+containers that nothing outside the AI's containers reaches are freed (the AI's live containers are registered
+with its RAM handle, `Ram::collect_cycles`, trial deletion); a container the host kept stays intact. The
+reference collects unreachable cycles like any garbage, in particular when an allocation goes over the limit
+(§5.3: forced GC, then re-poll), so a program that keeps creating garbage cycles can run out of memory here and
+not in the reference. **Open:** collecting cycles at the over-limit check (`Ram::collect_cycles` before raising
+`OUT_OF_MEMORY`; cycles through closures would first need the closures' captures in the graph) would follow
+the reference more closely; it is not done, pending a comparison with the reference on such programs.
+
 ---
 
 ## 6. Version differences in counting
@@ -810,6 +824,7 @@ AI by version (`AI.java:345`, `:1894-1900`, `:1906-1920`).
 4. Checked vs unchecked 10 000-op log charges must be classified per call site in fight code (§1.8).
 5. Comparator-based sorts: TimSort call sequence must be reproduced exactly (§3.4); `Math.log` ulp agreement.
 6. Path search cell counts require a literal port of the generator's A*/BFS (§4.4).
-7. RAM release timing is GC-dependent; code RAM depends on JVM bytecode size (§5.4).
+7. RAM release timing is GC-dependent; code RAM depends on JVM bytecode size; garbage reference cycles are
+   released only when the AI ends, not at the over-limit check (§5.4).
 8. Calling a user function through a function value with missing arguments evaluates defaults in a wrapper
    that does not charge their static cost (`FunctionBlock.java:862-874`) — unverified by tests.

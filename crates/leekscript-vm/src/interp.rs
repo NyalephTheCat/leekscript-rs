@@ -98,7 +98,9 @@ pub(crate) enum FnPayload {
     Closure {
         func: FuncIdx,
         env: Rc<Vec<Cell>>,
-        this: Value,
+        /// `this` of a closure created in a method (a cell: emptied when the AI ends, see
+        /// [`VmState::closures`]).
+        this: RefCell<Value>,
         class: Option<ClassIdx>,
     },
     /// A method bound to the receiver stored in [`Function::receiver`].
@@ -201,7 +203,16 @@ pub(crate) struct VmState {
     method_cache: Vec<Option<MethodEntry>>,
     /// The operation profile being taken (profiling on; interpreted bodies only).
     pub(crate) prof: Option<Box<crate::profile::Profiler>>,
+    /// The closures created that capture variables or `this` (weak: they do not keep a
+    /// closure alive). Their captures are emptied when the AI ends (`Drop`), so that a closure
+    /// that captures itself, or a container that holds it, is freed.
+    closures: Vec<std::rc::Weak<FnPayload>>,
+    /// Length of [`VmState::closures`] at which its dead entries are dropped next.
+    closures_sweep: usize,
 }
+
+/// Smallest [`VmState::closures_sweep`].
+const CLOSURES_SWEEP: usize = 64;
 
 /// An entry of [`VmState::method_cache`]: class, argument count, static, declaring class,
 /// the method's index there, and the address and length of the name searched.
@@ -263,7 +274,20 @@ impl VmState {
             field_cache: vec![None; FIELD_CACHE],
             method_cache: vec![None; METHOD_CACHE],
             prof: None,
+            closures: Vec::new(),
+            closures_sweep: CLOSURES_SWEEP,
         }
+    }
+
+    /// Keeps a weak handle on a new closure that captures something
+    /// ([`VmState::closures`]); the handles of dead closures are dropped whenever the list has
+    /// doubled.
+    fn track_closure(&mut self, closure: &Rc<FnPayload>) {
+        if self.closures.len() >= self.closures_sweep {
+            self.closures.retain(|c| c.strong_count() > 0);
+            self.closures_sweep = (2 * self.closures.len()).max(CLOSURES_SWEEP);
+        }
+        self.closures.push(Rc::downgrade(closure));
     }
 
     /// Clears the call bookkeeping left by an execution that ended with an error.
@@ -283,6 +307,39 @@ impl VmState {
     /// The value of a named user function (identity kept across turns).
     pub(crate) fn named(&self, i: FuncIdx) -> Option<&Value> {
         self.named.get(i)?.as_ref()
+    }
+}
+
+impl Drop for VmState {
+    /// The AI ends: its static fields and its closures' captures (cells and `this`) are
+    /// emptied — a static field may hold an instance of its class, a closure may capture
+    /// itself or a container holding it — so that, once the AI's variables are dropped too,
+    /// what is left of its memory is held by containers only, which
+    /// [`leekscript_runtime::Ram::collect_cycles`] frees (`Ai`'s drop,
+    /// NyalephTheCat/leekwars-generator#3). Closures do not run without their AI, so a host
+    /// keeping one loses nothing; a container the host keeps is left as it is.
+    fn drop(&mut self) {
+        let mut dead = Vec::new();
+        for c in &self.classes {
+            if let Ok(mut statics) = c.statics.try_borrow_mut() {
+                // In place: compiled code reads static fields by index.
+                dead.extend(statics.iter_mut().map(std::mem::take));
+            }
+        }
+        for closure in std::mem::take(&mut self.closures) {
+            if let Some(closure) = closure.upgrade()
+                && let FnPayload::Closure { env, this, .. } = &*closure
+            {
+                for cell in env.iter() {
+                    if let Ok(mut v) = cell.try_borrow_mut() {
+                        dead.push(std::mem::take(&mut *v));
+                    }
+                }
+                if let Ok(mut this) = this.try_borrow_mut() {
+                    dead.push(std::mem::take(&mut *this));
+                }
+            }
+        }
     }
 }
 
@@ -1145,11 +1202,17 @@ impl<'p, 'h> Vm<'p, 'h> {
         payload: FnPayload,
     ) -> Value {
         self.s.next_fn_id += 1;
+        let payload = Rc::new(payload);
+        if let FnPayload::Closure { env, this, .. } = &*payload
+            && (!env.is_empty() || !this.borrow().is_null())
+        {
+            self.s.track_closure(&payload);
+        }
         Value::Function(Rc::new(Function {
             id: self.s.next_fn_id,
             name,
             receiver,
-            payload: Some(Rc::new(payload)),
+            payload: Some(payload),
         }))
     }
 
@@ -1164,7 +1227,7 @@ impl<'p, 'h> Vm<'p, 'h> {
             FnPayload::Closure {
                 func: f,
                 env: self.s.no_env.clone(),
-                this: Value::Null,
+                this: RefCell::new(Value::Null),
                 class: None,
             },
         );
@@ -2705,7 +2768,7 @@ impl<'p, 'h> Vm<'p, 'h> {
                 let payload = FnPayload::Closure {
                     func: *func,
                     env: Rc::new(env),
-                    this: f.this.clone(),
+                    this: RefCell::new(f.this.clone()),
                     class: f.class,
                 };
                 Ok(self.new_function(FunctionName::Anonymous, None, payload))
@@ -4692,7 +4755,8 @@ impl<'p, 'h> Vm<'p, 'h> {
                         this,
                         class,
                     } => {
-                        let (fi, env, this, class) = (*fi, env.clone(), this.clone(), *class);
+                        let (fi, env, this, class) =
+                            (*fi, env.clone(), this.borrow().clone(), *class);
                         self.invoke(fi, args, this, class, env, false)
                     }
                     FnPayload::Bound {

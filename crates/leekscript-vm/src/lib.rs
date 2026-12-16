@@ -410,12 +410,32 @@ impl std::error::Error for NotCompiled {}
 /// block. Globals, static fields and function-value identities persist; top-level `var`s are
 /// locals of each turn. A fatal error (budget exceeded, run-time error, host error) ends the
 /// run only.
+///
+/// Dropping an `Ai` releases everything its program allocated, reference cycles included
+/// (containers holding each other, closures capturing themselves, static fields holding
+/// instances of their class; operations spec §5.4): its static fields and its closures'
+/// captures are emptied, its variables dropped, then the containers only cycles keep alive are
+/// freed ([`leekscript_runtime::Ram::collect_cycles`]). A container the host kept (a returned
+/// array…) stays as it is, with what it reaches; a closure the host kept no longer holds its
+/// captures (it cannot run without its AI anyway).
 pub struct Ai {
     program: Rc<ir::Program>,
     /// A compiling backend running function bodies in place of the interpreter.
     backend: Option<Rc<dyn Backend>>,
     state: VmState,
     manifest_hash: Option<ManifestHash>,
+    /// Declared last: dropped after the state.
+    _release: ReleaseCycles,
+}
+
+/// Frees the containers of an AI that only reference cycles keep alive, when dropped after
+/// the rest of the AI.
+struct ReleaseCycles(leekscript_runtime::Ram);
+
+impl Drop for ReleaseCycles {
+    fn drop(&mut self) {
+        self.0.collect_cycles();
+    }
 }
 
 impl std::fmt::Debug for Ai {
@@ -455,12 +475,14 @@ impl Ai {
         ctx.ram.set_limit(options.max_ram);
         ctx.rng.set_seed(options.seed);
         ctx.clock = options.clock;
+        let release = ReleaseCycles(ctx.ram.clone());
         let state = VmState::new(&program, ctx, options.max_depth);
         Ai {
             program,
             backend: None,
             state,
             manifest_hash,
+            _release: release,
         }
     }
 

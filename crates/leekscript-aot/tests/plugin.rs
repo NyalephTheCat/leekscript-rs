@@ -344,3 +344,28 @@ fn several_programs_in_one_plugin() {
         assert_eq!(got.ops, want.ops);
     }
 }
+
+/// A plugin AI releases what it allocated when it is dropped, reference cycles included
+/// (NyalephTheCat/leekwars-generator#3).
+#[test]
+fn plugin_ai_releases_its_cycles() {
+    let d = dir("release");
+    let code = "class Node { next = null constructor() { this.next = this } } \
+                function pairs(integer n) { var keep = [] for (var i = 0; i < n; i++) { \
+                var a = [i] var b = [i] push(a, b) push(b, a) \
+                var m = [:] var o = {} m[i] = o o.m = m keep = [a, m, new Node()] } return keep } \
+                return pairs(2000)";
+    let c = compiled(code, &CompileOptions::new());
+    let path = d.join("ai.so");
+    plugin_of(&c, &path);
+    let plugin = Plugin::open(&path, None).expect("load");
+    let mut ai = plugin.program().expect("program").ai(&AiOptions::default());
+    let ram = ai.ctx().ram.clone();
+    for _ in 0..3 {
+        let t = ai.run_turn(&mut NoHost, 20_000_000);
+        assert!(t.error.is_none(), "{:?}", t.error);
+    }
+    assert!(ram.live_containers() > 6000);
+    drop(ai);
+    assert_eq!((ram.used(), ram.live_containers()), (0, 0));
+}

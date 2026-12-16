@@ -17,7 +17,7 @@
 //! table with `U(max(8, k) / 5)`.
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use indexmap::IndexMap;
 
@@ -39,16 +39,19 @@ pub struct LegacyArray {
     next: Cell<i64>,
     units: Cell<i64>,
     ram: Ram,
+    /// Slot in the RAM handle's registry of live containers.
+    slot: u32,
 }
 
 impl LegacyArray {
     /// A new empty array (RAM 6).
     pub fn new(ram: &Ram) -> Result<Rc<LegacyArray>, RuntimeError> {
-        let a = Rc::new(LegacyArray {
+        let a = Rc::new_cyclic(|me: &Weak<LegacyArray>| LegacyArray {
             entries: RefCell::new(IndexMap::default()),
             next: Cell::new(0),
             units: Cell::new(RAM_LEGACY_BASE),
             ram: ram.clone(),
+            slot: ram.register(me.clone()),
         });
         ram.alloc(RAM_LEGACY_BASE)?;
         Ok(a)
@@ -305,8 +308,32 @@ impl LegacyArray {
 impl Drop for LegacyArray {
     fn drop(&mut self) {
         self.ram.free(self.units.get());
+        self.ram.unregister(self.slot);
         let entries = std::mem::take(self.entries.get_mut());
         crate::value::release(entries.into_iter().flat_map(|(k, v)| [k.0, v]));
+    }
+}
+
+impl crate::budget::Contents for LegacyArray {
+    fn visit(&self, f: &mut dyn FnMut(&Value)) -> bool {
+        let Ok(entries) = self.entries.try_borrow() else {
+            return false;
+        };
+        for (k, v) in entries.iter() {
+            f(&k.0);
+            f(v);
+        }
+        true
+    }
+
+    fn take_contents(&self, out: &mut Vec<Value>) {
+        if let Ok(mut entries) = self.entries.try_borrow_mut() {
+            out.extend(
+                std::mem::take(&mut *entries)
+                    .into_iter()
+                    .flat_map(|(k, v)| [k.0, v]),
+            );
+        }
     }
 }
 

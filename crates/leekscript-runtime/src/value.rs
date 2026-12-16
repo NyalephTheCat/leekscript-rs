@@ -12,13 +12,13 @@ use std::any::Any;
 use std::cell::{Cell, Ref, RefCell};
 use std::fmt;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use indexmap::{IndexMap, IndexSet};
 use num_bigint::BigInt;
 
 use crate::budget::{
-    RAM_ARRAY_BASE, RAM_INSTANCE_BASE, RAM_INSTANCE_FIELD, RAM_MAP_BASE, RAM_MAP_ENTRY,
+    Contents, RAM_ARRAY_BASE, RAM_INSTANCE_BASE, RAM_INSTANCE_FIELD, RAM_MAP_BASE, RAM_MAP_ENTRY,
     RAM_OBJECT_BASE, RAM_OBJECT_FIELD, RAM_SET_BASE, Ram,
 };
 use crate::error::{ErrorCode, RuntimeError};
@@ -541,6 +541,8 @@ pub struct Array {
     items: RefCell<Vec<Value>>,
     units: Cell<i64>,
     ram: Ram,
+    /// Slot in the RAM handle's registry of live containers.
+    slot: u32,
 }
 
 impl Array {
@@ -553,10 +555,11 @@ impl Array {
     pub fn from_vec(ram: &Ram, items: Vec<Value>) -> Result<Rc<Array>, RuntimeError> {
         let units = RAM_ARRAY_BASE + items.len() as i64;
         ram.next_object_id();
-        let a = Rc::new(Array {
+        let a = Rc::new_cyclic(|me: &Weak<Array>| Array {
             items: RefCell::new(items),
             units: Cell::new(units),
             ram: ram.clone(),
+            slot: ram.register(me.clone()),
         });
         ram.alloc(units)?;
         Ok(a)
@@ -698,7 +701,24 @@ impl Array {
 impl Drop for Array {
     fn drop(&mut self) {
         self.ram.free(self.units.get());
+        self.ram.unregister(self.slot);
         release(std::mem::take(self.items.get_mut()).into_iter());
+    }
+}
+
+impl Contents for Array {
+    fn visit(&self, f: &mut dyn FnMut(&Value)) -> bool {
+        let Ok(items) = self.items.try_borrow() else {
+            return false;
+        };
+        items.iter().for_each(f);
+        true
+    }
+
+    fn take_contents(&self, out: &mut Vec<Value>) {
+        if let Ok(mut items) = self.items.try_borrow_mut() {
+            out.append(&mut items);
+        }
     }
 }
 
@@ -735,17 +755,20 @@ pub struct Map {
     mods: Cell<u64>,
     units: Cell<i64>,
     ram: Ram,
+    /// Slot in the RAM handle's registry of live containers.
+    slot: u32,
 }
 
 impl Map {
     /// A new empty map.
     pub fn new(ram: &Ram) -> Result<Rc<Map>, RuntimeError> {
         ram.next_object_id();
-        let m = Rc::new(Map {
+        let m = Rc::new_cyclic(|me: &Weak<Map>| Map {
             entries: RefCell::new(IndexMap::default()),
             mods: Cell::new(0),
             units: Cell::new(RAM_MAP_BASE),
             ram: ram.clone(),
+            slot: ram.register(me.clone()),
         });
         ram.alloc(RAM_MAP_BASE)?;
         Ok(m)
@@ -897,8 +920,32 @@ impl Map {
 impl Drop for Map {
     fn drop(&mut self) {
         self.ram.free(self.units.get());
+        self.ram.unregister(self.slot);
         let entries = std::mem::take(self.entries.get_mut());
         release(entries.into_iter().flat_map(|(k, v)| [k.0, v]));
+    }
+}
+
+impl Contents for Map {
+    fn visit(&self, f: &mut dyn FnMut(&Value)) -> bool {
+        let Ok(entries) = self.entries.try_borrow() else {
+            return false;
+        };
+        for (k, v) in entries.iter() {
+            f(&k.0);
+            f(v);
+        }
+        true
+    }
+
+    fn take_contents(&self, out: &mut Vec<Value>) {
+        if let Ok(mut entries) = self.entries.try_borrow_mut() {
+            out.extend(
+                std::mem::take(&mut *entries)
+                    .into_iter()
+                    .flat_map(|(k, v)| [k.0, v]),
+            );
+        }
     }
 }
 
@@ -911,17 +958,20 @@ pub struct Set {
     mods: Cell<u64>,
     units: Cell<i64>,
     ram: Ram,
+    /// Slot in the RAM handle's registry of live containers.
+    slot: u32,
 }
 
 impl Set {
     /// A new empty set.
     pub fn new(ram: &Ram) -> Result<Rc<Set>, RuntimeError> {
         ram.next_object_id();
-        let s = Rc::new(Set {
+        let s = Rc::new_cyclic(|me: &Weak<Set>| Set {
             items: RefCell::new(IndexSet::default()),
             mods: Cell::new(0),
             units: Cell::new(RAM_SET_BASE),
             ram: ram.clone(),
+            slot: ram.register(me.clone()),
         });
         ram.alloc(RAM_SET_BASE)?;
         Ok(s)
@@ -1044,11 +1094,28 @@ impl Set {
 impl Drop for Set {
     fn drop(&mut self) {
         self.ram.free(self.units.get());
+        self.ram.unregister(self.slot);
         release(
             std::mem::take(self.items.get_mut())
                 .into_iter()
                 .map(|k| k.0),
         );
+    }
+}
+
+impl Contents for Set {
+    fn visit(&self, f: &mut dyn FnMut(&Value)) -> bool {
+        let Ok(items) = self.items.try_borrow() else {
+            return false;
+        };
+        items.iter().for_each(|k| f(&k.0));
+        true
+    }
+
+    fn take_contents(&self, out: &mut Vec<Value>) {
+        if let Ok(mut items) = self.items.try_borrow_mut() {
+            out.extend(std::mem::take(&mut *items).into_iter().map(|k| k.0));
+        }
     }
 }
 
@@ -1291,16 +1358,19 @@ pub struct Object {
     fields: RefCell<IndexMap<LStr, ObjectField, FxBuild>>,
     units: Cell<i64>,
     ram: Ram,
+    /// Slot in the RAM handle's registry of live containers.
+    slot: u32,
 }
 
 impl Object {
     /// A new empty object.
     pub fn new(ram: &Ram) -> Result<Rc<Object>, RuntimeError> {
         ram.next_object_id();
-        let o = Rc::new(Object {
+        let o = Rc::new_cyclic(|me: &Weak<Object>| Object {
             fields: RefCell::new(IndexMap::default()),
             units: Cell::new(RAM_OBJECT_BASE),
             ram: ram.clone(),
+            slot: ram.register(me.clone()),
         });
         ram.alloc(RAM_OBJECT_BASE)?;
         Ok(o)
@@ -1391,11 +1461,28 @@ impl Object {
 impl Drop for Object {
     fn drop(&mut self) {
         self.ram.free(self.units.get());
+        self.ram.unregister(self.slot);
         release(
             std::mem::take(self.fields.get_mut())
                 .into_values()
                 .map(|f| f.value),
         );
+    }
+}
+
+impl Contents for Object {
+    fn visit(&self, f: &mut dyn FnMut(&Value)) -> bool {
+        let Ok(fields) = self.fields.try_borrow() else {
+            return false;
+        };
+        fields.values().for_each(|field| f(&field.value));
+        true
+    }
+
+    fn take_contents(&self, out: &mut Vec<Value>) {
+        if let Ok(mut fields) = self.fields.try_borrow_mut() {
+            out.extend(std::mem::take(&mut *fields).into_values().map(|f| f.value));
+        }
     }
 }
 
@@ -1640,6 +1727,8 @@ pub struct Instance {
     fields: RefCell<Vec<Value>>,
     units: Cell<i64>,
     ram: Ram,
+    /// Slot in the RAM handle's registry of live containers.
+    slot: u32,
 }
 
 impl Instance {
@@ -1650,12 +1739,14 @@ impl Instance {
         fields: Vec<Value>,
     ) -> Result<Rc<Instance>, RuntimeError> {
         let units = RAM_INSTANCE_BASE + RAM_INSTANCE_FIELD * fields.len() as i64;
-        let i = Rc::new(Instance {
+        let id = ram.next_object_id();
+        let i = Rc::new_cyclic(|me: &Weak<Instance>| Instance {
             class,
-            id: ram.next_object_id(),
+            id,
             fields: RefCell::new(fields),
             units: Cell::new(units),
             ram: ram.clone(),
+            slot: ram.register(me.clone()),
         });
         ram.alloc(units)?;
         Ok(i)
@@ -1707,7 +1798,25 @@ impl Instance {
 impl Drop for Instance {
     fn drop(&mut self) {
         self.ram.free(self.units.get());
+        self.ram.unregister(self.slot);
         release(std::mem::take(self.fields.get_mut()).into_iter());
+    }
+}
+
+impl Contents for Instance {
+    fn visit(&self, f: &mut dyn FnMut(&Value)) -> bool {
+        let Ok(fields) = self.fields.try_borrow() else {
+            return false;
+        };
+        fields.iter().for_each(f);
+        true
+    }
+
+    /// The fields become `null` (compiled code reads them in place, by layout index).
+    fn take_contents(&self, out: &mut Vec<Value>) {
+        if let Ok(mut fields) = self.fields.try_borrow_mut() {
+            out.extend(fields.iter_mut().map(std::mem::take));
+        }
     }
 }
 
