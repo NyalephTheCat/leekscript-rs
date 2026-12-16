@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use leekscript_analysis::{ClassId, Type, VarKind};
 use leekscript_runtime::stdlib::{FUNCTIONS, Lookup, lookup};
-use leekscript_syntax::Severity;
 use leekscript_syntax::ast::{MemberKind, StmtKind};
+use leekscript_syntax::{Severity, resolve_relative};
 use lsp_types as lsp;
 use lsp_types::{
     CompletionItem, CompletionItemKind, DocumentSymbol, Hover, HoverContents, InsertTextFormat,
@@ -51,6 +51,19 @@ pub const TOKEN_MODIFIERS: [SemanticTokenModifier; 6] = [
 
 /// Modifier bit of [`SemanticTokenModifier::DOCUMENTATION`].
 const DOC_MOD: u32 = 1 << 5;
+
+/// lsx's own keywords and build-time names, offered in lsx files.
+const LSX_KEYWORDS: &[&str] = &[
+    "import",
+    "export",
+    "from",
+    "enum",
+    "interface",
+    "implements",
+    "get",
+    "set",
+    "unroll",
+];
 
 /// Keywords offered by completion, with the first version where they exist.
 const KEYWORDS: &[(&str, u32)] = &[
@@ -850,6 +863,23 @@ fn member_items(e: &Entry, c: ClassId, statics: bool, out: &mut Vec<CompletionIt
             }
         }
         for m in methods {
+            // lsx: a property's accessors are its name, read like a field.
+            if p.lsx
+                && let Some(prop) = m
+                    .name
+                    .strip_prefix("get_")
+                    .or_else(|| m.name.strip_prefix("set_"))
+            {
+                if seen.insert(prop.to_string()) {
+                    let s = docs::user_signature(a, m.func, &m.name);
+                    let t = m.name.starts_with("get_").then(|| s.ret.clone());
+                    let doc = docs::sym_doc(p, &Sym::Member(k, m.name.clone()));
+                    let mut it = item(prop, CompletionItemKind::PROPERTY, t);
+                    it.sort_text = Some(format!("0{prop}"));
+                    out.push(with_doc(it, p, doc));
+                }
+                continue;
+            }
             if seen.insert(m.name.clone()) {
                 let s = docs::user_signature(a, m.func, &m.name);
                 let doc = docs::sym_doc(p, &Sym::Member(k, m.name.clone()));
@@ -863,12 +893,166 @@ fn member_items(e: &Entry, c: ClassId, statics: bool, out: &mut Vec<CompletionIt
     }
 }
 
+/// lsx: the top-level names a file sees (its declarations, its imports), then what the other
+/// modules export, imported on acceptance; and the prelude's names.
+fn lsx_items(
+    e: &Entry,
+    fi: usize,
+    m: &crate::lsxmod::Modules,
+    text: &str,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<CompletionItem>,
+) {
+    let p = &e.prog;
+    let a = &p.analysis;
+    let f = &p.files[fi];
+    let (lo, hi) = (f.start as u32, (f.start + f.text.len()) as u32);
+    let sym_of = |name: &str| -> Option<&Sym> {
+        p.index
+            .occs
+            .iter()
+            .filter(|o| lo <= o.span.start && o.span.end <= hi)
+            .filter(|o| {
+                matches!(
+                    o.sym,
+                    Sym::Function(_) | Sym::Global(_) | Sym::Class(_) | Sym::Define(_)
+                )
+            })
+            .find(|o| p.text_of(o.span) == name)
+            .map(|o| &o.sym)
+    };
+    for name in m.visible() {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        let it = match sym_of(&name) {
+            Some(Sym::Function(n)) => match a.function_names.get(n) {
+                Some(&id) => {
+                    let mut s = docs::user_signature(a, id, n);
+                    s.name = name.clone();
+                    let doc = p.index.func_doc(id).cloned();
+                    with_doc(fn_item(&s, CompletionItemKind::FUNCTION, "1"), p, doc)
+                }
+                None => item(&name, CompletionItemKind::FUNCTION, None),
+            },
+            Some(sym @ Sym::Global(g)) => {
+                let t = p.index.global_types.get(g).map(|t| t.display(a));
+                let doc = docs::sym_doc(p, sym);
+                with_doc(item(&name, CompletionItemKind::VARIABLE, t), p, doc)
+            }
+            Some(sym @ Sym::Class(_)) => {
+                let doc = docs::sym_doc(p, sym);
+                with_doc(item(&name, CompletionItemKind::CLASS, None), p, doc)
+            }
+            Some(Sym::Define(n)) => {
+                let value = p
+                    .defines
+                    .iter()
+                    .find(|d| &d.name == n)
+                    .map(|d| p.text_of(d.value).to_string());
+                item(&name, CompletionItemKind::CONSTANT, value)
+            }
+            _ => item(&name, CompletionItemKind::VARIABLE, None),
+        };
+        let mut it = it;
+        it.sort_text = Some(format!("1{name}"));
+        out.push(it);
+    }
+    // Not imported yet: imported on acceptance.
+    for x in &m.exported {
+        if seen.contains(&x.name) {
+            continue;
+        }
+        let mut it = item(
+            &x.name,
+            symbol_completion_kind(x.kind),
+            Some(format!("import from \"{}\"", x.path)),
+        );
+        it.sort_text = Some(format!("5{}", x.name));
+        it.additional_text_edits = Some(vec![m.import_edit(text, &x.path, &x.name)]);
+        out.push(it);
+    }
+    for x in &m.exported {
+        seen.insert(x.name.clone());
+    }
+    // The prelude (`Option`, `Result`), included when named.
+    for (name, kind) in [
+        ("Option", CompletionItemKind::CLASS),
+        ("Result", CompletionItemKind::CLASS),
+        ("Some", CompletionItemKind::FUNCTION),
+        ("None", CompletionItemKind::CONSTANT),
+        ("Ok", CompletionItemKind::FUNCTION),
+        ("Err", CompletionItemKind::FUNCTION),
+    ] {
+        if seen.insert(name.to_string()) {
+            let mut it = item(name, kind, Some("lsx prelude".into()));
+            it.sort_text = Some(format!("3{name}"));
+            out.push(it);
+        }
+    }
+}
+
+/// The completion kind of a declaration's symbol kind.
+fn symbol_completion_kind(k: lsp::SymbolKind) -> CompletionItemKind {
+    match k {
+        lsp::SymbolKind::FUNCTION => CompletionItemKind::FUNCTION,
+        lsp::SymbolKind::CLASS => CompletionItemKind::CLASS,
+        _ => CompletionItemKind::VARIABLE,
+    }
+}
+
+/// lsx: inside `import { … } from "m"` (on one line), the names `m` exports that the list
+/// does not hold yet.
+fn import_list_items(
+    ws: &mut Workspace,
+    path: &Path,
+    m: &crate::lsxmod::Modules,
+    text: &str,
+    cursor: usize,
+) -> Option<Vec<CompletionItem>> {
+    let start = text[..cursor].rfind('\n').map_or(0, |i| i + 1);
+    let end = text[cursor..].find('\n').map_or(text.len(), |i| cursor + i);
+    let (before, after) = (&text[start..cursor], &text[cursor..end]);
+    let open = before.trim_start().strip_prefix("import")?.trim_start();
+    let listed = open.strip_prefix('{')?;
+    if listed.contains('}') {
+        return None;
+    }
+    let close = after.find('}')?;
+    let tail = after[close + 1..]
+        .trim_start()
+        .strip_prefix("from")?
+        .trim_start();
+    let module = tail.strip_prefix('"')?.split('"').next()?;
+    let root = ws.project_of(path).root;
+    let file = root.join(format!("{}.lsx", resolve_relative(&m.name, module)));
+    let written: Vec<&str> = listed
+        .split(',')
+        .chain(after[..close].split(','))
+        .map(|n| n.split_whitespace().next().unwrap_or(""))
+        .collect();
+    Some(
+        m.exported
+            .iter()
+            .filter(|x| x.file == file && !written.contains(&x.name.as_str()))
+            .map(|x| item(&x.name, symbol_completion_kind(x.kind), None))
+            .collect(),
+    )
+}
+
 /// `textDocument/completion`.
 pub fn completion(ws: &mut Workspace, path: &Path, pos: Position) -> Vec<CompletionItem> {
     let game = ws.game_data();
     let text = ws.read(path).unwrap_or_default();
     let lines = crate::lines::LineMap::new(&text);
     let cursor = lines.offset(&text, pos);
+    let lsx = crate::program::is_lsx(path).then(|| crate::lsxmod::Modules::of(ws, path));
+    // lsx: inside `import { … } from "m"`, what `m` exports.
+    if let Some(m) = &lsx
+        && let Some(items) = import_list_items(ws, path, m, &text, cursor)
+    {
+        return items;
+    }
     let program = ws.completion_program(path);
     // `/**` above a declaration: its documentation skeleton.
     if let Some(item) = crate::docgen::skeleton(
@@ -899,7 +1083,9 @@ pub fn completion(ws: &mut Workspace, path: &Path, pos: Position) -> Vec<Complet
     if text[..prefix_start].ends_with('.') {
         match receiver(e, fi, &text, prefix_start - 1) {
             Some(Receiver::Class(c, statics)) => member_items(e, c, statics, &mut out),
-            Some(Receiver::Builtin(class, statics)) if v >= 5 => {
+            Some(Receiver::Builtin(class, statics)) if v >= 5 || p.lsx => {
+                // (lsx sources have the v5 grammar: `xs.push(x)` is written)
+                let v = v.max(5);
                 let mut seen = HashSet::new();
                 for d in FUNCTIONS.iter().filter(|d| {
                     d.class == Some(class)
@@ -940,7 +1126,10 @@ pub fn completion(ws: &mut Workspace, path: &Path, pos: Position) -> Vec<Complet
         member_items(e, c, false, &mut out);
         member_items(e, c, true, &mut out);
     }
-    for (gid, gl) in a.globals.iter().enumerate() {
+    if let Some(m) = &lsx {
+        lsx_items(e, fi, m, &text, &mut seen, &mut out);
+    }
+    for (gid, gl) in a.globals.iter().enumerate().filter(|_| lsx.is_none()) {
         if seen.insert(gl.name.clone()) {
             let t = p.index.global_types.get(&gid).map(|t| t.display(a));
             let mut it = item(&gl.name, CompletionItemKind::VARIABLE, t);
@@ -948,7 +1137,7 @@ pub fn completion(ws: &mut Workspace, path: &Path, pos: Position) -> Vec<Complet
             out.push(with_doc(it, p, docs::sym_doc(p, &Sym::Global(gid))));
         }
     }
-    for (name, &f) in &a.function_names {
+    for (name, &f) in a.function_names.iter().filter(|_| lsx.is_none()) {
         if seen.insert(name.clone()) {
             let it = fn_item(
                 &docs::user_signature(a, f, name),
@@ -963,7 +1152,7 @@ pub fn completion(ws: &mut Workspace, path: &Path, pos: Position) -> Vec<Complet
             out.push(with_doc(it, p, doc));
         }
     }
-    for (cid, c) in a.classes.iter().enumerate() {
+    for (cid, c) in a.classes.iter().enumerate().filter(|_| lsx.is_none()) {
         if seen.insert(c.name.clone()) {
             let mut it = item(&c.name, CompletionItemKind::CLASS, None);
             it.sort_text = Some(format!("1{}", c.name));
@@ -1015,6 +1204,19 @@ pub fn completion(ws: &mut Workspace, path: &Path, pos: Position) -> Vec<Complet
                 docs::constant_value(c, v as u8),
             );
             it.sort_text = Some(format!("3{c}"));
+            out.push(it);
+        }
+    }
+    // lsx: the v5 keywords and the module ones.
+    let (v, extra): (u32, &[&str]) = if lsx.is_some() {
+        (5, LSX_KEYWORDS)
+    } else {
+        (v, &[])
+    };
+    for k in extra {
+        if seen.insert(k.to_string()) {
+            let mut it = item(k, CompletionItemKind::KEYWORD, None);
+            it.sort_text = Some(format!("4{k}"));
             out.push(it);
         }
     }
@@ -1361,12 +1563,19 @@ pub fn include_completion(
     let before = &text[line_start..cursor];
     let quote = before.rfind(['"', '\''])?;
     let head = before[..quote].trim_end();
-    let head = head.strip_suffix('(')?.trim_end();
-    if !head.ends_with("include")
-        || head[..head.len() - "include".len()]
-            .chars()
-            .next_back()
-            .is_some_and(is_ident_char)
+    let word = |head: &str, w: &str| {
+        head.ends_with(w)
+            && !head[..head.len() - w.len()]
+                .chars()
+                .next_back()
+                .is_some_and(is_ident_char)
+    };
+    // lsx: `import … from "m"` / `export … from "m"`: modules, written without `.lsx`.
+    let module = crate::program::is_lsx(path) && word(head, "from");
+    if !module
+        && !head
+            .strip_suffix('(')
+            .is_some_and(|h| word(h.trim_end(), "include"))
     {
         return None;
     }
@@ -1395,8 +1604,16 @@ pub fn include_completion(
         if !is_dir && !crate::workspace::is_source(&p) {
             continue;
         }
+        if module && !is_dir && !crate::program::is_lsx(&p) {
+            continue;
+        }
         let (label, kind) = if is_dir {
             (format!("{name}/"), CompletionItemKind::FOLDER)
+        } else if module {
+            (
+                name.strip_suffix(".lsx").unwrap_or(&name).to_string(),
+                CompletionItemKind::MODULE,
+            )
         } else {
             (name, CompletionItemKind::FILE)
         };

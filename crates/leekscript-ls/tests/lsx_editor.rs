@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 const MAIN: &str = r#"import { Cell, cellAt, near } from "geo/cell"
 import { SIZE, total } from "geo/sum"
 
-var c = cellAt(2, 3)
+Cell c = cellAt(2, 3)
 var d = near(c, 1)
 var s = 0
 for (var i in unroll(SIZE)) s += c.x * i
@@ -195,7 +195,7 @@ fn navigation_across_modules() {
         vec![
             (cell.clone(), 13, 16),
             (main.clone(), 0, 15),
-            (main.clone(), 3, 8)
+            (main.clone(), 3, 9)
         ]
     );
     let r = references(&mut s, "proj/geo/sum.lsx", pos(SUM, "SIZE", 0, 0));
@@ -225,7 +225,7 @@ fn renames_touch_source_names_only() {
     assert_eq!(out.len(), 2, "{out:?}");
     assert!(
         out["main.lsx"].contains("import { Cell, cellOf, near }")
-            && out["main.lsx"].contains("var c = cellOf(2, 3)"),
+            && out["main.lsx"].contains("Cell c = cellOf(2, 3)"),
         "{}",
         out["main.lsx"]
     );

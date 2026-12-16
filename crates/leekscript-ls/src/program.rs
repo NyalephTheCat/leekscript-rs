@@ -76,7 +76,8 @@ pub struct Analysed {
     pub version: Version,
     /// Effective strict mode.
     pub strict: bool,
-    /// Whether parsing produced an error.
+    /// Whether parsing produced an error (or an lsx program did not lower: its tree is not
+    /// LeekScript).
     pub parse_error: bool,
     /// An lsx program (root `.lsx`): the tree and the analysis are those of its LeekScript 4
     /// lowering, spans in the lsx sources.
@@ -158,6 +159,8 @@ impl Analysed {
         let mut lsx_errors = Vec::new();
         let mut links = Vec::new();
         let mut defines = Vec::new();
+        // lsx: the program did not lower (its tree is not LeekScript).
+        let mut unlowered = false;
         // lsx: the analysis diagnostics of the program that runs (`check`), when the
         // navigation uses the editor's tree.
         let mut run_diagnostics: Option<Vec<Diagnostic>> = None;
@@ -186,6 +189,7 @@ impl Analysed {
             });
             lsx_errors = front.errors;
             let failed = lowered.is_none();
+            unlowered = failed;
             let program = match (editor, lowered) {
                 (Some((ef, tree)), Some(lowered)) => {
                     let run = Parsed {
@@ -264,7 +268,7 @@ impl Analysed {
             diagnostics: Vec::new(),
             version: p.version,
             strict: p.strict,
-            parse_error,
+            parse_error: parse_error || unlowered,
             lsx,
             links,
             defines,

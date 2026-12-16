@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
-use leekscript_syntax::ast::{ExportDecl, MemberKind, StmtKind};
+use leekscript_syntax::ast::{ExportDecl, ImportKind, MemberKind, Stmt, StmtKind};
 use leekscript_syntax::token::{Keyword, TokenKind};
 use leekscript_syntax::{ParseOptions, Version, resolve_relative};
 
@@ -125,6 +125,21 @@ pub struct TopSymbol {
     pub container: Option<String>,
 }
 
+/// lsx: an `import` statement of a file (offsets in the file).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Import {
+    /// The module path, as written.
+    pub path: String,
+    /// The statement's range.
+    pub start: usize,
+    /// End of the statement.
+    pub end: usize,
+    /// `{ a, b as c }`: (name, alias, range of the entry).
+    pub names: Vec<(String, Option<String>, std::ops::Range<usize>)>,
+    /// `* as Ns`.
+    pub namespace: Option<String>,
+}
+
 /// The declarations of a file parsed on its own.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Outline {
@@ -136,6 +151,13 @@ pub struct Outline {
     pub globals: Vec<String>,
     /// Every top-level declaration and class member.
     pub symbols: Vec<TopSymbol>,
+    /// lsx: the names it exports (re-exports included).
+    pub exports: Vec<String>,
+    /// lsx: its imports.
+    pub imports: Vec<Import>,
+    /// Start of its first statement that is not an `import` (where a new one goes before),
+    /// when it has one.
+    pub first_statement: Option<usize>,
 }
 
 impl Outline {
@@ -146,7 +168,8 @@ impl Outline {
             || self.globals.iter().any(|g| g == name)
     }
 
-    fn of(text: &str, version: Version, lsx: bool) -> Outline {
+    /// The outline of `text` (an lsx source when `lsx`).
+    pub fn of(text: &str, version: Version, lsx: bool) -> Outline {
         let options = if lsx {
             ParseOptions {
                 lsx: true,
@@ -165,6 +188,9 @@ impl Outline {
             functions: h.functions.iter().map(|f| f.name.name.clone()).collect(),
             globals: h.globals.iter().map(|g| g.name.clone()).collect(),
             symbols: Vec::new(),
+            exports: Vec::new(),
+            imports: Vec::new(),
+            first_statement: None,
         };
         let mut push =
             |name: &str, kind, span: leekscript_syntax::Span, container: Option<&str>| {
@@ -179,6 +205,41 @@ impl Outline {
             };
         use lsp_types::SymbolKind as K;
         for s in &parsed.program.statements {
+            match &s.kind {
+                StmtKind::Import(i) => {
+                    let (names, namespace) = match &i.kind {
+                        ImportKind::Named(n) => (
+                            n.iter()
+                                .map(|(n, a)| {
+                                    let end = a.as_ref().unwrap_or(n).span.end as usize;
+                                    let range = n.span.start as usize..end;
+                                    (n.name.clone(), a.as_ref().map(|a| a.name.clone()), range)
+                                })
+                                .collect(),
+                            None,
+                        ),
+                        ImportKind::Namespace(ns) => (Vec::new(), Some(ns.name.clone())),
+                    };
+                    out.imports.push(Import {
+                        path: i.path.value.clone(),
+                        start: s.span.start as usize,
+                        end: s.span.end as usize,
+                        names,
+                        namespace,
+                    });
+                    continue;
+                }
+                StmtKind::Export(ExportDecl::Decl(d)) => {
+                    out.exports.extend(declared_names(d));
+                }
+                StmtKind::Export(ExportDecl::From { names, .. }) => {
+                    out.exports.extend(names.iter().map(|n| n.name.clone()));
+                }
+                _ => {}
+            }
+            if out.first_statement.is_none() {
+                out.first_statement = Some(s.span.start as usize);
+            }
             let s = match &s.kind {
                 StmtKind::Export(ExportDecl::Decl(d)) => &**d,
                 _ => s,
@@ -213,6 +274,25 @@ impl Outline {
             }
         }
         out
+    }
+}
+
+/// The names a top-level declaration declares (a payload enum's variants too).
+fn declared_names(s: &Stmt) -> Vec<String> {
+    match &s.kind {
+        StmtKind::Function(f) => vec![f.name.name.clone()],
+        StmtKind::Class(c) => {
+            let mut v = vec![c.name.name.clone()];
+            if let Some(k) = &c.enum_constants
+                && k.iter().any(|k| k.fields.is_some())
+            {
+                v.extend(k.iter().map(|k| k.name.name.clone()));
+            }
+            v
+        }
+        StmtKind::Global(g) => g.items.iter().map(|i| i.name.name.clone()).collect(),
+        StmtKind::Var(v) => v.items.iter().map(|i| i.name.name.clone()).collect(),
+        _ => Vec::new(),
     }
 }
 
