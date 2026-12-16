@@ -40,7 +40,27 @@ fn is_unroll(e: &Expr) -> bool {
 use crate::visit::{VisitMut, walk_block, walk_body, walk_expr, walk_program, walk_stmt};
 
 /// Runs the pass on `program`.
-pub fn run(program: &mut Program, options: &CompileOptions) -> Vec<Error> {
+/// A `@define` constant, for an editor: its declaration and the reads it replaced.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Defined {
+    /// Its name (in the bundle).
+    pub name: String,
+    /// Span of the declared name.
+    pub decl: Span,
+    /// Span of the value written in the source.
+    pub value: Span,
+    /// The value the build uses, when an option overrides the source's (`-D NAME=…`).
+    pub overridden: Option<String>,
+    /// Spans of the reads (replaced by the value).
+    pub uses: Vec<Span>,
+}
+
+/// Runs the pass; the `@define` constants go to `defined`.
+pub fn run(
+    program: &mut Program,
+    options: &CompileOptions,
+    defined: &mut Vec<Defined>,
+) -> Vec<Error> {
     let mut errors = Vec::new();
     // `@cfg`.
     for s in &program.statements {
@@ -74,6 +94,13 @@ pub fn run(program: &mut Program, options: &CompileOptions) -> Vec<Error> {
             return true;
         }
         for item in &g.items {
+            defined.push(Defined {
+                name: item.name.name.clone(),
+                decl: item.name.span,
+                value: item.init.as_ref().map_or(item.span, |e| e.span),
+                overridden: options.defines.get(&item.name.name).cloned(),
+                uses: Vec::new(),
+            });
             let value = match options.defines.get(&item.name.name) {
                 Some(text) => match literal(text) {
                     Some(e) => e,
@@ -103,6 +130,7 @@ pub fn run(program: &mut Program, options: &CompileOptions) -> Vec<Error> {
     let mut sub = Substitute {
         values: &values,
         errors: &mut errors,
+        defined,
     };
     walk_program(&mut sub, program);
     walk_program(
@@ -330,6 +358,7 @@ impl VisitMut for Cfg<'_> {
 struct Substitute<'a> {
     values: &'a HashMap<String, Expr>,
     errors: &'a mut Vec<Error>,
+    defined: &'a mut Vec<Defined>,
 }
 
 impl VisitMut for Substitute<'_> {
@@ -368,6 +397,9 @@ impl VisitMut for Substitute<'_> {
             }
             ExprKind::Ident(n) => {
                 if let Some(v) = self.values.get(n) {
+                    if let Some(d) = self.defined.iter_mut().find(|d| &d.name == n) {
+                        d.uses.push(e.span);
+                    }
                     *e = Expr {
                         kind: v.kind.clone(),
                         span: e.span,
