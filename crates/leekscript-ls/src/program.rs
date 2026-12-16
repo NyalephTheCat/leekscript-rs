@@ -7,11 +7,12 @@ use leekscript_analysis::Analysis;
 use leekscript_host::HostManifest;
 use leekscript_syntax::ast::Program as Ast;
 use leekscript_syntax::{
-    Diagnostic, ParseOptions, Severity, Span, Version, parse_with_includes, resolve_relative,
+    Diagnostic, ParseOptions, Parsed, Severity, Span, Version, parse_with_includes,
+    resolve_relative,
 };
 
 use crate::doxygen::{self, Doc};
-use crate::index::Index;
+use crate::index::{Index, Occ, Sym};
 use crate::lines::LineMap;
 
 /// One file of a program.
@@ -82,6 +83,50 @@ pub struct Analysed {
     pub lsx: bool,
     /// lsx: uses whose call the lowering removed → their declaration (go to definition).
     pub links: Vec<(Span, Span)>,
+    /// lsx: the `@define` constants (their reads are occurrences of [`Sym::Define`]).
+    pub defines: Vec<leekscript_lsx::define::Defined>,
+}
+
+/// Analyses a parsed program (flow narrowing, else the reference compiler's).
+fn analyze(
+    p: &Parsed,
+    text: &str,
+    host: Option<&leekscript_host::ManifestIndex<'_>>,
+    narrowing: bool,
+) -> Analysis {
+    match (host, narrowing) {
+        (h, true) => leekscript_analysis::analyze_flow(p, text, h),
+        (Some(h), false) => leekscript_analysis::analyze_with_host(p, text, h),
+        (None, false) => leekscript_analysis::analyze(p, text),
+    }
+}
+
+/// Whether `text`, written in an lsx source, names `name` of the program the editor analyses:
+/// the name itself, or what the passes make of it: a property's accessors (`get_p`, `set_p`),
+/// a module's or a class's prefix (`m_name`, `Shape_area`), a v4 renaming (`x_1`).
+pub fn source_name(name: &str, text: &str) -> bool {
+    if text == name {
+        return true;
+    }
+    let ident = !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+        && !text.starts_with(|c: char| c.is_ascii_digit());
+    if !ident {
+        return false;
+    }
+    let base = name.trim_end_matches('_');
+    let base = match base.rsplit_once('_') {
+        Some((b, n)) if !b.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => b,
+        _ => base,
+    };
+    base == text
+        || base.strip_prefix("get_") == Some(text)
+        || base.strip_prefix("set_") == Some(text)
+        || base
+            .strip_suffix(text)
+            .is_some_and(|p| p.len() > 1 && p.ends_with('_'))
 }
 
 /// Whether `path` is an lsx source.
@@ -109,25 +154,61 @@ impl Analysed {
                 .into_iter()
                 .find_map(|n| read(&project.join(&n)).map(|text| (n, text)))
         };
+        let host = options.manifest.map(HostManifest::index);
         let mut lsx_errors = Vec::new();
         let mut links = Vec::new();
+        let mut defines = Vec::new();
+        // lsx: the analysis diagnostics of the program that runs (`check`), when the
+        // navigation uses the editor's tree.
+        let mut run_diagnostics: Option<Vec<Diagnostic>> = None;
         let parsed = if lsx {
+            let compile_options = leekscript_lsx::CompileOptions {
+                strict: options.strict,
+                ..leekscript_lsx::CompileOptions::default()
+            };
             // The lsx front and the LeekScript 4 lowering (what the deployed build runs).
             let (front, lowered) = leekscript_lsx::compile::check(
                 &root_name,
                 &root_text,
                 &mut resolver,
-                &leekscript_lsx::CompileOptions {
-                    strict: options.strict,
-                    ..leekscript_lsx::CompileOptions::default()
-                },
+                &compile_options,
             );
+            // The tree closest to the sources (nothing inlined, unrolled or computed away),
+            // for hover, navigation and the editor's own diagnostics.
+            let editor = lowered.as_ref().and_then(|_| {
+                let (f, tree) = leekscript_lsx::compile::editor(
+                    &root_name,
+                    &root_text,
+                    &mut resolver,
+                    &compile_options,
+                );
+                tree.map(|t| (f, t))
+            });
             lsx_errors = front.errors;
-            links = front.links;
             let failed = lowered.is_none();
+            let program = match (editor, lowered) {
+                (Some((ef, tree)), Some(lowered)) => {
+                    let run = Parsed {
+                        program: lowered,
+                        diagnostics: Vec::new(),
+                        version: Version::V4,
+                        strict: options.strict,
+                    };
+                    let a = analyze(&run, front.sources.text(), host.as_ref(), options.narrowing);
+                    run_diagnostics = Some(a.diagnostics);
+                    links = ef.links;
+                    defines = ef.defines;
+                    tree
+                }
+                (_, lowered) => {
+                    links = front.links;
+                    defines = front.defines;
+                    lowered.unwrap_or(front.program)
+                }
+            };
             leekscript_syntax::ParsedProgram {
-                parsed: leekscript_syntax::Parsed {
-                    program: lowered.unwrap_or(front.program),
+                parsed: Parsed {
+                    program,
                     diagnostics: front.diagnostics,
                     version: if failed { Version::V5 } else { Version::V4 },
                     strict: options.strict,
@@ -169,18 +250,14 @@ impl Analysed {
             })
             .collect();
         let p = &parsed.parsed;
-        let index = options.manifest.map(HostManifest::index);
-        let analysis = match (&index, options.narrowing) {
-            (h, true) => leekscript_analysis::analyze_flow(p, sources.text(), h.as_ref()),
-            (Some(h), false) => leekscript_analysis::analyze_with_host(p, sources.text(), h),
-            (None, false) => leekscript_analysis::analyze(p, sources.text()),
-        };
+        let analysis = analyze(p, sources.text(), host.as_ref(), options.narrowing);
         let index = Index::build(&p.program, &analysis);
         let parse_error = p.diagnostics.iter().any(|d| d.severity == Severity::Error);
         let mut all: Vec<&Diagnostic> = p.diagnostics.iter().collect();
         // An lsx program that did not lower is not analysed (its tree is not LeekScript).
         if !parse_error && lsx_errors.is_empty() {
-            all.extend(analysis.diagnostics.iter());
+            // lsx: those of the program that runs (the editor's tree is not it).
+            all.extend(run_diagnostics.as_ref().unwrap_or(&analysis.diagnostics));
         }
         let mut out = Analysed {
             root: root.to_path_buf(),
@@ -190,6 +267,7 @@ impl Analysed {
             parse_error,
             lsx,
             links,
+            defines,
             files,
             analysis: Analysis::default(),
             index,
@@ -233,8 +311,68 @@ impl Analysed {
         let parsed = parsed.parsed;
         out.ast = parsed.program;
         out.analysis = analysis;
+        if out.lsx {
+            out.keep_source_names();
+        }
         out.attach_docs();
         Some(out)
+    }
+
+    /// lsx: keeps the occurrences and locals of names written in the sources. The passes
+    /// generate code (accessors, temporaries) located at the construct it comes from, or
+    /// parsed apart; what the editor shows, renames or reports must be the source's names.
+    ///
+    /// The names the passes leave out are added: the `@define` constants, and the uses that
+    /// [`Analysed::links`] lead to a declaration with a symbol (the names of an `import`).
+    fn keep_source_names(&mut self) {
+        let a = &self.analysis;
+        let mut occs = std::mem::take(&mut self.index.occs);
+        occs.retain(|o| source_name(o.sym.name(a), self.text_of(o.span)));
+        for d in &self.defines {
+            let sym = Sym::Define(d.name.clone());
+            occs.push(Occ {
+                span: d.decl,
+                sym: sym.clone(),
+                decl: true,
+                ty: None,
+            });
+            for &u in &d.uses {
+                occs.push(Occ {
+                    span: u,
+                    sym: sym.clone(),
+                    decl: false,
+                    ty: None,
+                });
+            }
+        }
+        let linked: Vec<Occ> = self
+            .links
+            .iter()
+            .filter_map(|&(u, d)| {
+                let target = occs.iter().find(|o| o.decl && o.span == d)?;
+                Some(Occ {
+                    span: u,
+                    sym: target.sym.clone(),
+                    decl: false,
+                    ty: None,
+                })
+            })
+            .collect();
+        occs.extend(linked);
+        occs.retain(|o| source_name(o.sym.name(a), self.text_of(o.span)));
+        occs.sort_by_key(|o| (o.span.start, o.span.end));
+        occs.dedup_by(|x, y| x.span == y.span && x.sym == y.sym && x.decl == y.decl);
+        self.index.occs = occs;
+        let mut locals = std::mem::take(&mut self.index.locals);
+        locals.retain(|l| source_name(&l.name, self.text_of(l.decl)));
+        // A module's top-level variables are its own: the root's are not seen by the files
+        // bundled after it.
+        for l in &mut locals {
+            let (fi, _) = self.locate(l.decl.start as usize);
+            let f = &self.files[fi];
+            l.scope.end = l.scope.end.min((f.start + f.text.len()) as u32);
+        }
+        self.index.locals = locals;
     }
 
     /// Finds the documentation comment of every documentable declaration.

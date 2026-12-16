@@ -268,6 +268,9 @@ pub fn hover(ws: &mut Workspace, path: &Path, pos: Position) -> Option<Hover> {
             continue;
         };
         let mut text = docs::hover(&e.prog, e.manifest.as_deref(), &o.sym, o.ty.as_ref())?;
+        if e.prog.lsx {
+            text = lsx_names(text, o.sym.name(&e.prog.analysis), e.prog.text_of(o.span));
+        }
         // Game constants: what they stand for.
         if let (Sym::Constant(name), Some(gd)) = (&o.sym, game.as_deref())
             && let Some(d) = gd.constant_doc(name)
@@ -284,6 +287,48 @@ pub fn hover(ws: &mut Workspace, path: &Path, pos: Position) -> Option<Hover> {
         });
     }
     None
+}
+
+/// lsx: a hover written with the generated code's name of a symbol (`get_x`, `grid_cells`)
+/// shows the source's (`x`, `cells`), and says what it is.
+fn lsx_names(text: String, name: &str, source: &str) -> String {
+    if name == source || source.is_empty() {
+        return text;
+    }
+    let what = if name.starts_with("get_") {
+        "property getter"
+    } else if name.starts_with("set_") {
+        "property setter"
+    } else {
+        "named"
+    };
+    // Only whole words: `get_x` but not `get_xy`.
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(i) = rest.find(name) {
+        let before = rest[..i].chars().next_back();
+        let after = rest[i + name.len()..].chars().next();
+        out.push_str(&rest[..i]);
+        if before.is_some_and(is_ident_char) || after.is_some_and(is_ident_char) {
+            out.push_str(name);
+        } else {
+            out.push_str(source);
+        }
+        rest = &rest[i + name.len()..];
+    }
+    out.push_str(rest);
+    // After the code block: what the generated code calls it.
+    let note = format!("lsx: {what} `{name}` in the generated code");
+    let fence = "```leekscript\n";
+    match out.find(fence).and_then(|i| {
+        out[i + fence.len()..]
+            .find("\n```")
+            .map(|j| i + fence.len() + j + 4)
+    }) {
+        Some(end) => out.insert_str(end, &format!("\n\n{note}")),
+        None => out.push_str(&format!("\n\n{note}")),
+    }
+    out
 }
 
 /// Hover on a number given to a host function's `weapon` / `chip` / `item` parameter: the
@@ -1238,6 +1283,18 @@ pub fn semantic_tokens(ws: &mut Workspace, path: &Path) -> Vec<SemanticToken> {
                 (0, (1 << 3) | if dep { 1 << 4 } else { 0 })
             }
             Sym::Constant(_) => (3, (1 << 1) | (1 << 3)),
+            Sym::Define(_) => (3, (1 << 1) | (1 << 2)),
+        };
+        // lsx: a property's accessor is read like a field.
+        let ty = match &o.sym {
+            Sym::Member(_, n)
+                if p.lsx
+                    && (n.starts_with("get_") || n.starts_with("set_"))
+                    && p.text_of(o.span) != n =>
+            {
+                5
+            }
+            _ => ty,
         };
         if o.decl {
             mods |= 1;

@@ -463,5 +463,41 @@ fn hover_head(
             }
         }
         Sym::BuiltinClass(name) => format!("{}\n\nBuilt-in class", code(&format!("class {name}"))),
+        Sym::Define(name) => {
+            let d = p.defines.iter().find(|d| &d.name == name)?;
+            let value = p.text_of(d.value);
+            let mut out = code(&format!("@define global {} = {value}", p.text_of(d.decl)));
+            if let Some(n) = integer_literal(value)
+                && value.trim() != n.to_string()
+            {
+                out.push_str(&format!("\n\n= {n}"));
+            } else if let Some(n) = integer_literal(value)
+                && !(0..=9).contains(&n)
+            {
+                out.push_str(&format!("\n\n= 0x{n:X}"));
+            }
+            if let Some(o) = &d.overridden {
+                out.push_str(&format!("\n\nThe build gives it `{o}`"));
+            }
+            out.push_str("\n\nBuild-time constant (lsx): each read is its value");
+            out
+        }
     })
+}
+
+/// The value of an integer literal (`12`, `-3`, `0xFF_FF`, `0b101`), if it is one.
+pub fn integer_literal(text: &str) -> Option<i64> {
+    let t = text.trim().replace('_', "");
+    let (neg, t) = match t.strip_prefix('-') {
+        Some(r) => (true, r.trim().to_string()),
+        None => (false, t),
+    };
+    let v = if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u64::from_str_radix(h, 16).ok()? as i64
+    } else if let Some(b) = t.strip_prefix("0b").or_else(|| t.strip_prefix("0B")) {
+        u64::from_str_radix(b, 2).ok()? as i64
+    } else {
+        t.parse::<i64>().ok()?
+    };
+    Some(if neg { v.wrapping_neg() } else { v })
 }
