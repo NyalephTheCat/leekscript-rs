@@ -4127,6 +4127,48 @@ return [f(), run()]
 }
 
 #[test]
+fn bare_members_are_not_captured_by_other_modules_names() {
+    // Inside a class, a bare name of one of its members (own or inherited field, method of a
+    // matching arity, static field) is the member, even when the bundle has a top-level name
+    // of it from another module (LeekScript would read the top-level one). A local still wins.
+    let grid = r#"
+export function cells(i) { return [i * 100] }
+export function size() { return -1 }
+export function made() { return -2 }
+export function total() { return -3 }
+"#;
+    let boxes = r#"
+class Base {
+	integer made
+	constructor() { this.made = 3 }
+}
+export class Box extends Base {
+	Array<integer> cells
+	static integer total = 5
+	constructor() {
+		super()
+		this.cells = [7, 8]
+	}
+	integer size() { return count(cells) }
+	integer sum() { return cells[0] + cells[1] + size() + made }
+	integer first(cells) { return cells[0] }
+	static integer twice() { return total * 2 }
+}
+"#;
+    let main = r#"
+import { cells, size, made, total } from "grid.lsx"
+import { Box } from "box.lsx"
+var b = new Box()
+return [b.sum(), cells(2)[0], size(), Box.twice(), b.first([9]), made() + total()]
+"#;
+    runs_to(
+        &[("main.lsx", main), ("grid.lsx", grid), ("box.lsx", boxes)],
+        &CompileOptions::default(),
+        "[20, 200, -1, 10, 9, -5]",
+    );
+}
+
+#[test]
 fn value_classes_extend_value_classes() {
     // A @value subclass is its parent's field with the parent's methods it does not redefine;
     // it stands where the parent is expected. Calls resolve by static type: a redefinition

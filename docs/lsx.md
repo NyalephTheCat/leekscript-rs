@@ -51,6 +51,7 @@ rewrote. A source map (`<stem>.vN.map.json`: output line → file and line) goes
 |---|---|
 | `include("x")` | bundled into one file (`x.lsx`, `x.leek` or `x.ls`) |
 | `import { a, b as c } from "m"`, `import * as M from "m"`, `export …` | modules bundled into one file, each once: names a module does not export stay its own (renamed `m_name` when another file declares the name), `M.a` becomes the bundled name, a module's top-level `var` becomes a `global` (module state, set once) |
+| bare members | inside a class, a bare name of one of its members (fields, its parents' too, and methods called with a matching arity) that no local hides is the member: `this.name` / `Class.name` is written when a top-level name of the bundle would capture it (LeekScript reads the top-level one first) |
 | `@define global NAME = literal` | the literal at every read; `-D` overrides it; `if (NAME)` folds away. The value may be an unrolled range `unroll(a, b)` of literals, named for its loops (`@define global WORDS = unroll(0, 12)`, `for (var i in WORDS)`) |
 | `@cfg("feature") function …` | kept only when the build enables `feature` |
 | `var [a, _, c] = e`, `[a, b] = e` | destructuring: a temporary and its elements (`var a = x, c = z` for an array literal); `[a, b] = [b, a]` swaps |

@@ -362,7 +362,7 @@ pub(crate) fn declared_in(s: &mut Stmt) -> std::collections::HashSet<String> {
     d.0
 }
 
-fn locals_of(params: &mut [Param], body: &mut Block) -> std::collections::HashSet<String> {
+pub(crate) fn locals_of(params: &mut [Param], body: &mut Block) -> std::collections::HashSet<String> {
     let mut d = Declared::default();
     for p in params.iter_mut() {
         d.visit_param(p);
@@ -373,9 +373,9 @@ fn locals_of(params: &mut [Param], body: &mut Block) -> std::collections::HashSe
 
 /// Class members by name: `None` for a field (any call shadows), else the arities
 /// (min, max parameters) of the methods of that name (methods are found by name and arity).
-type Members = std::collections::HashMap<String, Option<Vec<(usize, usize)>>>;
+pub(crate) type Members = std::collections::HashMap<String, Option<Vec<(usize, usize)>>>;
 
-fn add_member(m: &mut Members, member: &MemberKind) {
+pub(crate) fn add_member(m: &mut Members, member: &MemberKind) {
     match member {
         MemberKind::Field { name, .. } => {
             m.insert(name.name.clone(), None);
@@ -394,7 +394,7 @@ fn add_member(m: &mut Members, member: &MemberKind) {
     }
 }
 
-fn member_shadows(m: &Members, name: &str, args: usize) -> bool {
+pub(crate) fn member_shadows(m: &Members, name: &str, args: usize) -> bool {
     match m.get(name) {
         None => false,
         Some(None) => true,

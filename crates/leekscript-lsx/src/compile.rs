@@ -254,6 +254,8 @@ pub fn front(
         .retain(|s| !matches!(s.kind, StmtKind::Include(_)));
     errors.extend(modules::run(&mut program, &sources));
     if errors.is_empty() {
+        // Before anything adds top-level names: members by bare name stay members.
+        crate::bare::run(&mut program);
         errors.extend(define::run(&mut program, options));
     }
     if errors.is_empty() {
